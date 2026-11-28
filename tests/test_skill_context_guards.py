@@ -513,3 +513,59 @@ def test_rag_blank_query_returns_no_knowledge():
     assert payload["status"] == "no_knowledge", payload
     assert called["search"] == 0
     print("✓ 空白问题按无结果处理")
+
+
+def test_normalize_result_url_preserves_decoded_target(monkeypatch):
+    """ddgs 已解码的 uddg 值不能再 parse_qs：& / + / # 必须原样保留。"""
+    module_globals = InformationQueryAgent._web_search.__globals__
+    normalize = module_globals["_normalize_result_url"]
+    assert (
+        normalize(
+            "//duckduckgo.com/l/?uddg="
+            "https://example.com/news?id=123&utm_source=x&rut=abc"
+        )
+        == "https://example.com/news?id=123&utm_source=x"
+    )
+    assert (
+        normalize("//duckduckgo.com/l/?uddg=https://zh.wikipedia.org/wiki/C++&rut=d")
+        == "https://zh.wikipedia.org/wiki/C++"
+    )
+    assert (
+        normalize("//duckduckgo.com/l/?uddg=https://example.com/page#sec2&rut=e")
+        == "https://example.com/page#sec2"
+    )
+    assert (
+        normalize("//duckduckgo.com/l/?uddg=https://example.com/a?q=a+b&rut=f")
+        == "https://example.com/a?q=a+b"
+    )
+    print("✓ DDG 已解码目标 URL 的 & / + / # 原样保留")
+
+
+def test_web_search_pool_saturation_reports_busy(monkeypatch):
+    """线程池饱和时排队超时按「繁忙」返回，不误报后端超时或重复排队。"""
+    import threading
+
+    module_globals = InformationQueryAgent._web_search.__globals__
+    monkeypatch.setitem(module_globals, "DDGS", _FakeDDGS)
+    monkeypatch.setitem(module_globals, "DDGS_AVAILABLE", True)
+    monkeypatch.setitem(module_globals, "_SEARCH_QUEUE_TIMEOUT_SEC", 0.05)
+    monkeypatch.setitem(module_globals, "_SEARCH_BACKEND_TIMEOUT_SEC", 5.0)
+    called: list[str] = []
+    _FakeDDGS.behavior = {
+        "duckduckgo": lambda: called.append("duckduckgo") or [],
+        "auto": lambda: called.append("auto") or [],
+    }
+    executor = module_globals["_SEARCH_EXECUTOR"]
+    release = threading.Event()
+    blockers = [executor.submit(release.wait) for _ in range(4)]
+    try:
+        result = asyncio.run(_query_agent()._web_search("繁忙"))
+    finally:
+        release.set()
+        for blocker in blockers:
+            blocker.result(timeout=2)
+    error = result["results"].get("error", "")
+    assert "繁忙" in error, result
+    assert "超时" not in error, result
+    assert called == [], called
+    print("✓ 搜索线程池饱和按繁忙返回且不再排队")

@@ -259,6 +259,10 @@ def _result_from_preferences(
     if not normalized:
         # 条目全不可管理时不能宣称「有偏好」：编排层会按空列表展示成功
         result["has_preferences"] = False
+    elif "has_preferences" not in result:
+        # 模型常省略冗余标志：SKILL.md 契约要求 preferences + has_preferences，
+        # 缺键会让按文档示例直调的写回守卫静默跳过
+        result["has_preferences"] = True
     return result
 
 

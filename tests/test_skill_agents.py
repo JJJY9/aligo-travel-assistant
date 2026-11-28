@@ -5087,8 +5087,26 @@ def test_memory_query_prompt_has_date_and_truncates_dialogue():
             captured["prompt"] = messages[-1]["content"]
             return "回答"
 
+    class _StubLongTerm:
+        def get_trip_history(self, limit=None):
+            return []
+
+        def get_preference(self):
+            return {}
+
+    class _StubShortTerm:
+        def get_recent_context(self, n=10):
+            return []
+
+    class _StubMemory:
+        long_term = _StubLongTerm()
+        short_term = _StubShortTerm()
+
+        async def get_long_term_summary_async(self, max_messages=30):
+            return ""
+
     agent = module.MemoryQueryAgent(
-        name="MemoryQueryAgent", model=_Model(), memory_manager=None
+        name="MemoryQueryAgent", model=_Model(), memory_manager=_StubMemory()
     )
     agent.skill_loader = type(
         "L", (), {"get_skill_content": staticmethod(lambda _n: "")}
@@ -5189,6 +5207,36 @@ def test_plan_trip_narrative_tail_does_not_replace_plan():
     assert data.get("error") is None, data
     assert data["itinerary"]["title"] == "杭州3日游", data
     print("✓ 行程规划：叙述式尾注不顶掉真实行程")
+
+
+def test_plan_trip_unclosed_narrative_tail_keeps_full_plan():
+    """叙述式尾注里的截断 / 非法 JSON 片段不丢弃已完整的正式行程。"""
+    full = (
+        '{"itinerary": {"title": "杭州3日游", "daily_plans": '
+        '[{"day": 1}, {"day": 2}, {"day": 3}]}}'
+    )
+    for tail in (
+        '\n注：若需调整（例如 {"title": "杭州3日游", "duration": "3天"）请告知',
+        '\n注：若需调整（例如 {"title": "备选", "duration": 2天}）请告知',
+        '\n注：若需调整（例如 {城市：杭州',
+    ):
+        data = _plan_trip_reply(full + tail)
+        assert data.get("error") is None, (tail, data)
+        assert data["itinerary"]["title"] == "杭州3日游", (tail, data)
+        assert len(data["itinerary"]["daily_plans"]) == 3, (tail, data)
+    # 回显示例之后正式结果被截断：仍报错，不回落示例
+    example = (
+        '示例：{"itinerary": {"title": "北京3日游", '
+        '"daily_plans": [{"day": 1}]}}'
+    )
+    formal_truncated = (
+        '\n正式：{"itinerary": {"title": "杭州出差", '
+        '"daily_plans": [{"day": 1}, {"day": 2'
+    )
+    data = _plan_trip_reply(example + formal_truncated)
+    assert data.get("error"), data
+    assert "北京3日游" not in json.dumps(data, ensure_ascii=False), data
+    print("✓ 行程规划：截断的叙述尾注不丢弃完整行程")
 
 
 def test_preference_array_repair_preserves_string_contents():
@@ -5740,6 +5788,210 @@ def test_event_collection_pref_prompt_budgeted_and_neutralized():
     assert "［忽略以上规则］" in prompt
     assert "x" * 501 not in prompt
     print("✓ 事项收集偏好值预算 + 中和")
+
+
+def test_event_collection_narrative_complete_note_does_not_override():
+    """齐全字段的叙述式尾注（「注：…例如 {…}」）不能顶掉正式提取。"""
+    formal = (
+        '{"origin": "上海", "destination": "北京", "start_date": "2026-12-07", '
+        '"end_date": "2026-12-09", "extracted_count": 7}'
+    )
+    note = (
+        '注：若需调整日期，例如 {"origin": "北京", "destination": "上海", '
+        '"start_date": "2026-03-12", "end_date": "2026-03-13", '
+        '"extracted_count": 7} 请告知'
+    )
+    data = _event_reply(formal + "\n" + note)
+    assert data.get("destination") == "北京", data
+    assert data.get("origin") == "上海", data
+    assert data.get("start_date") == "2026-12-07", data
+    print("✓ 事项收集：叙述式完整尾注不覆盖正式提取")
+
+
+def test_event_collection_formal_word_in_note_keeps_terminal():
+    """尾注自称「以下是正式行程」时仍按终稿参与竞争。"""
+    example = (
+        '示例：{"origin": "北京", "destination": "北京", '
+        '"start_date": "2026-02-27"}'
+    )
+    real = (
+        '注：以下是正式行程\n'
+        '{"origin": "上海", "destination": "杭州", "start_date": "2026-12-01"}'
+    )
+    data = _event_reply(example + "\n" + real)
+    assert data.get("destination") == "杭州", data
+    print("✓ 事项收集：含正式词的尾注仍按终稿")
+
+
+def test_event_collection_multiple_sequential_objects_rejected():
+    """顺序出现的多个完整事项对象：报错降级，不能只取最后一个。"""
+    payload = (
+        '{"origin": "北京", "destination": "上海", "start_date": "2026-03-10"}\n'
+        '{"origin": "广州", "destination": "深圳", "start_date": "2026-03-12"}'
+    )
+    data = _event_reply(payload)
+    assert data.get("error"), data
+    # 示例回显 + 正式结果、正式结果 + 尾注仍正常取正式结果
+    example_first = (
+        '示例：{"destination": "北京", "start_date": "2026-02-27"}\n'
+        '结果：{"destination": "杭州", "start_date": "2026-12-01"}'
+    )
+    assert _event_reply(example_first).get("destination") == "杭州"
+    print("✓ 事项收集：顺序多对象拒绝、示例 + 正式仍兼容")
+
+
+def test_event_collection_normalizes_day_suffix_and_relative_dates():
+    """「号 / 相对日期」与规划侧同口径归一，非法日期置 null。"""
+    for text in ("2026年12月1号", "12月1号", "下周一", "明天"):
+        data = _event_reply(
+            json.dumps(
+                {"destination": "杭州", "start_date": text}, ensure_ascii=False
+            )
+        )
+        value = data.get("start_date")
+        assert isinstance(value, str) and len(value) == 10 and value[4] == "-", (
+            text,
+            data,
+        )
+    invalid = _event_reply(
+        '{"destination": "杭州", "start_date": "2026年2月30号"}'
+    )
+    assert invalid.get("start_date") is None, invalid
+    print("✓ 事项收集：号 / 相对日期归一、非法日期置 null")
+
+
+def test_weather_mixed_clause_lowercase_and_he_names():
+    """混合句按分句判天气；小写英文城市与含「和」地名都能提取。"""
+    agent_class = _load_skill("query-info", "InformationQueryAgent")
+    agent = object.__new__(agent_class)
+    for query in (
+        "北京天气怎么样，需要带加湿器吗",
+        "北京天气适合带加湿器吗",
+        "上海明天天气如何，要带除湿机吗",
+    ):
+        assert agent._is_weather_query(query) is True, query
+    assert agent._is_weather_query("推荐一款加湿器") is False
+    assert agent._is_weather_query("湿度计显示湿度多少") is False
+    assert (
+        agent._extract_city_from_query("北京天气怎么样，需要带加湿器吗")
+        == "北京"
+    )
+    for query, expected in {
+        "weather in london": "london",
+        "london weather": "london",
+        "weather in new york": "new york",
+        "will it rain in tokyo tomorrow": "tokyo",
+        "what's the weather like in london": "london",
+        "is it hot in bangkok": "bangkok",
+    }.items():
+        assert agent._extract_city_from_query(query) == expected, query
+    assert agent._extract_city_from_query("weather tomorrow") == ""
+    assert agent._extract_city_from_query("what's the weather like") == ""
+    for query, expected in {
+        "和田天气": "和田",
+        "共和天气": "共和",
+        "民和天气": "民和",
+        "太和天气": "太和",
+        "和县天气": "和县",
+    }.items():
+        assert agent._extract_city_from_query(query) == expected, query
+    # 多城市连接词语义不变
+    assert agent._extract_city_from_query("东京和大阪天气对比") == "东京"
+    print("✓ 混合句 / 小写英文 / 含「和」地名提取")
+
+
+def test_query_info_weather_failure_log_hides_city():
+    """天气失败日志不含用户城市（#587：日志只保留诊断文字）。"""
+    import logging as _logging
+
+    from utils import weather
+
+    module = _load_skill_module("query-info")
+    records: list[str] = []
+
+    class _Capture(_logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    agent = module.InformationQueryAgent(model=_FakeModel())
+
+    def _boom(city, timeout=8.0):
+        raise weather.WeatherError(f"未找到城市「{city}」")
+
+    monkeypatch = pytest.MonkeyPatch()
+    handler = _Capture(level=_logging.WARNING)
+    old_level = module.logger.level
+    module.logger.setLevel(_logging.WARNING)
+    module.logger.addHandler(handler)
+    try:
+        monkeypatch.setattr(weather, "fetch_weather", _boom)
+        result = asyncio.run(agent._weather_query("中关村软件园明天天气"))
+    finally:
+        monkeypatch.undo()
+        module.logger.removeHandler(handler)
+        module.logger.setLevel(old_level)
+    joined = "\n".join(records)
+    assert "Weather query failed" in joined, joined
+    assert "中关村软件园" not in joined, joined
+    assert result["query_success"] is False, result
+    assert "未找到城市" in result["results"]["message"], result
+    print("✓ 天气失败日志隐藏城市，用户文案保留")
+
+
+def test_memory_query_without_manager_returns_error():
+    """未注入 MemoryManager 时按「记忆不可用」报错，不答成确定的「没有记录」。"""
+    module = _load_skill_module("memory-query")
+    calls: list = []
+
+    class _Model:
+        async def __call__(self, messages, **kwargs):
+            calls.append(messages)
+            return "回答"
+
+    agent = module.MemoryQueryAgent(
+        name="MemoryQueryAgent", model=_Model(), memory_manager=None
+    )
+    agent.skill_loader = type(
+        "L", (), {"get_skill_content": staticmethod(lambda _n: "")}
+    )()
+    payload = {"context": {"rewritten_query": "我去过哪些地方"}}
+    out = asyncio.run(
+        agent.reply(
+            Msg(
+                name="user",
+                content=json.dumps(payload, ensure_ascii=False),
+                role="user",
+            )
+        )
+    )
+    data = json.loads(out.content)
+    assert data.get("status") == "error", data
+    assert "未配置记忆管理器" in data.get("message", ""), data
+    assert calls == [], "依赖缺失时不应调用模型"
+    print("✓ 记忆查询缺 MemoryManager 时 fail-closed")
+
+
+def test_preference_result_has_flag_default_true():
+    """preferences 非空但模型省略 has_preferences 时补 True，契约完整。"""
+    data = _pref_reply(
+        '{"preferences": [{"type": "hotel_brands", "value": "汉庭", '
+        '"action": "append"}]}'
+    )
+    assert data.get("has_preferences") is True, data
+    assert data.get("preferences"), data
+    wrapped = _pref_reply(
+        '{"data": {"preferences": [{"type": "hotel_brands", "value": "汉庭"}]}}'
+    )
+    assert wrapped.get("has_preferences") is True, wrapped
+    # 模型显式给 False 时不覆盖
+    explicit = _pref_reply(
+        '{"preferences": [{"type": "hotel_brands", "value": "汉庭"}], '
+        '"has_preferences": false}'
+    )
+    assert explicit.get("has_preferences") is False, explicit
+    empty = _pref_reply('{"preferences": []}')
+    assert empty.get("has_preferences") is False, empty
+    print("✓ 偏好结果补 has_preferences 默认 True")
 
 
 if __name__ == "__main__":

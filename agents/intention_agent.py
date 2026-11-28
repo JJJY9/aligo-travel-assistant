@@ -47,10 +47,46 @@ _ENTITY_PLACEHOLDER_MARKERS = ("（如果有）", "(如果有)", "其他关键�
 _DATE_TEXT_RE = re.compile(r"^(\d{4})[年/.](\d{1,2})[月/.](\d{1,2})日?$")
 
 
+def _normalize_schedule_shape(result: object) -> object:
+    """把单对象 / 单元素数组包装的合法意图结果归一为 dict。
+
+    模型常把单个调度写成 ``{"agent_name": ...}``，或把整个结果再包一层
+    单元素数组；编排层（OrchestrationAgent.reply）本就接受单对象 schedule，
+    技能侧若直接按非列表降级，合法的规划请求会被改写成默认信息查询。只做
+    形态归一，不放松非法类型：字符串 / null / 数字仍交给调用方降级。
+    """
+    if (
+        isinstance(result, list)
+        and len(result) == 1
+        and isinstance(result[0], dict)
+        and "agent_schedule" in result[0]
+    ):
+        result = result[0]
+    if isinstance(result, dict) and isinstance(result.get("agent_schedule"), dict):
+        result = {**result, "agent_schedule": [result["agent_schedule"]]}
+    return result
+
+
 def _normalize_date_text(text: str) -> str | None:
     """key_entities.date 的中文 / 斜杠写法归一成 ISO；非法日历日返回 None。"""
     match = _DATE_TEXT_RE.fullmatch(text)
     if not match:
+        # 「2026年3月4号 / 3月4号 / 下周一 / 明天」等：与规划侧
+        # entity_normalize.normalize_date 同口径——规划能解析、编排落库端
+        # _trip_date 却只认 ISO，归一缺失会让整条行程被静默丢弃
+        from utils.clock import today as clock_today
+        from utils.entity_normalize import normalize_date
+
+        normalized = normalize_date(text, clock_today())
+        if normalized:
+            return normalized
+        # 看起来像日期却解析失败（2026年2月30号）：置 None 丢弃；
+        # 纯非日期文本（如「下个月再看」）原样保留，维持旧语义
+        if re.fullmatch(
+            r"(?:\d{4}\s*[年/.]\s*)?\d{1,2}\s*[月/.]\s*\d{1,2}\s*[日号]?",
+            text,
+        ):
+            return None
         return text
     year, month, day = (int(part) for part in match.groups())
     try:
@@ -388,6 +424,46 @@ class IntentionAgent(AgentBase):
                 entry = {**entry, "agent_name": canonical}
             valid.append(entry)
         return valid
+
+    def _schedule_from_intents(self, intents: object) -> list[dict]:
+        """模型显式返回空调度时，按可调度意图补全（问候 / 闲聊保持空）。
+
+        意图层只对「原始列表非空、过滤后为空」降级；合法的
+        ``agent_schedule: []`` 会被原样放行，编排层因空调度直接返回
+        no_agents，用户只看到「已记录」。intents 已是非空的可执行信号，
+        按名称表补出调度后再交编排层正常执行。
+        """
+        if not isinstance(intents, list):
+            return []
+        schedule: list[dict] = []
+        seen: set[str] = set()
+        for entry in intents:
+            if isinstance(entry, str):
+                intent_type = entry.strip()
+            elif isinstance(entry, dict):
+                intent_type = str(entry.get("type") or "").strip()
+            else:
+                continue
+            if not intent_type:
+                continue
+            canonical = self._agent_name_lookup.get(intent_type.casefold())
+            if canonical is None:
+                canonical = canonical_agent_name(intent_type)
+                if canonical.casefold() not in self._valid_agent_names:
+                    continue
+            key = canonical.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            schedule.append(
+                {
+                    "agent_name": canonical,
+                    "priority": 1,
+                    "reason": "模型未返回调度，按意图补全",
+                    "expected_output": "",
+                }
+            )
+        return schedule
 
     def _priority_groups_prompt(self) -> str:
         """按实际可调度技能生成优先级分组说明（默认安装下与旧文案逐字一致）。"""
@@ -728,6 +804,7 @@ class IntentionAgent(AgentBase):
                     raise _ProviderError(
                         f"模型服务返回错误：{str(provider_error)[:200]}", code
                     )
+                result = _normalize_schedule_shape(result)
                 if not isinstance(result, dict):
                     raise ValueError("意图识别结果不是 JSON 对象")
                 if "agent_schedule" not in result:
@@ -817,8 +894,12 @@ class IntentionAgent(AgentBase):
             )
 
         # JSONDecodeError 扫描分支选中的对象同样可能带非列表 schedule：
-        # 与缺键 / 类型非法一致，降级为默认 information_query 调度
-        if not isinstance(result.get("agent_schedule"), list):
+        # 与缺键 / 类型非法一致，降级为默认 information_query 调度；单对象 /
+        # 单元素数组包装的合法结果先归一（编排层本就接受单对象）
+        result = _normalize_schedule_shape(result)
+        if not isinstance(result, dict) or not isinstance(
+            result.get("agent_schedule"), list
+        ):
             logger.error("意图识别结果 agent_schedule 不是列表，降级为默认调度")
             result = _default_intent_result(user_query, "agent_schedule 类型非法")
 
@@ -840,6 +921,15 @@ class IntentionAgent(AgentBase):
                 user_query, "调度条目均为未知 / 占位智能体"
             )
         else:
+            if not filtered_schedule:
+                # 模型显式给空调度但 intents 可执行：按意图补全调度，否则
+                # 编排层按 no_agents 早退、规划 / 查询请求被静默吞掉
+                filled = self._schedule_from_intents(result.get("intents"))
+                if filled:
+                    logger.warning(
+                        "意图调度为空，按意图补全 %d 个智能体", len(filled)
+                    )
+                    filtered_schedule = filled
             result["agent_schedule"] = filtered_schedule
         result["key_entities"] = _clean_key_entities(result.get("key_entities"))
 

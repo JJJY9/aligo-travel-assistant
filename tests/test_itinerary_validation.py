@@ -681,6 +681,170 @@ def test_cross_midnight_spill_compared_with_next_day():
     print("✓ 跨午夜活动与次日比较")
 
 
+def test_relative_offsets_are_not_duration():
+    """「3天后 / 3天前 / 一周后」是出发偏移，不是行程天数。"""
+    from utils.itinerary_validation import _text_duration
+
+    assert _text_duration("3天后去杭州") is None
+    assert _text_duration("3天前去过杭州") is None
+    assert _text_duration("一周后去杭州") is None
+    assert _text_duration("3天之后去杭州") is None
+    assert _text_duration("3天后去杭州出差一周") == 7
+    assert extract_requirements("3天后去杭州出差一周")["duration_days"] == 7
+    print("✓ 相对偏移不被当成行程天数")
+
+
+def test_item_budget_prefix_and_total_preference():
+    """分项「酒店预算 / 机票预算」不是总预算；总预算压过普通预算。"""
+    assert (
+        extract_requirements("酒店预算800，总预算3000，去杭州玩3天")["budget"]
+        == 3000
+    )
+    assert extract_requirements("住宿预算1000，预算5000")["budget"] == 5000
+    assert extract_requirements("总预算3000，酒店预算800")["budget"] == 3000
+    assert "budget" not in extract_requirements("机票预算2000，帮我规划3天杭州行程")
+    assert "budget" not in extract_requirements("人均预算800")
+    plan = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": [{"time": "09:00-10:00", "title": "西湖", "cost": 3000}],
+            }
+        ],
+        "estimated_budget": 3000,
+    }
+    requirements = extract_requirements("酒店预算800，总预算3000，去杭州玩3天")
+    assert not any(
+        issue["code"] == "budget_exceeded"
+        for issue in validate_itinerary(plan, requirements)
+    )
+    print("✓ 分项预算不当总预算，总预算优先")
+
+
+def test_must_see_strips_enumeration_tails():
+    """「必去西湖、灵隐寺等」的枚举收尾词不是地名的一部分。"""
+    assert extract_requirements("去杭州玩2天，必去西湖、灵隐寺等")[
+        "must_see"
+    ] == ["西湖", "灵隐寺"]
+    assert extract_requirements("想去故宫、长城等景点")["must_see"] == [
+        "故宫",
+        "长城",
+    ]
+    assert extract_requirements("必去西湖、灵隐寺之类的地方")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    assert extract_requirements("必去西湖、灵隐寺等等")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    # 真实地名里的「地 / 基地」不能被枚举收尾词误伤
+    assert extract_requirements("必去大熊猫繁育研究基地")["must_see"] == [
+        "大熊猫繁育研究基地"
+    ]
+    plan = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": [
+                    {"time": "09:00-10:00", "title": "西湖"},
+                    {"time": "10:00-11:00", "title": "灵隐寺"},
+                ],
+            },
+            {"day": 2, "activities": [{"time": "09:00-10:00", "title": "返程"}]},
+        ]
+    }
+    assert validate_itinerary(
+        plan, extract_requirements("去杭州玩2天，必去西湖、灵隐寺等")
+    ) == []
+    print("✓ 必去项枚举收尾词剥离")
+
+
+def test_activities_time_range_keys_participate():
+    """「09:00-12:00 → 活动」字典把键上的时间补回，参与重叠检测。"""
+    plan = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": {
+                    "09:00-12:00": {"title": "西湖"},
+                    "10:00-13:00": {"title": "灵隐寺"},
+                },
+            }
+        ]
+    }
+    assert any(
+        issue["code"] == "time_conflict"
+        for issue in validate_itinerary(plan, {})
+    )
+    non_overlap = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": {
+                    "09:00-10:00": {"title": "西湖"},
+                    "11:00-12:00": {"title": "灵隐寺"},
+                },
+            }
+        ]
+    }
+    assert validate_itinerary(non_overlap, {}) == []
+    # 标签键（morning）不注入 time，原始字典不被写入
+    source = {"09:00-12:00": {"title": "西湖"}}
+    plan2 = {"daily_plans": [{"day": 1, "activities": source}]}
+    validate_itinerary(plan2, {})
+    assert "time" not in source["09:00-12:00"]
+    print("✓ 时间区间键参与时间冲突校验")
+
+
+def test_multi_segment_time_ranges_parse_all_segments():
+    """一个活动含多段时间（午休拆段）时每段都参与校验。"""
+    from utils.itinerary_validation import _parse_time_range, _parse_time_ranges
+
+    assert _parse_time_ranges("09:00-12:00，14:00-18:00") == (
+        [(540, 720), (840, 1080)],
+        False,
+    )
+    assert _parse_time_range("09:00-12:00，14:00-18:00") == (540, 720)
+    plan = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": [
+                    {"time": "09:00-12:00，14:00-18:00", "title": "A"},
+                    {"time": "16:00-19:00", "title": "B"},
+                ],
+            }
+        ]
+    }
+    assert any(
+        issue["code"] == "time_conflict"
+        for issue in validate_itinerary(plan, {})
+    )
+    only_a = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": [{"time": "09:00-12:00，14:00-18:00", "title": "A"}],
+            }
+        ]
+    }
+    assert validate_itinerary(only_a, {}) == []
+    bad = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": [{"time": "09:00-12:00，25:00-26:00", "title": "A"}],
+            }
+        ]
+    }
+    assert any(
+        issue["code"] == "invalid_time_range"
+        for issue in validate_itinerary(bad, {})
+    )
+    print("✓ 多段时间区间完整解析")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -720,4 +884,9 @@ if __name__ == "__main__":
     test_extract_requirements_handles_numeric_overflow()
     test_out_of_range_time_reported_invalid()
     test_cross_midnight_spill_compared_with_next_day()
+    test_relative_offsets_are_not_duration()
+    test_item_budget_prefix_and_total_preference()
+    test_must_see_strips_enumeration_tails()
+    test_activities_time_range_keys_participate()
+    test_multi_segment_time_ranges_parse_all_segments()
     print("\n全部通过")

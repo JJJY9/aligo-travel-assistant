@@ -4798,3 +4798,98 @@ def test_agent_result_at_timeout_boundary_is_kept(monkeypatch):
     assert result["status"] == "success", result
     assert stub.calls == 1
     print("✓ 超时边界上已成功的结果被保留")
+
+
+def test_trip_duration_days_month_and_year_units():
+    """「一个月 / 一年」按 30 / 365 天；日期 / 纪念年份 / 偏移不当时长。"""
+    from agents.orchestration_agent import _trip_duration_days
+
+    assert _trip_duration_days("一个月") == 30
+    assert _trip_duration_days("1个月") == 30
+    assert _trip_duration_days("3个月") == 90
+    assert _trip_duration_days("两个月") == 60
+    assert _trip_duration_days("一年") == 365
+    assert _trip_duration_days("两年") is None
+    assert _trip_duration_days("3月4日") is None
+    assert _trip_duration_days("三周年") is None
+    assert _trip_duration_days("3个月后") is None
+    assert _trip_duration_days("一年后") is None
+    # 既有语义不变
+    assert _trip_duration_days("一周") == 7
+    assert _trip_duration_days("周末3天") == 3
+    print("✓ 月 / 年时长单位与日期排除")
+
+
+def test_update_memory_month_duration_derives_end_date():
+    """duration「一个月」不再按 1 天推导出单日行程。"""
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {"status": "success", "data": {"destination": "北京"}},
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {"status": "success", "data": {"itinerary": {"title": "trip"}}},
+        },
+    ]
+    intention = {
+        "key_entities": {
+            "destination": "北京",
+            "date": "2026-12-01",
+            "duration": "一个月",
+        }
+    }
+    orchestrator._update_memory(intention, results)
+    trips = memory.long_term.get_trip_history(limit=None)
+    assert len(trips) == 1, trips
+    assert trips[0]["start_date"] == "2026-12-01", trips
+    assert trips[0]["end_date"] == "2026-12-30", trips
+    print("✓ 月时长正确推导返程日期")
+
+
+def test_update_memory_return_only_date_does_not_backfill_start():
+    """只给返程日时，意图 date 不能回填成出发日造出单日假行程。"""
+    memory = _StubMemory()
+    memory.long_term.save_preference("home_location", "北京")
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "success",
+                "data": {
+                    "destination": "北京",
+                    "start_date": None,
+                    "end_date": "2026-03-06",
+                },
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {"status": "success", "data": {"itinerary": {"title": "trip"}}},
+        },
+    ]
+    intention = {"key_entities": {"destination": "北京", "date": "2026-03-06"}}
+    orchestrator._update_memory(intention, results)
+    assert memory.long_term.get_trip_history(limit=None) == []
+    print("✓ 返程日不回填为出发日")
+
+
+def test_prepare_context_explicit_user_query_without_memory():
+    """无记忆管理器时显式传入的用户原话进入上下文。"""
+    orchestrator = OrchestrationAgent(agent_registry={})
+    context = orchestrator._prepare_context(
+        {"rewritten_query": "杭州2天行程安排"},
+        "去杭州玩2天，必去西湖，预算1000",
+    )
+    assert context["user_query"] == "去杭州玩2天，必去西湖，预算1000"
+    # 未显式传入时保持旧行为（无记忆 → 不产生 user_query）
+    context = orchestrator._prepare_context({"rewritten_query": "x"})
+    assert "user_query" not in context
+    print("✓ 显式用户原话进入编排上下文")

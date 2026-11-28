@@ -805,7 +805,24 @@ def _geocode(name: str, timeout: float) -> dict[str, Any]:
         variant = _city_name_variant(raw)
         if variant:
             extra = _geocode_candidates(variant, "zh", timeout)
-            extra_trusted = [item for item in extra if _is_trusted_location(item)]
+            # 变体补查必须与国家口径一致：原名候选全是中国村庄时，
+            # 「X市」可能命中境外同名城市（河北市 / 海南市在日本），
+            # 按可信度放行会拿日本坐标与 Asia/Tokyo 出预报
+            base_codes = {
+                str(item.get("country_code") or "").upper()
+                for item in candidates
+                if item.get("country_code")
+            }
+            allowed = base_codes or {"CN"}
+            extra_trusted = [
+                item
+                for item in extra
+                if _is_trusted_location(item)
+                and (
+                    not item.get("country_code")
+                    or str(item.get("country_code") or "").upper() in allowed
+                )
+            ]
             if extra_trusted:
                 candidates, trusted = extra, extra_trusted
     if not candidates:

@@ -416,6 +416,36 @@ def _event_label_has_supplement_lead(label: str) -> bool:
     return head in _SUPPLEMENT_LABELS
 
 
+def _event_label_is_narrative_supplement(label: str) -> bool:
+    """标签是否为「叙述式尾注」：补充词开头且行内还有叙述文字。
+
+    与 plan-trip 的 ``_label_is_narrative_supplement`` 同口径。带
+    「注：…例如 {…}」标签但字段齐全的对象仍会被当作实质候选、按位置
+    压过正式的完整提取；纯标签行（「补充：」「说明：」）保留原有竞争
+    语义，含「正式 / 最终」的标签行同样不降级。
+    """
+    line = ""
+    for item in label.splitlines():
+        cleaned = re.sub(r"```+\s*\w*\s*$", "", item).strip()
+        if cleaned:
+            line = cleaned
+    if not line:
+        return False
+    decoration_free = re.sub(r"[#*`【】\[\]（）>\-•\s]", "", line)
+    parts = [
+        part
+        for part in re.split(r"[:：=]", decoration_free.rstrip(":：="))
+        if part
+    ]
+    if len(parts) < 2 or parts[0] not in _SUPPLEMENT_LABELS:
+        return False
+    if not any(part not in _LEAD_INS for part in parts[:-1]):
+        return False
+    return not any(
+        word in line for word in ("正式", "最终", "终稿", "结果如下", "实际")
+    )
+
+
 def _decoded_array_at(text: str, index: int):
     """严格解析失败时按「括号配平 + 修复尾逗号 / 单引号」再试一次。
 
@@ -559,9 +589,23 @@ def _normalize_event_date(text: str) -> str | None:
 
         return datetime.strptime(text[:10], "%Y-%m-%d").date().isoformat()
     except ValueError:
-        # 非日期文本（「下周一」等）原样保留：下游同样按不可解析处理，
-        # 这里不臆造日期
-        return text
+        pass
+    # 「2026年3月4号 / 3月4号 / 下周一 / 明天」：与规划侧
+    # entity_normalize.normalize_date 同口径——规划能解析、落库端
+    # _trip_date 只认 ISO，不归一会让整条行程被静默丢弃
+    from utils.clock import today as clock_today
+    from utils.entity_normalize import normalize_date
+
+    normalized = normalize_date(text, clock_today())
+    if normalized:
+        return normalized
+    # 看起来像日期却解析失败（2026年2月30号）：置 null；纯非日期文本
+    # （「下个月再看」等）原样保留，维持旧语义
+    if re.fullmatch(
+        r"(?:\d{4}\s*[年/.\-]\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]?", text
+    ):
+        return None
+    return text
 
 
 def _normalize_result_dates(result: dict) -> dict:
@@ -610,6 +654,70 @@ def _top_level_array_has_multiple_results(text: str) -> bool:
     return substantive > 1
 
 
+def _sequential_objects_have_multiple_results(text: str) -> bool:
+    """顺序出现的多个未标注完整事项对象是否无法确定单一提取。
+
+    对象扫描按位置只保留最后一个：模型用两个顺序对象输出两个事项时，
+    前一个的行目的地 / 日期被静默丢弃，技能却仍报 success——与数组守卫
+    「宁可报错也不静默丢事项」的口径矛盾。只统计未带示例 / 补充标签、
+    且目的地与出发日期都齐全的实质对象，避免把局部尾注误判成第二个事项。
+    """
+    events: set[tuple[str, str]] = set()
+    spans: list[tuple[int, int, dict]] = []
+    prev_end = 0
+    for start, value, end, _looks_like in iter_json_object_spans_with_repair(text):
+        if value is None:
+            if isinstance(end, int):
+                prev_end = max(prev_end, end)
+            continue
+        label_segment = text[prev_end:start]
+        if isinstance(end, int):
+            prev_end = end
+        candidate = _unwrap_result(value)
+        if candidate is None or _plan_score(candidate) <= 0:
+            continue
+        if not (
+            _has_event_value(candidate.get("destination"))
+            and _has_event_value(candidate.get("start_date"))
+        ):
+            continue
+        if (
+            _event_label_is_example(label_segment)
+            or _inside_example_array(text, start)
+            or _event_label_phrase(label_segment) in _SUPPLEMENT_LABELS
+            or _event_label_has_supplement_lead(label_segment)
+        ):
+            continue
+        # 计数 0 / 全 null 的权威空结果不是第二个事项（模板字段残留）
+        if (
+            _is_explicit_empty(candidate)
+            or _is_counted_empty(candidate)
+            or _is_authoritative_empty(candidate)
+        ):
+            continue
+        if isinstance(end, int):
+            spans.append((start, end, candidate))
+    for index, (_start, end, candidate) in enumerate(spans):
+        next_start = spans[index + 1][0] if index + 1 < len(spans) else len(text)
+        label_after = text[end:next_start]
+        # 紧随其后的说明句自称「示例 / 例如 / 格式参考」时指向前一个
+        # 对象（「示例中的日期只是占位，真实结果如下：」）：按回显跳过
+        if any(
+            marker in label_after
+            for marker in ("示例", "例如", "样例", "格式参考")
+        ):
+            continue
+        events.add(
+            (
+                str(candidate.get("destination")).strip(),
+                str(candidate.get("start_date")).strip(),
+            )
+        )
+        if len(events) > 1:
+            return True
+    return False
+
+
 def _select_event_result(text: str) -> dict | None:
     """按位置选事项结果：最后一个实质结果（或显式缺省结果），尾注不顶替。
 
@@ -625,6 +733,11 @@ def _select_event_result(text: str) -> dict | None:
         # 只取最后一个元素、静默丢掉其余事项后当作完整提取
         raise ValueError(
             "事项收集结果包含多个事项对象（顶层 JSON 数组），无法确定单一提取"
+        )
+    if _sequential_objects_have_multiple_results(text):
+        # 顺序对象同样可能承载多个事项：按位置只留最后一个会静默丢弃前面
+        raise ValueError(
+            "事项收集结果包含多个事项对象（顺序对象），无法确定单一提取"
         )
     last_any: dict | None = None
     last_any_end = -1
@@ -680,8 +793,14 @@ def _select_event_result(text: str) -> dict | None:
             complete = _has_event_value(
                 candidate.get("destination")
             ) and _has_event_value(candidate.get("start_date"))
+            # 叙述式尾注（「注：若需调整日期，例如 {…} 请告知」）即使字段
+            # 齐全也不能按位置压过正式的完整提取；纯标签「说明：{完整终稿}」
+            # 仍参与竞争
+            downgrade = _event_label_is_narrative_supplement(
+                label_segment
+            ) or (is_supplement and not complete)
             substantives.append(
-                (candidate, end, label_example, is_supplement and not complete)
+                (candidate, end, label_example, downgrade)
             )
         elif _is_explicit_empty(candidate) or _is_authoritative_empty(candidate):
             if label_example:

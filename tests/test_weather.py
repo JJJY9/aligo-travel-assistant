@@ -1543,6 +1543,100 @@ def test_washington_alias_resolves_to_district_of_columbia(monkeypatch):
     print("✓ 华盛顿解析到特区而非宾州同名小镇")
 
 
+def test_geocode_variant_rejects_cross_country_match(monkeypatch):
+    """原名候选全是本国记录时，「X市」变体不能命中境外同名城市。"""
+    calls = []
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        params = dict(params or {})
+        if "geocoding" in url:
+            calls.append(params.get("name"))
+            if params.get("name") == "河北":
+                return _Response(
+                    {
+                        "results": [
+                            {
+                                "name": "河北",
+                                "latitude": 39.0,
+                                "longitude": 116.0,
+                                "timezone": "Asia/Shanghai",
+                                "feature_code": "PPL",
+                                "country_code": "CN",
+                            }
+                        ]
+                    }
+                )
+            return _Response(
+                {
+                    "results": [
+                        {
+                            "name": "河北市",
+                            "latitude": 36.75,
+                            "longitude": 136.71,
+                            "timezone": "Asia/Tokyo",
+                            "population": 34889,
+                            "feature_code": "PPLA2",
+                            "country_code": "JP",
+                        }
+                    ]
+                }
+            )
+        return _Response(_forecast())
+
+    monkeypatch.setattr(weather.requests, "get", fake_get)
+    weather.clear_weather_cache()
+    data = weather.fetch_weather("河北")
+    assert data["city"] != "河北市", data
+    assert data["timezone"] == "Asia/Shanghai", data
+    assert calls == ["河北", "河北市"], calls
+    print("✓ 地理编码变体拒绝跨国家命中")
+
+
+def test_geocode_variant_accepts_same_country_match(monkeypatch):
+    """同一国家的可信变体仍然采用，不误伤正常城市。"""
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        params = dict(params or {})
+        if "geocoding" in url:
+            if params.get("name") == "青岛":
+                return _Response(
+                    {
+                        "results": [
+                            {
+                                "name": "青岛",
+                                "latitude": 39.33,
+                                "longitude": 121.73,
+                                "timezone": "Asia/Shanghai",
+                                "feature_code": "PPL",
+                                "country_code": "CN",
+                            }
+                        ]
+                    }
+                )
+            return _Response(
+                {
+                    "results": [
+                        {
+                            "name": "青岛市",
+                            "latitude": 36.07,
+                            "longitude": 120.38,
+                            "timezone": "Asia/Shanghai",
+                            "population": 9498000,
+                            "feature_code": "PPLA2",
+                            "country_code": "CN",
+                        }
+                    ]
+                }
+            )
+        return _Response(_forecast())
+
+    monkeypatch.setattr(weather.requests, "get", fake_get)
+    weather.clear_weather_cache()
+    data = weather.fetch_weather("青岛")
+    assert data["city"] == "青岛市", data
+    assert data["timezone"] == "Asia/Shanghai", data
+    print("✓ 同国家变体正常采用")
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -1597,6 +1691,8 @@ if __name__ == "__main__":
         test_geocode_skips_alias_for_trusted_chinese_city,
         test_city_name_variant_guards,
         test_geocode_prefers_trusted_city_variant_for_bare_name,
+        test_geocode_variant_rejects_cross_country_match,
+        test_geocode_variant_accepts_same_country_match,
         test_geocode_variant_strips_city_suffix,
         test_geocode_keeps_untrusted_candidates_when_variant_empty,
         test_washington_alias_resolves_to_district_of_columbia,

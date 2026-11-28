@@ -135,7 +135,7 @@ class MemoryQueryAgent(AgentBase):
         # 或为空时退回编排器下发的 recent_dialogue。
         raw_dialogue = context.get("recent_dialogue")
         session_dialogue = raw_dialogue if isinstance(raw_dialogue, list) else []
-        if self.memory_manager:
+        if self.memory_manager is not None:
             short_term = getattr(self.memory_manager, "short_term", None)
             getter = getattr(short_term, "get_recent_context", None)
             if callable(getter):
@@ -189,6 +189,29 @@ class MemoryQueryAgent(AgentBase):
                 role="assistant"
             )
 
+        if self.memory_manager is None:
+            # 依赖缺失 ≠ 没有记录：静默空记忆会把「未配置」答成确定的
+            # 「你没去过任何地方」并作为成功回合落库
+            logger.warning(
+                "MemoryQueryAgent invoked without memory_manager: "
+                "long-term memory unavailable"
+            )
+            return Msg(
+                name=self.name,
+                content=json.dumps(
+                    {
+                        "status": "error",
+                        "message": (
+                            "记忆暂时不可用（未配置记忆管理器），"
+                            "无法查询历史记录，请稍后重试"
+                        ),
+                        "query": user_query,
+                    },
+                    ensure_ascii=False,
+                ),
+                role="assistant",
+            )
+
         # 获取长期记忆
         trip_history = []
         preferences = {}
@@ -196,7 +219,7 @@ class MemoryQueryAgent(AgentBase):
         current_summary = ""
         memory_unavailable = False
 
-        if self.memory_manager:
+        if self.memory_manager is not None:
             # 行程 / 偏好是阻塞查询（JSON 文件、PostgreSQL 网络往返）：
             # 放到线程池执行，留在事件循环线程会冻结同进程所有 SSE 流
             try:

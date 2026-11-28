@@ -164,7 +164,11 @@ async def plan_trip(user_query: str):
         role="user"
     )
 
-    orchestration_result = await orchestrator.reply(orchestration_input)
+    # 无 memory_manager 时编排层拿不到本轮原话：显式传入，否则改写后的
+    # query 丢「必去 / 预算」等口语约束，校验层只看得到天数
+    orchestration_result = await orchestrator.reply(
+        orchestration_input, user_query=user_query
+    )
     result_data = json.loads(orchestration_result.content)
 
     extracted = _extract_itinerary(result_data)

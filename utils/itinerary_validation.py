@@ -278,6 +278,17 @@ def _clean_must_see(value: str) -> list[str]:
     """把「西湖和灵隐寺」拆成多个必去项，并去掉尾随动词 / 助词。"""
     parts = _split_must_see(value)
     trailing = (
+        # 枚举收尾词（「必去西湖、灵隐寺等」）：不是地名的一部分。
+        # 「等」放最后，先剥「等等 / 等地 / 等著名」再剥裸「等」
+        "等等",
+        "之类",
+        "这些",
+        "那些",
+        "等地",
+        "等著名",
+        "等知名",
+        "等热门",
+        "等",
         "逛逛",
         "看看",
         "玩一玩",
@@ -435,7 +446,11 @@ def _text_duration(text: str) -> int | None:
         if prefix.endswith(("月", "第", "到", "至", "~", "—", "-")):
             continue
         suffix = text[match.end() :].lstrip()
-        if suffix[:1] in ("到", "至", "~", "—", "-"):
+        # 「3天后 / 3天之后 / 3天前」是出发偏移，不是行程长度：
+        # 跳过偏移语，让控制流继续看后面的「一周」等时长表述
+        if suffix.startswith(
+            ("之后", "之前", "以后", "以前", "后", "前", "到", "至", "~", "—", "-")
+        ):
             continue
         number = _duration_number(match.group(1))
         if not number or not 0 < number <= 365:
@@ -454,8 +469,10 @@ def _text_duration(text: str) -> int | None:
         if prefix.endswith(("第", "到", "至", "~", "—", "-")):
             continue
         suffix = text[match.end() :].lstrip()
-        # 「三周年」是年份不是行程长度
-        if suffix[:1] in ("到", "至", "~", "—", "-", "年"):
+        # 「三周年」是年份不是行程长度；「一周后 / 一周前」是出发偏移
+        if suffix.startswith(
+            ("之后", "之前", "以后", "以前", "后", "前", "到", "至", "~", "—", "-", "年")
+        ):
             continue
         number = _duration_number(match.group(1))
         if number and 0 < number * 7 <= 365:
@@ -519,22 +536,31 @@ def extract_requirements(
 
     text = str(user_query or "")
     # 「酒店费用800，预算3000」：显式的 预算 / 总预算 优先；没有时再退化
-    # 到第一个 费用 / 花费 候选（时间 / 数量数字已由正则排除）
+    # 到第一个 费用 / 花费 候选（时间 / 数量数字已由正则排除）。分项前缀
+    # 对 预算 同样生效（「酒店预算800」「机票预算2000」不是整趟上限），且
+    # 显式「总预算」无论出现顺序都压过普通「预算」
     budget_match = None
+    total_match = None
     fallback_match = None
     for candidate in _BUDGET_RE.finditer(text):
-        if candidate.group("kind") in ("预算", "总预算"):
-            budget_match = candidate
-            break
-        if fallback_match is not None:
-            continue
-        # 「酒店费用800 / 机票花费2000」是分项开销；只有「总花费 / 全程费用 /
-        # 裸费用」这类整体表述才退化作为总预算
+        kind = candidate.group("kind")
+        # 「酒店费用800 / 机票花费2000 / 酒店预算800 / 人均预算800」是
+        # 分项开销；只有「总花费 / 全程费用 / 裸费用」这类整体表述才退化
+        # 作为总预算
         prefix = text[max(0, candidate.start() - 4) : candidate.start()]
         if prefix.endswith(_ITEM_COST_PREFIXES):
             continue
+        if kind == "总预算":
+            total_match = candidate
+            break
+        if kind == "预算":
+            if budget_match is None:
+                budget_match = candidate
+            continue
+        if fallback_match is not None:
+            continue
         fallback_match = candidate
-    budget_match = budget_match or fallback_match
+    budget_match = total_match or budget_match or fallback_match
     if budget_match:
         amounts = [
             _budget_amount(budget_match.group("amount"), budget_match.group("unit"))
@@ -660,30 +686,49 @@ def _activities(plan: dict) -> list[dict]:
                 for field in ("time", "title", "name", "activity", "cost", "price", "fee")
             ):
                 return [items]
-            nested = [
-                value for value in items.values() if isinstance(value, dict)
-            ]
+            nested: list[dict] = []
+            for key, value in items.items():
+                if not isinstance(value, dict):
+                    continue
+                # 字典键本身是时间区间（{"09:00-12:00": {...}}）时补回
+                # time 字段：否则时间区间全部丢失、重叠检测整体跳过。
+                # 只认整键恰为区间的形态（morning / late 等标签不注入）
+                key_text = str(key).strip()
+                if "time" not in value and _TIME_RANGE_RE.fullmatch(key_text):
+                    value = {**value, "time": key_text}
+                nested.append(value)
             return nested or [items]
     return []
 
 
+def _parse_time_ranges(value: object) -> tuple[list[tuple[int, int]], bool]:
+    """解析 time 字段里的全部区间；返回 ``(区间列表, 是否含非法区间)``。
+
+    一个活动可能写成「09:00-12:00，14:00-18:00」（午休拆段）：只取第一段
+    会让下午段既不参与本活动、也不参与与其它活动的重叠检测。任一段数值
+    越界时按整条非法处理（与单段行为一致）。
+    """
+    ranges: list[tuple[int, int]] = []
+    for match in _TIME_RANGE_RE.finditer(str(value or "")):
+        hour, minute, next_day, end_hour, end_minute = match.groups()
+        hour, minute = int(hour), int(minute)
+        end_hour, end_minute = int(end_hour), int(end_minute)
+        if hour > 23 or minute > 59 or end_minute > 59:
+            return [], True
+        # 「22:00-24:00」：24:00 是当天结束的合法写法
+        if end_hour > 24 or (end_hour == 24 and end_minute != 0):
+            return [], True
+        start = hour * 60 + minute
+        end = end_hour * 60 + end_minute
+        if next_day:
+            end += 1440
+        ranges.append((start, end))
+    return ranges, False
+
+
 def _parse_time_range(value: object) -> tuple[int, int] | None:
-    match = _TIME_RANGE_RE.search(str(value or ""))
-    if not match:
-        return None
-    hour, minute, next_day, end_hour, end_minute = match.groups()
-    hour, minute = int(hour), int(minute)
-    end_hour, end_minute = int(end_hour), int(end_minute)
-    if hour > 23 or minute > 59 or end_minute > 59:
-        return None
-    # 「22:00-24:00」：24:00 是当天结束的合法写法
-    if end_hour > 24 or (end_hour == 24 and end_minute != 0):
-        return None
-    start = hour * 60 + minute
-    end = end_hour * 60 + end_minute
-    if next_day:
-        end += 1440
-    return start, end
+    ranges, _invalid = _parse_time_ranges(value)
+    return ranges[0] if ranges else None
 
 
 def _number(value: object) -> float | None:
@@ -784,14 +829,14 @@ def validate_itinerary(
         intervals: list[tuple[int, int, str]] = []
         for activity in _activities(plan):
             raw_time = activity.get("time")
-            parsed = _parse_time_range(raw_time)
+            ranges, has_invalid = _parse_time_ranges(raw_time)
             label = str(
                 activity.get("title")
                 or activity.get("name")
                 or activity.get("activity")
                 or raw_time
             )
-            if parsed is None:
+            if has_invalid or not ranges:
                 # 形态是「HH:MM-HH:MM」却解析失败 = 时/分越界（25:00 /
                 # 10:99）；与「没写时间 / 未支持写法」不同，不能静默跳过，
                 # 否则非法时间既不报错也不参与重叠检测
@@ -806,22 +851,41 @@ def validate_itinerary(
                         }
                     )
                 continue
-            start, end = parsed
-            if end <= start:
-                # 跨午夜（22:00-02:00 / 20:00-次日01:00）是合法安排；
-                # 零长度或超过 12 小时的反向区间（15:00-09:00）仍是非法时间
-                if end == start or end + 1440 - start > 12 * 60:
-                    issues.append(
-                        {
-                            "code": "invalid_time_range",
-                            "message": (
-                                f"第 {day_index} 天「{label}」的结束时间不晚于开始时间"
-                            ),
-                        }
+            activity_ranges: list[tuple[int, int]] = []
+            bad_reverse = False
+            for start, end in ranges:
+                if end <= start:
+                    # 跨午夜（22:00-02:00 / 20:00-次日01:00）是合法安排；
+                    # 零长度或超过 12 小时的反向区间（15:00-09:00）仍是非法时间
+                    if end == start or end + 1440 - start > 12 * 60:
+                        issues.append(
+                            {
+                                "code": "invalid_time_range",
+                                "message": (
+                                    f"第 {day_index} 天「{label}」的结束时间不晚于开始时间"
+                                ),
+                            }
+                        )
+                        bad_reverse = True
+                        break
+                    end += 1440
+                activity_ranges.append((start, end))
+            if bad_reverse:
+                continue
+            # 同一活动的多段区间（「09:00-12:00，14:00-18:00」）先合并：
+            # 首尾相接 / 自身重叠的段不能自己与自己报冲突
+            activity_ranges.sort()
+            merged_ranges: list[tuple[int, int]] = []
+            for start, end in activity_ranges:
+                if merged_ranges and start <= merged_ranges[-1][1]:
+                    merged_ranges[-1] = (
+                        merged_ranges[-1][0],
+                        max(merged_ranges[-1][1], end),
                     )
-                    continue
-                end += 1440
-            intervals.append((start, end, label))
+                else:
+                    merged_ranges.append((start, end))
+            for start, end in merged_ranges:
+                intervals.append((start, end, label))
         intervals.sort(key=lambda item: (item[0], item[1]))
         for previous, current in zip(intervals, intervals[1:]):
             if current[0] < previous[1]:

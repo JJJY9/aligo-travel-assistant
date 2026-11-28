@@ -47,7 +47,8 @@ async def plan_trip(user_query: str):
     rewritten_query = intention_data.get("rewritten_query", user_query)
 
     # 2. 事项收集（传入 context 格式，与 OrchestrationAgent 一致）
-    context = {"rewritten_query": rewritten_query, "user_preferences": {}}
+    # user_query 传用户原话：rewritten_query 常丢「必去 / 预算」等约束
+    context = {"rewritten_query": rewritten_query, "user_query": user_query, "user_preferences": {}}
     event_input = Msg(name="Orchestrator", content=json.dumps({"context": context}), role="user")
     event_agent = EventCollectionAgent(name="EventCollectionAgent", model=model)
     event_result = await event_agent.reply(event_input)
