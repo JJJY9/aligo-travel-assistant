@@ -31,3 +31,32 @@ def ci_find(haystack: str, needle: str) -> int:
         return index
     match = re.search(re.escape(needle), haystack, re.IGNORECASE)
     return match.start() if match else -1
+
+
+# 空白折叠的分块大小（测试会临时调小以覆盖块边界）：只在空白边界切块，
+# token 不会被切开，输出与整条 split-join 逐字符一致
+_WHITESPACE_CHUNK = 1 << 20
+
+
+def collapsed_whitespace(text: str) -> str:
+    """与 ``" ".join(text.split())`` 逐字符等价，按空白边界分块限制峰值内存。
+
+    导入允许 50MB 级单条消息：整条 ``split()`` 会为每个 token 各建一个
+    str（45M 字符单条消息实测峰值多出约 800MB）。会话搜索的多词查询回退
+    与 CLI 摘要共用本实现，避免 Web / CLI 两条路径口径分叉。
+    """
+    n = len(text)
+    if n <= _WHITESPACE_CHUNK:
+        return " ".join(text.split())
+    pieces: list[str] = []
+    start = 0
+    while start < n:
+        end = min(start + _WHITESPACE_CHUNK, n)
+        # 块边界右移到空白之后：token 不会被切成两半
+        while end < n and not text[end].isspace():
+            end += 1
+        tokens = text[start:end].split()
+        if tokens:
+            pieces.append(" ".join(tokens))
+        start = end
+    return " ".join(pieces)

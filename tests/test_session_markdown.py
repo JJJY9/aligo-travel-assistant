@@ -595,6 +595,44 @@ def test_preview_scan_matches_join_and_stops_on_huge_message():
     print("✓ 会话预览对超大消息只扫描前缀")
 
 
+def test_title_scan_bounds_memory_on_long_unbroken_token():
+    """短词 + 超长无空白 token：只按 span 切片，不再复制整段 token。"""
+    import tracemalloc
+
+    from utils.session_title import (
+        normalized_preview_from_content,
+        session_title_from_content,
+    )
+
+    content = "hi " + "y" * 2_000_000
+    expected = " ".join(content.split())[:40]
+    tracemalloc.start()
+    try:
+        assert session_title_from_content(content) == expected
+        peak_title = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak_title < 1_000_000, peak_title
+    preview = normalized_preview_from_content(content, 80)
+    assert preview == " ".join(content.split())[:80] + "…"
+    print("✓ 标题派生对超长连续 token 不再物化整段")
+
+
+def test_auto_title_skips_blank_user_messages():
+    """首条用户消息为空白时继续找后续提问（列表 / 详情 / 导出同口径）。"""
+    from utils.session_title import auto_title_from_messages
+
+    messages = [
+        {"role": "user", "content": "   "},
+        {"role": "assistant", "content": "好的"},
+        {"role": "user", "content": "第二个问题"},
+    ]
+    assert auto_title_from_messages(messages) == "第二个问题"
+    assert auto_title_from_messages([{"role": "user", "content": "  "}]) == ""
+    assert auto_title_from_messages(None) == ""
+    print("✓ 自动标题跳过空白用户消息")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -631,4 +669,6 @@ if __name__ == "__main__":
     test_escape_replace_chain_matches_charwise()
     test_title_scan_stops_at_40_chars_on_huge_message()
     test_preview_scan_matches_join_and_stops_on_huge_message()
+    test_title_scan_bounds_memory_on_long_unbroken_token()
+    test_auto_title_skips_blank_user_messages()
     print("\n全部通过")

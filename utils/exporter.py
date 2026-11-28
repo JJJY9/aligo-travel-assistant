@@ -15,7 +15,7 @@ from utils.console import strip_terminal_controls
 from utils.json_safe import sanitize_json
 from utils.session_markdown import sanitize_body
 from utils.stored_message import render_stored_message
-from utils.timestamps import display_local_timestamp
+from utils.timestamps import display_local_timestamp, to_aware
 
 _CELL_BREAK = re.compile(r"[\r\n]+")
 
@@ -78,6 +78,22 @@ def sanitize_backup_data(data: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _exported_at_display(value: Any) -> str:
+    """导出时间展示：统一为带偏移的秒级 ISO（与 Web format=md 同形）。
+
+    CLI 写入的 ``exported_at`` 是 naive 本地墙钟 + 微秒：原样展示会让
+    导出文件跨时区无法判断时间，也与 Web Markdown / 会话导出不一致。
+    改展示层不动备份 JSON 里的字段（导入端按微秒宽度做体积占位）。
+    """
+    aware = to_aware(value)
+    if aware is None:
+        return str(value) if value not in (None, "") else "-"
+    try:
+        return aware.astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return str(value)
+
+
 def render_markdown(data: dict[str, Any]) -> str:
     """把导出数据渲染为 Markdown 文本。"""
     lines = [
@@ -85,7 +101,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         "",
         f"- 用户 ID: {data.get('user_id', '-')}",
         f"- 会话 ID: {data.get('session_id', '-')}",
-        f"- 导出时间: {data.get('exported_at', '-')}",
+        f"- 导出时间: {_exported_at_display(data.get('exported_at'))}",
         "",
         "## 用户偏好",
         "",

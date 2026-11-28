@@ -183,6 +183,20 @@ def test_render_cache_key_holds_content_and_counts_budget():
     print("✓ 渲染缓存键为原文且预算计入原文长度")
 
 
+def test_render_handles_unhashable_role():
+    """损坏记忆里的 role 是 list/dict：缓存键不可哈希不能让会话永久 500。"""
+    from utils.stored_message import render_stored_message_with_meta
+
+    assert (
+        render_stored_message({"role": ["user"], "content": "hello"}) == "hello"
+    )
+    rendered, meta = render_stored_message_with_meta(
+        {"role": {"x": 1}, "content": "hi"}
+    )
+    assert rendered == "hi" and meta is None
+    print("✓ 非字符串 role 按原文渲染（缓存键归一）")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -211,4 +225,5 @@ if __name__ == "__main__":
     finally:
         _mp_render.undo()
     test_render_cache_key_holds_content_and_counts_budget()
+    test_render_handles_unhashable_role()
     print("\n全部通过")

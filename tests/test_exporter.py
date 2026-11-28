@@ -488,6 +488,19 @@ def test_claim_export_path_is_exclusive(tmp_path):
     assert claim_export_path(target) is False
 
 
+def test_markdown_exported_at_carries_offset():
+    """CLI Markdown 导出时间为带偏移 ISO（与 Web format=md / 会话导出同形）。"""
+    from datetime import datetime
+
+    md = render_markdown(_base_data())
+    line = next(
+        line for line in md.splitlines() if line.startswith("- 导出时间:")
+    )
+    value = line.split(":", 1)[1].strip()
+    assert datetime.fromisoformat(value).tzinfo is not None, value
+    print("✓ 用户数据 Markdown 导出时间带时区偏移")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -507,6 +520,7 @@ if __name__ == "__main__":
     test_write_export_files_matches_export_files_bytes()
     test_export_user_names_are_casefold_unique()
     test_export_files_json_is_nan_safe_and_md_written()
+    test_markdown_exported_at_carries_offset()
     test_markdown_chat_body_escapes_html_and_backslash_cells()
     import shutil
 

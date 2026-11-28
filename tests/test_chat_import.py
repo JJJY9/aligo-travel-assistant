@@ -686,3 +686,26 @@ def test_prepare_import_keeps_untimestamped_round_together():
     a2_key = keys[3]
     assert a2_key == p2_key, (p2_key, a2_key)
     print("✓ 整轮缺时间戳时问答同锚点、顺序不倒挂")
+
+
+def test_filter_keeps_answer_of_new_question_despite_same_text():
+    """跨轮同文回答：新提问的回答不能被目标库另一轮的同文回答吞掉。"""
+    existing = Counter(
+        {
+            ("s1", "user", "谢谢"): 1,
+            ("s1", "assistant", "不客气，祝您旅途愉快。"): 1,
+        }
+    )
+    messages = [
+        {"role": "user", "content": "帮我看看北京天气", "session_id": "s1"},
+        {
+            "role": "assistant",
+            "content": "不客气，祝您旅途愉快。",
+            "session_id": "s1",
+        },
+    ]
+    kept = filter_import_messages(messages, existing)
+    assert kept == messages, kept
+    # 目标库里的同文回答仍保留给原有那一轮，不被扣减
+    assert existing[("s1", "assistant", "不客气，祝您旅途愉快。")] == 1
+    print("✓ 新提问的跨轮同文回答不被去重吞掉")

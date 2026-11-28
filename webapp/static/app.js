@@ -1083,6 +1083,9 @@ function startEditUserNode(node, originalText) {
   if (foot) foot.remove();
   node.classList.add("editing");
   let saving = false;
+  // 一次编辑对话框对应一个回退幂等令牌：失败重试复用同一令牌，服务端
+  // 回放已删除的结果，不会按同文 expect 再删更早的一轮
+  const rollbackId = randomId();
 
   const form = document.createElement("div");
   form.className = "user-edit-form";
@@ -1191,7 +1194,7 @@ function startEditUserNode(node, originalText) {
       const turnId =
         (lastAssistant && lastAssistant.dataset && lastAssistant.dataset.turnId) ||
         "";
-      mismatch = await deleteLastTurn(originalText, turnId);
+      mismatch = await deleteLastTurn(originalText, turnId, rollbackId);
     } catch (error) {
       saving = false;
       input.dataset.saving = "0";
@@ -1323,6 +1326,9 @@ function renderAssistantNode(markdown, options = {}) {
   if (meta && typeof meta.client_turn_id === "string" && meta.client_turn_id) {
     node.dataset.turnId = meta.client_turn_id;
   }
+  // 回退幂等令牌随节点生成：同一次「重新生成」的重试复用，直到节点被
+  // 成功移除；不会影响下一次合法重新生成
+  node.dataset.rollbackId = randomId();
   const bubble = document.createElement("div");
   bubble.className = "bubble answer";
   bubble.innerHTML = renderMarkdown(markdown || "（无内容）");
@@ -1380,14 +1386,16 @@ function formatUsage(usage, elapsed) {
   return parts.join(" · ");
 }
 
-async function deleteLastTurn(expect, turnId = "") {
+async function deleteLastTurn(expect, turnId = "", rollbackId = "") {
   // expect 放在 JSON body：CLI / 备份导入产生的长提问没有 4000 字上限，
   // 放进查询串会撞 FastAPI max_length（且 percent-encoding 会超过 h11
   // 请求行上限）；DELETE + 查询串仍保留给外部 API 兼容。
   // turn_id：服务端确认「最后一轮确实是本轮」才删除——另一标签页 / CLI
   // 并发追加同文提问时，只按提问原文匹配会误删对方刚写入的问答
+  // rollback_id：回退操作的幂等令牌，响应丢失后的重试回放首次结果
   const body = { user_id: state.userId, expect };
   if (turnId) body.turn_id = turnId;
+  if (rollbackId) body.rollback_id = rollbackId;
   const result = await getJSON(
     `/api/sessions/${encodeURIComponent(state.sessionId)}/last-turn`,
     {
@@ -1540,7 +1548,9 @@ async function regenerate(node, text) {
     try {
       const turnId =
         (node && node.dataset && node.dataset.turnId) || "";
-      mismatched = await deleteLastTurn(text, turnId);
+      const rollbackId =
+        (node && node.dataset && node.dataset.rollbackId) || randomId();
+      mismatched = await deleteLastTurn(text, turnId, rollbackId);
     } catch (error) {
       setBusy(false);
       restoreChip();
