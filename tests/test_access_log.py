@@ -120,6 +120,28 @@ def test_json_formatter_merges_access_fields():
     print("✓ JSON formatter 输出合法 JSON（访问字段在顶层）")
 
 
+def test_format_controls_stripped():
+    """双向 / 零宽格式符不能进入访问日志（bidi 查看器可被视觉篡改）。"""
+    rlo = chr(0x202E)  # RIGHT-TO-LEFT OVERRIDE
+    zwsp = chr(0x200B)
+    bom = chr(0xFEFF)
+    line = format_access_log(
+        "GET", f"/api/{rlo}health{zwsp}{bom}", 200, 1.0, f"r{zwsp}id", fmt="text"
+    )
+    assert line == "GET /api/health -> 200 (1ms) [rid]", line
+    data = json.loads(
+        format_access_log("GET", f"/api/{rlo}health", 200, 1.0, "rid", fmt="json")
+    )
+    assert data["path"] == "/api/health"
+    # ZWJ 组合 emoji 不在剥离范围（合法组合不受影响）
+    family = "👨‍👩"
+    assert family in format_access_log("GET", f"/{family}", 200, 1.0, "rid")
+    # request_id 允许 [ ] 等可见 ASCII：文本格式同样转义，避免伪造字段
+    line = format_access_log("GET", "/api/x", 200, 1.0, "a]b", fmt="text")
+    assert line.endswith("[a%5Db]"), line
+    print("✓ 访问日志剥离双向 / 零宽格式符")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -135,6 +157,7 @@ if __name__ == "__main__":
         test_json_format()
         test_env_switch(mp)
         test_json_formatter_merges_access_fields()
+        test_format_controls_stripped()
     finally:
         mp.undo()
     import _caplog_shim

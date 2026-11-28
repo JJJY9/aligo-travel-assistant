@@ -455,6 +455,61 @@ def test_persist_failure_rolls_back_staged_user_message():
     print("✓ 落库失败回滚暂存提问")
 
 
+def test_cancelled_persist_failure_is_logged():
+    """断连/停止时落库失败必须留下 WARNING（此前整轮丢失完全不可见）。"""
+    import logging
+
+    from utils.errors import MemoryPersistenceError
+
+    runtime, _base = _make_runtime()
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowFail(_FakeMemory):
+        def persist_turn(self, user_content, assistant_content, should_commit=None):
+            started.set()
+            release.wait(10)
+            raise MemoryPersistenceError("连接中断")
+
+    runtime.memory = _SlowFail()
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("agents.conversation")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.WARNING)
+    try:
+
+        async def scenario():
+            task = asyncio.ensure_future(runtime.ask("你好"))
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            release.set()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await runtime.drain_pending_persist()
+
+        asyncio.run(scenario())
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    warnings = [
+        record.getMessage()
+        for record in records
+        if "整轮落库失败" in record.getMessage()
+    ]
+    assert warnings, [record.getMessage() for record in records]
+    assert "连接中断" in warnings[0]
+    print("✓ 断连时落库失败有 WARNING")
+
+
 def test_malformed_recent_context_entries_are_skipped():
     """可解析但形状不对的短期条目不能让 _build_context 抛 KeyError。"""
     runtime, memory = _make_runtime()
@@ -2209,6 +2264,7 @@ if __name__ == "__main__":
     test_deferred_memory_skipped_when_persist_vetoed()
     test_persist_veto_rolls_back_staged_question()
     test_persist_failure_rolls_back_staged_user_message()
+    test_cancelled_persist_failure_is_logged()
     test_summary_inputs_off_event_loop()
     test_recent_summary_short_term_read_off_event_loop()
     test_model_output_with_lone_surrogate_is_sanitized()

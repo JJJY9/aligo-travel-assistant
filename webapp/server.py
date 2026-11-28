@@ -70,6 +70,7 @@ from context.storage import (
     get_shared_redis_client,
 )
 from utils.access_log import (
+    MAX_LOG_TEXT,
     JsonLogFormatter,
     _safe_log_text,
     access_log_format,
@@ -246,6 +247,16 @@ def _route_path(scope: dict[str, Any]) -> str:
     if raw != "/":
         raw = raw.rstrip("/") or "/"
     return raw
+
+
+def _is_api_path(route_path: str) -> bool:
+    """裸 ``/api`` 与 ``/api/`` 归一后同为 ``/api``，也属于 API 前缀。
+
+    归一化的 rstrip 会把 ``/api/`` 变成 ``/api``，只判 ``startswith("/api/")``
+    会让这两个路径绕过访问日志、未匹配 404 指标与 no-store 缓存头。
+    """
+    return route_path == "/api" or route_path.startswith("/api/")
+
 
 # 只有环回地址视为「仅本机」；其它地址启动时提示需要反向代理做认证 / HTTPS
 def _is_loopback_host(host: str) -> bool:
@@ -622,8 +633,12 @@ class RequestContextMiddleware:
 
         headers = {key.lower(): value for key, value in scope.get("headers") or []}
         incoming = headers.get(b"x-request-id", b"").decode("latin-1").strip()
+        # 只删除控制字符与不可打印字符（保留可见 ASCII）：trace parent
+        # （trace-1:span-2）、base64 形态（+/=）与 X-Cloud-Trace-Context 的
+        # 斜杠都要原样回声，否则跨系统链路关联被静默破坏。空格一并排除，
+        # 文本格式访问日志因此无需额外转义即可分词。
         request_id = (
-            re.sub(r"[^A-Za-z0-9._-]", "", incoming)[:64] or uuid.uuid4().hex[:12]
+            re.sub(r"[^\x21-\x7e]", "", incoming)[:64] or uuid.uuid4().hex[:12]
         )
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
@@ -695,7 +710,7 @@ class RequestContextMiddleware:
                     for key, value in headers_list
                     if key.lower() == b"cache-control"
                 ]
-                if route_path.startswith("/api/"):
+                if _is_api_path(route_path):
                     if not cache_values:
                         headers_list.append((b"cache-control", b"no-store"))
                     elif not any(b"no-store" in value.lower() for value in cache_values):
@@ -862,7 +877,7 @@ class RequestContextMiddleware:
                 account_status = 499
             # 被 Host 白名单拒绝的请求无论打哪个路径都要可观测（DNS rebinding
             # 扫描常直接探测 /），其余非 /api 路径保持不记访问日志
-            if route_path.startswith("/api/") or host_rejected:
+            if _is_api_path(route_path) or host_rejected:
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 logger.info(
                     "%s",
@@ -892,10 +907,13 @@ class RequestContextMiddleware:
                     elapsed_ms,
                     # SSE 长连接 / 客户端中止（499）的持续时间不能计入延迟分位；
                     # 流式路由上的路由前拒绝（307/308/413/429/503）不是长连接：
-                    # 只有 2xx 才算真正进入流式输出（3xx 是尾斜杠重定向）
+                    # 只有 2xx 才算真正进入流式输出（3xx 是尾斜杠重定向）。
+                    # 导出流（_ExportLeaseResponse）同理：elapsed 包含客户端
+                    # 下载速度，慢链路一次大导出就能把 avg / max 永久抬高。
                     streaming=(
                         account_status == 499
                         or stream_failed
+                        or bool(state_obj.get("aligo_export_stream"))
                         or (
                             metric_path == "/api/chat/stream"
                             and account_status < 300
@@ -904,10 +922,14 @@ class RequestContextMiddleware:
                     # 不受限流、可被扫描无限次触发的协议级响应只计请求数，
                     # 不能替换延迟样本窗口（否则 P95 被亚毫秒探测稀释到
                     # 近 0）：Host 拒绝、未匹配 404、路由前 307/308/413
-                    # （route 为 None）以及部分匹配的 405（端点未执行）
+                    # （route 为 None）以及部分匹配的 405（端点未执行）。
+                    # 408 同理：读请求体超时发生在端点执行与鉴权 / 限流之前，
+                    # 零写入，客户端声明 Content-Length 后挂起即可注入 60s
+                    # （导入 300s）耗时样本并永久钉住 max。
                     count_only=(
                         route is None
                         or account_status == 405
+                        or account_status == 408
                         or metric_path == "__host_rejected__"
                         or metric_path == _UNMATCHED_METRIC_PATH
                     ),
@@ -1704,8 +1726,13 @@ class _SessionTurnLease:
                 await runtime.drain_pending_persist(timeout_sec=remaining)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - 落库失败已由回合自身映射
-            logger.debug("等待记忆落库失败", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - 落库失败已由回合自身映射
+            # 断连收尾是落库失败的最后观测点；不记录 traceback（可能含未
+            # 脱敏路径），只写脱敏后的单行摘要
+            logger.warning(
+                "等待记忆落库失败：%s",
+                _safe_log_text(redact_paths(exc))[:MAX_LOG_TEXT],
+            )
 
     def release(self) -> None:
         if self._released:
@@ -3302,7 +3329,9 @@ def _rate_limit_info(state: AligoWebApp) -> dict[str, Any]:
         backend == "memory" and configured
     )
     # 键级损坏（WRONGTYPE）只影响单个键（该键回退进程内计数），不并入
-    # 桶级 degraded：单独暴露数量与样本，健康检查 / 指标才发现得了
+    # 桶级 degraded：单独暴露数量，健康检查 / 指标才发现得了。完整键
+    # （含客户端 IP 与 user_id）不随 /api/metrics 回显——该端点无鉴权，
+    # 与 /api/health 只暴露计数的口径保持一致；原文留在服务端告警日志。
     corrupt_keys = sorted(
         {
             name
@@ -3315,7 +3344,6 @@ def _rate_limit_info(state: AligoWebApp) -> dict[str, Any]:
         "configured": configured,
         "degraded": degraded,
         "corrupt_keys": len(corrupt_keys),
-        "corrupt_key_samples": corrupt_keys[:5],
         "user_limit": state.rate_limiter.limit,
         "ip_limit": state.ip_limiter.limit,
         "kb_limit": state.kb_limiter.limit,
@@ -3955,14 +3983,20 @@ def _open_long_term(
         raise
     except MemoryPersistenceError as exc:
         logger.warning(
-            "打开长期记忆失败（%s，strict）：%s", user_id, redact_paths(exc)
+            "打开长期记忆失败（%s，strict）：%s",
+            user_id,
+            _safe_log_text(redact_paths(exc))[:MAX_LOG_TEXT],
         )
         raise HTTPException(
             status_code=_persistence_failure_status(exc),
             detail=_persistence_failure_detail(exc, None),
         ) from exc
     except Exception as exc:  # noqa: BLE001 - 存储故障统一可重试的 503
-        logger.warning("打开长期记忆失败（%s）：%s", user_id, redact_paths(exc))
+        logger.warning(
+            "打开长期记忆失败（%s）：%s",
+            user_id,
+            _safe_log_text(redact_paths(exc))[:MAX_LOG_TEXT],
+        )
         raise _storage_failure("存储暂不可用", exc) from exc
 
 
@@ -5660,6 +5694,14 @@ def create_app(model: Any = None) -> FastAPI:
                     for key, value in response.headers.items()
                     if key.lower() not in {"content-length", "content-type"}
                 }
+                # 打标让中间件把导出流的传输时长排除在延迟分位之外（与 SSE
+                # 同口径）：中间件 await 到响应体发送完，elapsed 包含客户端
+                # 下载速度，慢链路一次大导出就会污染 avg / max。
+                request = kwargs.get("request")
+                if request is not None:
+                    request.scope.setdefault("state", {})[
+                        "aligo_export_stream"
+                    ] = True
                 return _ExportLeaseResponse(
                     _content(),
                     state.export_slots.release,
@@ -6778,7 +6820,8 @@ def create_app(model: Any = None) -> FastAPI:
                     removed_hidden = set()
                 for hidden in sorted(removed_hidden, key=str):
                     existing.pop(hidden, None)
-                    logger.info("清理空值偏好条目: %s", hidden)
+                    # %r：PG 存量脏键可含换行 / ESC，转义后再进日志
+                    logger.info("清理空值偏好条目: %r", hidden)
             # 只拦「恰好在上限、本次新增类型」：已越限的历史账号（上限
             # 上线前的存量）继续可用，与存储写层 / 导入基线豁免同口径
             if (
@@ -6814,9 +6857,9 @@ def create_app(model: Any = None) -> FastAPI:
             for shadow in shadow_keys:
                 try:
                     if store.delete_preference(shadow):
-                        logger.info("清理影子偏好条目: %s", shadow)
+                        logger.info("清理影子偏好条目: %r", shadow)
                 except Exception:  # noqa: BLE001 - 清理失败不阻断本次写入
-                    logger.warning("清理影子偏好失败: %s", shadow)
+                    logger.warning("清理影子偏好失败: %r", shadow)
         except HTTPException:
             raise
         except ValueError as exc:

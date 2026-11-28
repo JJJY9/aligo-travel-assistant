@@ -98,6 +98,9 @@ class CheckpointStore:
         # 文件名 → 归属哈希缓存：裁剪只在超限时读取负载解析归属，缓存后
         # 稳态（容量已满、缓存已热）不再读盘
         self._owner_cache: dict[str, str] = {}
+        # 瞬时读失败只记一次 INFO：prune / clear_scope 会反复读同一文件，
+        # 不记则每次重试刷屏
+        self._read_fail_logged: set[str] = set()
         self.root.mkdir(parents=True, exist_ok=True)
         with self._lock:
             self._clean_temp_files()
@@ -125,9 +128,21 @@ class CheckpointStore:
             # 暂时不可读（Windows 共享冲突 / 句柄耗尽 / I/O 抖动）：内容
             # 未证实损坏，保留文件，否则重试会重复执行子智能体；用哨兵
             # 与「不存在」区分，写路径不得在未知状态上整份覆盖
-            logger.debug(
-                "读取检查点暂时失败，保留文件：%s（%s）", path.name, exc
-            )
+            #
+            # 记 INFO 而非 DEBUG：Web 根日志 INFO 下要能看见「读失败 → 已
+            # 完成的子步骤可能重跑」这一因果；path.name 即键哈希可关联；
+            # 同一文件只记一次，避免 prune / clear_scope 反复刷屏
+            fname = path.name
+            if fname not in self._read_fail_logged:
+                if len(self._read_fail_logged) >= 1024:
+                    self._read_fail_logged.clear()
+                self._read_fail_logged.add(fname)
+                logger.info(
+                    "读取检查点暂时失败，保留文件：%s（%s）；"
+                    "已保存的子步骤可能重跑",
+                    fname,
+                    exc,
+                )
             return _UNREADABLE
         try:
             data = json.loads(raw)
@@ -422,9 +437,13 @@ class CheckpointStore:
                 # 状态未知时整份覆盖会清空此前已保存的步骤（随后重试把
                 # 已成功的子智能体全部重跑）：跳过本次写入，等下一次成功
                 # 读取后再合并。丢一步结果比丢整份安全
+                # scope 是 user:session 原始键：日志只写哈希前缀，避免把
+                # 身份信息落进日志，同时仍可跨事件关联同一轮
                 logger.warning(
-                    "读取检查点暂时失败，跳过本次写入以免覆盖已保存步骤：%s",
+                    "读取检查点暂时失败，跳过本次写入以免覆盖已保存步骤："
+                    "%s（scope=%s）",
                     step,
+                    self._digest(scope)[:16] if scope else "-",
                 )
                 return
             state = state or {}

@@ -6606,7 +6606,8 @@ def test_rate_limit_info_reports_corrupt_keys_without_degrading():
     info = server_module._rate_limit_info(state)
     assert info["degraded"] is False, "键级损坏不并入桶级 degraded"
     assert info["corrupt_keys"] == 1
-    assert info["corrupt_key_samples"] == ["aligo:ratelimit:user:k1"]
+    # 完整键含客户端 IP / user_id：/api/metrics 无鉴权，只暴露计数
+    assert "corrupt_key_samples" not in info
 
     app = create_app(model=UsageTrackingModel(_FakeModel()))
     data = TestClient(app).get("/api/health").json()
@@ -11435,6 +11436,22 @@ def test_request_id_header():
     client = _client()
     response = client.get("/api/health", headers={"X-Request-ID": "trace-abc-123"})
     assert response.headers.get("x-request-id") == "trace-abc-123"
+
+    # trace parent / base64 形态的可见 ASCII 必须原样透传（跨系统链路关联）
+    for value in ("trace-1:span-2", "YWJj+/==", "cloud/1234"):
+        echoed = client.get(
+            "/api/health", headers={"X-Request-ID": value}
+        ).headers.get("x-request-id")
+        assert echoed == value, (value, echoed)
+
+    # 超长截断到 64
+    long_id = "x" * 70
+    assert (
+        client.get("/api/health", headers={"X-Request-ID": long_id}).headers.get(
+            "x-request-id"
+        )
+        == "x" * 64
+    )
 
     generated = client.get("/api/health").headers.get("x-request-id", "")
     assert re.fullmatch(r"[0-9a-f]{12}", generated), generated
@@ -20494,3 +20511,95 @@ def test_summary_cache_invalidation_scoped_to_user(monkeypatch):
         _cleanup(user_id)
     assert seen == [user_id], seen
     print("✓ 摘要缓存失效按用户收敛")
+
+
+def test_slow_body_408_not_counted_in_latency(monkeypatch):
+    """读体超时 408 只计请求数：慢客户端不能注入耗时样本或钉住 max。"""
+    from utils.metrics import REQUEST_METRICS
+    from webapp import server as server_module
+
+    monkeypatch.setattr(server_module, "BODY_READ_TIMEOUT_SEC", 0.05)
+    REQUEST_METRICS.reset()
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    events: list[tuple] = []
+
+    async def receive():
+        if not events:
+            events.append(("chunk",))
+            return {"type": "http.request", "body": b"{", "more_body": True}
+        await asyncio.sleep(10)
+        return {"type": "http.request", "body": b"}", "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            events.append((message["status"],))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/chat",
+        "raw_path": b"/api/chat",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"content-length", b"2"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    try:
+        asyncio.run(app(scope, receive, send))
+        snapshot = REQUEST_METRICS.snapshot()
+        assert snapshot["requests_total"] == 1, snapshot
+        assert snapshot["by_status"].get("408") == 1, snapshot
+        # 读体超时发生在端点执行之前：不进入 avg / max / P95 样本
+        assert snapshot["duration_samples"] == 0, snapshot
+        assert snapshot["max_duration_ms"] == 0.0, snapshot
+    finally:
+        REQUEST_METRICS.reset()
+    print("✓ 慢速请求体 408 不计入延迟分位")
+
+
+def test_bare_api_path_is_observable():
+    """裸 /api 与 /api/ 的 404 同样写访问日志 / 指标，并带 no-store。"""
+    from utils.metrics import REQUEST_METRICS
+
+    REQUEST_METRICS.reset()
+    client = _client()
+    try:
+        for path in ("/api", "/api/"):
+            response = client.get(path)
+            assert response.status_code == 404, (path, response.status_code)
+            assert "no-store" in response.headers.get("cache-control", ""), path
+        snapshot = REQUEST_METRICS.snapshot()
+        # 两次 404 都归入未匹配路径（归一一后都是 /api）
+        assert snapshot["by_path"].get("__unmatched__") == 2, snapshot
+        assert snapshot["by_status"].get("404") == 2, snapshot
+    finally:
+        REQUEST_METRICS.reset()
+    print("✓ 裸 /api 探测可观测且 no-store")
+
+
+def test_export_stream_excluded_from_latency_samples():
+    """导出流的传输时长不计入延迟分位（与 SSE 长连接同口径）。"""
+    from utils.metrics import REQUEST_METRICS
+
+    REQUEST_METRICS.reset()
+    client = _client()
+    user = _unique_user("web_test_export_metric")
+    try:
+        response = client.get("/api/export", params={"user_id": user})
+        assert response.status_code == 200, response.text
+        snapshot = REQUEST_METRICS.snapshot()
+        assert snapshot["requests_total"] == 1, snapshot
+        assert snapshot["by_status"].get("200") == 1, snapshot
+        assert snapshot["duration_samples"] == 0, snapshot
+        assert snapshot["max_duration_ms"] == 0.0, snapshot
+    finally:
+        _cleanup(user)
+        REQUEST_METRICS.reset()
+    print("✓ 导出流不计入延迟分位")

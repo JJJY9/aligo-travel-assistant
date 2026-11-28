@@ -5,6 +5,7 @@
 """
 import importlib.util
 import inspect
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -13,7 +14,10 @@ from typing import Any
 from agentscope.agent import AgentBase
 from rich.console import Console
 
+from utils.log_redact import redact_paths
 from utils.skill_paths import resolve_skills_root, skill_scripts
+
+logger = logging.getLogger(__name__)
 
 # 每个技能脚本只执行一次：Web 每个会话都会构造一个注册器（上限 50），
 # 不复用模块会让同一技能被重复 exec，模块级状态按会话复制（RAG 嵌入
@@ -51,7 +55,10 @@ class LazyAgentRegistry:
         self.model = model
         self.cache = cache
         self.memory_manager = memory_manager
-        self.console = console if console is not None else Console()
+        # 未注入时不自建 Console：Web 进程的 stdout 不是日志通道，纯文本
+        # 进度行会破坏 LOG_FORMAT=json 的「每行合法 JSON」契约
+        self._console_injected = console is not None
+        self.console = console
         # 同一注册器的「查缓存 → 加载 → 写缓存」串行化：并发请求同一技能
         # 不会各实例化一份、向不同调用方返回不同实例
         self._load_lock = threading.RLock()
@@ -78,7 +85,14 @@ class LazyAgentRegistry:
         }
 
     def _say(self, text: str) -> None:
-        """装饰性输出：控制台编码不兼容 / 输出流异常时忽略，绝不能因此让技能加载失败。"""
+        """装饰性输出：控制台编码不兼容 / 输出流异常时忽略，绝不能因此让技能加载失败。
+
+        未注入控制台（Web / 后台）时改走 debug 日志：直接 print 会往
+        stdout 写纯文本，而 Web 进程的 stdout 只应承载服务本身的输出。
+        """
+        if self.console is None:
+            logger.debug("%s", text)
+            return
         try:
             self.console.print(text)
         except Exception:  # noqa: BLE001 - 日志输出不参与加载语义
@@ -268,9 +282,20 @@ class LazyAgentRegistry:
             return agent_instance
 
         except Exception as e:
-            self._say(f"[red]✗ 加载 {agent_name} 失败: {e}[/red]")
-            import traceback
-            traceback.print_exc()
+            safe = redact_paths(e)
+            if self._console_injected:
+                self._say(f"[red]✗ 加载 {agent_name} 失败: {safe}[/red]")
+                import traceback
+
+                traceback.print_exc()
+            else:
+                # Web / 无控制台：只写一条合法日志（单行、已脱敏），
+                # 不把 traceback 直接打到 stderr（会夹在 JSON 日志行之间）
+                logger.error(
+                    "技能加载失败 %s: %s",
+                    agent_name,
+                    " ".join(str(safe).split())[:300],
+                )
             raise
 
     def __setitem__(self, agent_name: str, agent: Any) -> None:

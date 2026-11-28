@@ -33,6 +33,7 @@ from context.short_term_memory import (
     session_key,
     tomb_key,
 )
+from utils.access_log import _safe_log_text
 from utils.errors import MemoryPersistenceError
 from utils.log_redact import redact_secret
 
@@ -205,7 +206,7 @@ def _get_redis_client(url: str, force: bool = False, wait: bool = True):
             _mark_failed(f"redis:{url}")
             logger.warning(
                 "Redis 不可用（%s），短期记忆回退为进程内实现",
-                redact_secret(exc),
+                _safe_log_text(redact_secret(exc)),
             )
             return None
         with _redis_lock:
@@ -418,7 +419,7 @@ def create_long_term_memory(
             _mark_failed(f"postgres:{dsn}")
             logger.warning(
                 "PostgreSQL 不可用（%s），长期记忆回退为 JSON 文件",
-                redact_secret(exc),
+                _safe_log_text(redact_secret(exc)),
             )
             if strict:
                 _ACTUAL_BACKEND["long_term"] = "json"
@@ -489,7 +490,7 @@ def _probe_postgres_backend(dsn: str) -> bool:
             _mark_failed(key)
             logger.warning(
                 "PostgreSQL 健康探测失败（%s），长期记忆按 JSON 上报",
-                redact_secret(exc),
+                _safe_log_text(redact_secret(exc)),
             )
             return False
         _ACTUAL_BACKEND["long_term"] = "postgres"

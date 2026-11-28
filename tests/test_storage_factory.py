@@ -8567,3 +8567,50 @@ def test_actual_filename_normalization_alias(monkeypatch):
     )
     assert store._actual_memory_filename(nfc_name) == nfc_name
     print("✓ 规范等价别名的真实文件名回退")
+
+
+def test_postgres_fallback_log_is_single_line(monkeypatch):
+    """psycopg 的 ERROR+DETAIL 多行错误不能把单行 WARNING 拆成多条日志。"""
+    import logging
+
+    from config import STORAGE_CONFIG as _STORAGE_CONFIG
+
+    monkeypatch.setitem(_STORAGE_CONFIG, "redis_url", "")
+    dsn = "postgresql://u:p@127.0.0.1:1/logline"
+    monkeypatch.setitem(_STORAGE_CONFIG, "postgres_dsn", dsn)
+    storage.reset_failure_cache()
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("context.storage")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.WARNING)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError(
+            'connection failed: FATAL:  password authentication failed\n'
+            'DETAIL:  Role "aligo" does not exist.\x1b[2J'
+        )
+
+    monkeypatch.setattr(storage, "_create_postgres_memory", _boom)
+    try:
+        memory = storage.create_long_term_memory("u-logline", tempfile.mkdtemp())
+        assert isinstance(memory, LongTermMemory)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        storage.reset_failure_cache()
+    messages = [
+        record.getMessage()
+        for record in records
+        if "PostgreSQL 不可用" in record.getMessage()
+    ]
+    assert messages, [record.getMessage() for record in records]
+    assert "\n" not in messages[0] and "\x1b" not in messages[0], messages[0]
+    assert "DETAIL" in messages[0], messages[0]
+    print("✓ PG 回退告警单行化")

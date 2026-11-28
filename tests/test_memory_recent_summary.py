@@ -161,6 +161,11 @@ def test_summary_failure_logs_are_redacted():
         assert "Failed to generate long-term summary" in joined
         assert key not in joined, joined
         assert "***" in joined, joined
+        # 不再为同一异常单独写 Traceback：错误体（可能含换行 / ESC）只记
+        # 一条脱敏后的单行摘要
+        assert "Traceback:" not in joined, joined
+        for message in handler.messages:
+            assert "\n" not in message and "\r" not in message, message[:80]
         print("✓ 摘要失败日志已脱敏")
     finally:
         logger.removeHandler(handler)

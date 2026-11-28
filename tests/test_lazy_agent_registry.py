@@ -155,6 +155,41 @@ def test_import_failure_propagates(monkeypatch):
     print("✓ 技能导入失败向上抛出")
 
 
+def test_failure_without_console_logs_and_stays_quiet(monkeypatch):
+    """未注入控制台（Web）时：不往 stdout 写纯文本，不往 stderr 打 traceback。"""
+    import contextlib
+    import logging
+
+    registry = _registry(monkeypatch, {"broken": _BROKEN_SOURCE})
+    assert registry.console is None
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("agents.lazy_agent_registry")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.DEBUG)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with pytest.raises(RuntimeError, match="boom at import"):
+                registry["broken"]
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    assert out.getvalue() == "", out.getvalue()
+    assert "Traceback" not in err.getvalue(), err.getvalue()
+    errors = [r.getMessage() for r in records if r.levelno == logging.ERROR]
+    assert any("技能加载失败" in message for message in errors), [
+        r.getMessage() for r in records
+    ]
+    print("✓ Web 侧技能加载失败只写日志、不污染 stdout/stderr")
+
+
 def test_missing_agent_class(monkeypatch):
     registry = _registry(monkeypatch, {"empty": _NO_AGENT_SOURCE})
     with pytest.raises(ValueError, match="No AgentBase"):
@@ -404,7 +439,9 @@ def test_console_can_be_injected(monkeypatch):
     registry = LazyAgentRegistry(model="fake-model", cache={}, console=injected)
     assert registry.console is injected
     default = LazyAgentRegistry(model="fake-model", cache={})
-    assert default.console is not injected, "未注入时保持自建控制台（Web / 测试）"
+    # 未注入时不自建 Console：Web 进程的 stdout 不是日志通道，纯文本
+    # 进度行会破坏 LOG_FORMAT=json 的 JSON-lines 契约（_say 改走 debug）
+    assert default.console is None, "未注入控制台时不应自建 Console"
     print("✓ LazyAgentRegistry 支持注入调用方控制台")
 
 
@@ -419,6 +456,7 @@ if __name__ == "__main__":
         test_discovers_and_caches_agents,
         test_unknown_agent,
         test_import_failure_propagates,
+        test_failure_without_console_logs_and_stays_quiet,
         test_missing_agent_class,
         test_keys_include_legacy_names,
         test_names_resolve_case_insensitively,

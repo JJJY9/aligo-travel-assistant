@@ -1846,7 +1846,8 @@ class OrchestrationAgent(AgentBase):
             logger.warning("清理影子偏好失败（%d 条）", len(shadows))
             return
         for key in sorted(removed, key=str):
-            logger.info("清理影子偏好条目: %s", key)
+            # %r：影子键可含控制字符（带换行的存量键），转义后进日志
+            logger.info("清理影子偏好条目: %r", key)
 
     def _apply_single_preference(
         self, pref_type: str, pref_value: Any, pref_action: str

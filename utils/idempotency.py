@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import threading
 import time
 from collections import OrderedDict
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 IdempotencyKey = tuple[str, str, str, str]
 
@@ -78,20 +81,23 @@ class IdempotencyCache:
             self._entries.move_to_end(key)
             return copy.deepcopy(payload)
 
-    def _evict_fair_locked(self) -> None:
+    def _evict_fair_locked(self) -> tuple[IdempotencyKey, bool] | None:
         """超上限时先清过期、再按用户公平淘汰（调用方已持有 ``self._lock``）。
 
         过期条目不会再被回放却仍占名额：直接按条目数选 victim 会把活跃
         用户仍在 TTL 内的新鲜条目（可能是断连回合的 ``__incomplete__``
         标记）挤出，公平性承诺在过期条目堆积时不成立。先弹一条已过期
         的最旧条目；调用方在仍超限时会再次进入，循环必然收敛。
+
+        返回 ``(被淘汰的键, 是否为 __incomplete__ 标记)``：悬空标记的淘汰
+        是「重试会重复执行并二次落库」的因果事件，调用方需在锁外告警。
         """
         if self.ttl_sec:
             now = time.monotonic()
             for key, (created_at, _) in self._entries.items():
                 if now - created_at > self.ttl_sec:
                     self._entries.pop(key)
-                    return
+                    return key, False
         counts: dict[str, int] = {}
         for key in self._entries:
             counts[key[0]] = counts.get(key[0], 0) + 1
@@ -105,21 +111,34 @@ class IdempotencyCache:
         for key, (_, payload) in self._entries.items():
             if key[0] == victim_user and not _is_incomplete(payload):
                 self._entries.pop(key)
-                return
+                return key, False
         for key, (_, payload) in self._entries.items():
             if not _is_incomplete(payload):
                 self._entries.pop(key)
-                return
+                return key, False
         # 极端情形（缓存里全是标记）才淘汰最旧的标记，保证循环收敛
-        self._entries.popitem(last=False)
+        key, (_, payload) = self._entries.popitem(last=False)
+        return key, _is_incomplete(payload)
 
     def put(self, key: IdempotencyKey, payload: dict[str, Any]) -> None:
         """写入完成响应；超上限时按用户公平淘汰最久未使用的条目。"""
+        evicted_marker_user: str | None = None
         with self._lock:
             self._entries[key] = (time.monotonic(), copy.deepcopy(payload))
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_entries:
-                self._evict_fair_locked()
+                evicted = self._evict_fair_locked()
+                if evicted is not None and evicted[1]:
+                    evicted_marker_user = evicted[0][0]
+        if evicted_marker_user is not None:
+            # 锁外记录（日志 IO 不占缓存锁）；用户标识只写哈希，不回显原文
+            logger.warning(
+                "幂等防重标记被淘汰（user=%s）：该键的断连重试将重新执行，"
+                "可能二次落库",
+                hashlib.blake2b(
+                    str(evicted_marker_user).encode("utf-8"), digest_size=6
+                ).hexdigest(),
+            )
 
     def clear(self) -> None:
         with self._lock:

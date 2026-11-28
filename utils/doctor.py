@@ -367,14 +367,23 @@ def check_skills() -> CheckResult:
     root = resolve_skills_root()
     scripts = skill_scripts(root)
     if scripts:
-        problems = []
+        # 两类问题的后果不同：SKILL.md 缺失 / frontmatter 非法会让技能根本
+        # 不被登记（意图提示里看不到）；agent.py 有问题时 SKILL.md 仍合
+        # 法、技能照常被宣传，只是首次调度必然失败——不能套同一句“不会
+        # 出现在意图提示中”，否则误导排障方向。
+        md_problems: list[str] = []
+        agent_problems: list[str] = []
+        loadable = 0
         for name in sorted(scripts):
             script_path = Path(scripts[name])
-            problem = _skill_md_problem(script_path) or _agent_script_problem(
-                script_path
-            )
-            if problem:
-                problems.append(f"{name}（{problem}）")
+            md_problem = _skill_md_problem(script_path)
+            agent_problem = _agent_script_problem(script_path)
+            if md_problem:
+                md_problems.append(f"{name}（{md_problem}）")
+            elif agent_problem:
+                agent_problems.append(f"{name}（{agent_problem}）")
+            if not md_problem and not agent_problem:
+                loadable += 1
         # frontmatter name 是 SkillLoader 的字典键：两个技能写同名时后
         # 加载者覆盖前者，其中一个永远不会出现在意图提示里，doctor 必须
         # 报出来（目录名不同名也一样）
@@ -387,20 +396,42 @@ def check_skills() -> CheckResult:
             for skill_name, dirs in name_owners.items()
             if len(dirs) > 1
         }
+        details: list[str] = []
+        if md_problems:
+            details.append(
+                "、".join(md_problems)
+                + "：这些技能不会出现在意图提示中，模型可能无法调度"
+            )
+        if agent_problems:
+            details.append(
+                "、".join(agent_problems)
+                + "：这些技能仍会出现在意图提示中，首次调度会失败"
+                "（语法错误 / 缺少 AgentBase 子类）"
+            )
         if duplicates:
-            problems.append(
+            details.append(
                 "frontmatter name 重复："
                 + "、".join(
                     f"{skill_name}（{', '.join(dirs)}）"
                     for skill_name, dirs in sorted(duplicates.items())
                 )
+                + "：同名技能只保留一个，其余目录的同名技能被遮蔽"
             )
-        if problems:
+        if loadable == 0:
+            # 与「目录下没有脚本」同口径：全部损坏 = 没有可调度技能，
+            # 门禁（cli.py doctor --json | jq '.status == "ok"'）必须失败
+            return CheckResult(
+                "技能目录",
+                STATUS_FAIL,
+                f"{len(scripts)} 个技能全部损坏，无可调度技能（{root}）；"
+                + "；".join(details),
+            )
+        if details:
             return CheckResult(
                 "技能目录",
                 STATUS_WARN,
-                f"{len(scripts)} 个技能（{root}）；" + "、".join(problems)
-                + "：这些技能不会出现在意图提示中，模型可能无法调度",
+                f"{len(scripts)} 个技能（{root}，{loadable} 个可调度）；"
+                + "；".join(details),
             )
         return CheckResult("技能目录", STATUS_OK, f"{len(scripts)} 个技能（{root}）")
     if not root.is_dir():

@@ -218,6 +218,48 @@ def test_retriable_error_is_raised():
     raise AssertionError("可重试错误被吞掉：reply() 应向上抛出 ConnectionError")
 
 
+class _NoisyBoomModel:
+    """可重试错误，但错误体是多行、含 ESC、超长的上游页面（网关 502）"""
+
+    async def __call__(self, messages):
+        raise ConnectionError("gateway\n" + "A" * 5000 + "\x1b[2J\r\n")
+
+
+def test_retriable_error_log_is_single_line_and_bounded():
+    """失败日志不能把上游错误体原样写入：单行化 + 200 字符上限。"""
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("agents.intention_agent")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.ERROR)
+    try:
+        agent = IntentionAgent(name="IntentionAgent", model=_NoisyBoomModel())
+        try:
+            asyncio.run(agent.reply([_user_msg()]))
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("可重试错误应向上抛出")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    assert records, "可重试错误必须留下 ERROR 日志"
+    for record in records:
+        message = record.getMessage()
+        assert "\n" not in message and "\r" not in message, message[:80]
+        assert "\x1b" not in message, message[:80]
+        assert len(message) <= len("Intent recognition failed (retriable): ") + 200
+    print("✓ 意图失败日志单行化且限长")
+
+
 def test_permanent_llm_error_is_raised():
     """401 等 4xx 模型调用失败必须上抛：否则熔断器把 LLM 不可用记为成功。"""
     agent = IntentionAgent(name="IntentionAgent", model=_AuthBoomModel())
@@ -928,6 +970,7 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     _tmp_registry.install()
     test_retriable_error_is_raised()
+    test_retriable_error_log_is_single_line_and_bounded()
     test_permanent_llm_error_is_raised()
     test_empty_response_is_retriable_error()
     test_http_200_error_body_is_llm_error()
