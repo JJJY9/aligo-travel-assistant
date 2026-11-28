@@ -1233,6 +1233,63 @@ def test_skills_check_warns_on_broken_agent_script(monkeypatch):
     print("✓ agent.py 语法 / 子类校验")
 
 
+def _make_skill_root(tmp: str):
+    """构造技能目录夹具：返回 (root, add) 供技能自检用例复用。"""
+    root = Path(tmp)
+
+    def add(name, source, skill_md=None):
+        script_dir = root / name / "script"
+        script_dir.mkdir(parents=True)
+        (script_dir / "agent.py").write_text(source, encoding="utf-8")
+        if skill_md is None:
+            skill_md = f"---\nname: {name}\ndescription: d\n---\n"
+        if skill_md is not False:
+            (root / name / "SKILL.md").write_text(skill_md, encoding="utf-8")
+
+    return root, add
+
+
+_GOOD_AGENT = (
+    "from agentscope.agent import AgentBase\nclass A(AgentBase):\n    pass\n"
+)
+
+
+def test_skills_check_distinguishes_problem_sources(monkeypatch):
+    """SKILL.md 问题 → 不会出现在意图提示；agent.py 问题 → 仍会宣传但调度失败。"""
+    from utils import skill_paths
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, add = _make_skill_root(tmp)
+        add("good", _GOOD_AGENT)
+        add("syntax", "class Broken(AgentBase:\n")
+        add("missingmd", _GOOD_AGENT, skill_md=False)
+        monkeypatch.setattr(skill_paths, "resolve_skills_root", lambda: root)
+        result = check_skills()
+    assert result.status == STATUS_WARN, result.detail
+    assert "missingmd（缺少 SKILL.md）" in result.detail
+    assert "这些技能不会出现在意图提示中" in result.detail
+    assert "syntax（agent.py 语法错误" in result.detail
+    assert "仍会出现在意图提示中，首次调度会失败" in result.detail
+    print("✓ 技能问题按来源分措辞")
+
+
+def test_skills_check_fails_when_all_broken(monkeypatch):
+    """脚本存在但全部损坏 = 无可调度技能：与零脚本同口径返回 FAIL。"""
+    from utils import skill_paths
+    from utils.doctor import has_failures
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, add = _make_skill_root(tmp)
+        add("syntax", "class Broken(AgentBase:\n")
+        add("noclass", "VALUE = 1\n")
+        monkeypatch.setattr(skill_paths, "resolve_skills_root", lambda: root)
+        result = check_skills()
+    assert result.status == STATUS_FAIL, result
+    assert "全部损坏" in result.detail, result.detail
+    assert has_failures([result]), "全部损坏必须让 doctor 门禁失败"
+    print("✓ 技能全部损坏 → FAIL")
+
+
 def test_dependencies_include_web_stack(monkeypatch):
     """fastapi / uvicorn 是 Web 硬依赖，装坏时 doctor 不能报核心依赖 ok。"""
     from utils import doctor as doctor_module
@@ -1293,6 +1350,8 @@ if __name__ == "__main__":
         test_knowledge_base_hf_model_unverified_warns,
         test_skills_check_warns_on_broken_skill_md,
         test_skills_check_warns_on_broken_agent_script,
+        test_skills_check_distinguishes_problem_sources,
+        test_skills_check_fails_when_all_broken,
         test_dependencies_include_web_stack,
         test_skills_check_duplicate_frontmatter_names,
         test_storage_probe_sets_statement_timeout,

@@ -196,6 +196,41 @@ def test_eviction_falls_back_to_oldest_marker():
     print("✓ 全标记时淘汰最旧标记")
 
 
+def test_eviction_of_incomplete_marker_is_logged():
+    """标记被淘汰是「断连重试将重复执行」的因果事件：必须打 WARNING。
+
+    普通完成响应的淘汰保持静默（高基数），只有防重标记的淘汰告警。
+    """
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("utils.idempotency")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.WARNING)
+    try:
+        markers = IdempotencyCache(max_entries=1, ttl_sec=600)
+        markers.put(make_key("u1", "s", "m1"), {"__incomplete__": True})
+        markers.put(make_key("u2", "s", "m2"), {"__incomplete__": True})
+        regular = IdempotencyCache(max_entries=1, ttl_sec=600)
+        regular.put(make_key("v1", "s", "m"), {"ok": True})
+        regular.put(make_key("v2", "s", "m"), {"ok": True})
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    assert len(records) == 1, [record.getMessage() for record in records]
+    message = records[0].getMessage()
+    assert "幂等防重标记被淘汰" in message
+    assert "u1" not in message, "用户标识必须哈希后输出"
+    print("✓ 幂等防重标记淘汰有 WARNING 且用户标识脱敏")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -221,4 +256,5 @@ if __name__ == "__main__":
     test_eviction_tie_targets_most_entries_owner()
     test_eviction_spares_incomplete_markers()
     test_eviction_falls_back_to_oldest_marker()
+    test_eviction_of_incomplete_marker_is_logged()
     print("\n全部通过")

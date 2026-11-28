@@ -17,6 +17,7 @@ from .long_term_memory import LongTermMemory
 from .storage import create_long_term_memory, create_short_term_memory
 from config import STORAGE_CONFIG
 from utils import tombstones
+from utils.access_log import MAX_LOG_TEXT, _safe_log_text
 from utils.json_parser import extract_json_from_async_response
 from utils.json_safe import sanitize_json
 from utils.log_redact import redact_secret
@@ -1002,12 +1003,11 @@ class MemoryManager:
             )
             self.last_summary_unavailable = True
             logger.error(
-                "Failed to generate long-term summary: %s", redact_secret(e)
+                "Failed to generate long-term summary: %s",
+                _safe_log_text(redact_secret(e))[:MAX_LOG_TEXT],
             )
-            import traceback
-            logger.error(
-                "Traceback: %s", redact_secret(traceback.format_exc())
-            )
+            # 不再单独写 Traceback：traceback 必然重复同一异常文本，
+            # 上游 4xx/5xx 错误体（可含换行 / ESC）会被整段写两遍
             return ""
 
     async def get_recent_summary_async(
@@ -1119,7 +1119,8 @@ class MemoryManager:
                 time.monotonic() + _RECENT_SUMMARY_FAILURE_COOLDOWN_SEC
             )
             logger.warning(
-                "生成最近对话摘要失败: %s", redact_secret(exc)
+                "生成最近对话摘要失败: %s",
+                _safe_log_text(redact_secret(exc))[:MAX_LOG_TEXT],
             )
             return ""
 

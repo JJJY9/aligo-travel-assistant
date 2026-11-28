@@ -19,6 +19,19 @@ MAX_METHOD_TEXT = 16
 _warned_formats: set[str] = set()
 
 
+# 双向 / 零宽格式符：不渲染为字符，但会让 bidi-aware 的日志查看器重排或
+# 隐藏路径（%E2%80%AE 等 percent-encoded UTF-8 经 uvicorn 解码后进入路径）。
+# 故意不含 U+200C / U+200D（ZWJ 组合 emoji 必需），也不并入 _safe_log_text：
+# 后者同时服务一般消息与异常文本，全局剥离会破坏消息里的 emoji。
+_FORMAT_CONTROLS = re.compile(
+    "[؜­​‎‏‪-‮⁠⁦-⁩﻿]"
+)
+
+
+def _strip_format_controls(value: str) -> str:
+    return _FORMAT_CONTROLS.sub("", value)
+
+
 def _safe_log_text(value: object) -> str:
     """去掉控制字符：uvicorn 会 percent-decode 路径，%0A 可伪造整行日志。
 
@@ -78,8 +91,9 @@ def format_access_log(
 ) -> str:
     """格式化一条访问日志（调用方以单个字符串参数传给 logger）。"""
     mode = (fmt or access_log_format()).strip().lower()
-    safe_method = _safe_log_text(method)[:MAX_METHOD_TEXT]
-    safe_path = _safe_log_text(path)[:MAX_LOG_TEXT]
+    safe_method = _strip_format_controls(_safe_log_text(method))[:MAX_METHOD_TEXT]
+    safe_path = _strip_format_controls(_safe_log_text(path))[:MAX_LOG_TEXT]
+    safe_request_id = _strip_format_controls(_safe_log_text(request_id))
     if mode == "json":
         return json.dumps(
             {
@@ -88,13 +102,14 @@ def format_access_log(
                 "path": safe_path,
                 "status": int(status),
                 "duration_ms": round(float(elapsed_ms), 1),
-                "request_id": _safe_log_text(request_id),
+                "request_id": safe_request_id,
             },
             ensure_ascii=False,
         )
     return (
         f"{safe_method} {_escape_text_delimiters(safe_path)} -> {status} "
-        f"({float(elapsed_ms):.0f}ms) [{_safe_log_text(request_id)}]"
+        f"({float(elapsed_ms):.0f}ms) "
+        f"[{_escape_text_delimiters(safe_request_id)}]"
     )
 
 

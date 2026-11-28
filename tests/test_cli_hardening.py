@@ -203,6 +203,38 @@ def test_doctor_falls_back_without_rich(monkeypatch):
     print("✓ rich 缺失时 doctor 退回纯文本")
 
 
+def test_cli_logging_writes_formatted_warnings_to_stderr():
+    """CLI 初始化根日志：WARNING 带时间/级别/来源写 stderr，INFO 默认不输出。"""
+    import logging
+
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    for handler in saved_handlers:
+        root.removeHandler(handler)
+    err = io.StringIO()
+    old_stderr = sys.stderr
+    try:
+        sys.stderr = err
+        try:
+            cli._configure_cli_logging()
+            logging.getLogger("utils.llm_resilience").warning("retry 1/2")
+            logging.getLogger("utils.llm_resilience").info("hidden-info")
+        finally:
+            sys.stderr = old_stderr
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+    output = err.getvalue()
+    assert "WARNING" in output and "utils.llm_resilience" in output, output
+    assert "retry 1/2" in output, output
+    assert "hidden-info" not in output, "默认 WARNING 不应把 INFO 灌进交互界面"
+    print("✓ CLI 日志格式化写入 stderr")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -227,4 +259,5 @@ if __name__ == "__main__":
             case(mp)
         finally:
             mp.undo()
+    test_cli_logging_writes_formatted_warnings_to_stderr()
     print("\n全部通过")

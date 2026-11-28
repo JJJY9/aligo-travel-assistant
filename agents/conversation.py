@@ -928,7 +928,15 @@ class ConversationRuntime:
         failed = object()
         try:
             outcome = pending.result()
-        except Exception:  # noqa: BLE001 - 落库失败由回滚兜底
+        except Exception as exc:  # noqa: BLE001 - 落库失败由回滚兜底
+            # 断连 / 用户停止时 ask() 已被取消，只有这个回调能观测落库
+            # 结果：不记录的话整轮丢失完全不可见（回滚只撤回提问，不补写）
+            logger.warning(
+                "整轮落库失败（会话 %s/%s）：%s",
+                self.user_id,
+                self.session_id,
+                redacted_exc_text(exc),
+            )
             outcome = failed
         success = outcome is not False and outcome is not failed
         if turn_state is not None:

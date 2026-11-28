@@ -23,7 +23,7 @@ from typing import Any
 from agentscope.agent import AgentBase
 from agentscope.message import Msg
 
-from utils.access_log import _safe_log_text
+from utils.access_log import MAX_LOG_TEXT, _safe_log_text
 from utils.agent_names import SKILL_AGENT_NAMES, canonical_agent_name
 from utils.json_parser import (
     extract_json_from_async_response,
@@ -872,7 +872,7 @@ class IntentionAgent(AgentBase):
             if is_retriable_error(e):
                 logger.error(
                     "Intent recognition failed (retriable): %s",
-                    _redact_error_text(e),
+                    _safe_log_text(_redact_error_text(e))[:MAX_LOG_TEXT],
                 )
                 raise
             if is_permanent_llm_error(e):
@@ -881,11 +881,12 @@ class IntentionAgent(AgentBase):
                 # 检查永远看不到故障，必须同样上抛
                 logger.error(
                     "Intent recognition failed (permanent LLM error): %s",
-                    _redact_error_text(e),
+                    _safe_log_text(_redact_error_text(e))[:MAX_LOG_TEXT],
                 )
                 raise
             logger.error(
-                "Intent recognition failed: %s", _redact_error_text(e)
+                "Intent recognition failed: %s",
+                _safe_log_text(_redact_error_text(e))[:MAX_LOG_TEXT],
             )
             # 返回默认结果；reasoning 会随 _meta 落库与 SSE 下发，错误文本
             # 可能夹带上游网关的密钥 / 内部地址，必须先脱敏

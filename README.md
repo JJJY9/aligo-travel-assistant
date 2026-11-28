@@ -625,7 +625,7 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 
 **接口观测与限流**
 
-- 所有 `/api/` 响应带 `X-Request-ID` 头（透传请求头中的值，否则自动生成 12 位十六进制）；错误详情也会附带请求 ID，便于排查。
+- 所有 `/api/` 响应带 `X-Request-ID` 头（透传请求头中的值：只删除控制字符与空格等不可打印字符，保留 `:`、`/`、`+`、`=` 等可见 ASCII（trace parent / base64 形态可原样关联），超 64 字符截断；请求头缺失或清洗后为空时自动生成 12 位十六进制）；错误详情也会附带请求 ID，便于排查。
 - 访问日志默认输出单行文本（方法 / 路径 / 状态 / 耗时 / 请求 ID）；设置 `LOG_FORMAT=json` 后，应用日志（含访问日志）每行输出为**合法 JSON**（`time` / `level` / `logger` + `event=http_request` 等字段），便于日志采集与检索；uvicorn 自身的启动 / access 日志保持原格式。
 - 静态资源与 JSON 响应启用 gzip（≥1KB）；`/api/chat/stream` 的 SSE 事件流保持不压缩，避免缓冲破坏实时进度。
 - 系统自检：记忆面板「运行自检」调用 `/api/doctor`，展示 Python 版本、核心 / RAG 依赖、大模型配置、版本一致性（`pyproject.toml` / wheel 元数据 / `index.html` 静态资源 `?v=` / `utils/version.py`）、技能目录（发现数量）、记忆存储后端（配置 Redis / PostgreSQL 时检查连通性）、嵌入模型文件、知识库状态；勾选「检查 LLM 连通性」时额外发起一次真实健康检查（默认不请求网络）。

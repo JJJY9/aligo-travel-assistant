@@ -498,6 +498,55 @@ def test_unlink_if_unchanged_respects_replaced_file():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_transient_read_logged_once_and_scope_hashed(monkeypatch):
+    """瞬时读失败要可见且不刷屏；写路径告警带 scope 哈希、不落原始键。"""
+    import logging
+
+    store, root = _store()
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("utils.execution_checkpoint")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        store.save("u1:s1:t1:d", {"steps": {"a": 1}})
+        path = store._path("u1:s1:t1:d")
+        real_read_text = Path.read_text
+
+        def flaky_read_text(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError(13, "被其它进程短暂占用")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", flaky_read_text)
+        assert store.load("u1:s1:t1:d") is None
+        assert store.load("u1:s1:t1:d") is None  # 同一文件不重复记录
+        infos = [r for r in records if r.levelno == logging.INFO]
+        assert len(infos) == 1, [r.getMessage() for r in infos]
+        assert "已保存的子步骤可能重跑" in infos[0].getMessage()
+
+        records.clear()
+        store.update_step("u1:s1:t1:d", "b", {"x": 1}, scope="u1:s1")
+        warnings = [r for r in records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1, [r.getMessage() for r in warnings]
+        message = warnings[0].getMessage()
+        assert hashlib.sha256("u1:s1".encode("utf-8")).hexdigest()[:16] in message
+        assert "u1:s1" not in message, "原始 user:session 键不能进日志"
+        monkeypatch.setattr(Path, "read_text", real_read_text)
+        assert store.load("u1:s1:t1:d")["steps"] == {"a": 1}
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ 瞬时读失败 INFO 只记一次；写告警带 scope 哈希")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -535,6 +584,11 @@ if __name__ == "__main__":
     mp = _pytest.MonkeyPatch()
     try:
         test_clear_scope_transient_read_error_keeps_other_scope(mp)
+    finally:
+        mp.undo()
+    mp = _pytest.MonkeyPatch()
+    try:
+        test_transient_read_logged_once_and_scope_hashed(mp)
     finally:
         mp.undo()
     print("\n全部通过")

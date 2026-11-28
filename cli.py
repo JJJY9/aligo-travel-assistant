@@ -6,6 +6,7 @@ Aligo 商旅助手 - CLI 交互界面
 import asyncio
 import contextlib
 import inspect
+import logging
 import os
 import re
 import signal
@@ -8228,6 +8229,38 @@ def _print_stdout(text: str, end: str = "\n") -> None:
             pass
 
 
+def _configure_cli_logging() -> None:
+    """CLI 进程的根日志：共享模块的 WARNING / ERROR 带时间、级别与来源。
+
+    此前 CLI 从不配置 logging：INFO 诊断全部丢失，WARNING / ERROR 由
+    ``logging.lastResort`` 裸写 stderr（无时间、无级别、无 logger 名），
+    与 Web 进程的格式不一致，排障时无法定位来源。
+    """
+    root = logging.getLogger()
+    if root.handlers:
+        return
+
+    class _StderrHandler(logging.StreamHandler):
+        # 动态解析 sys.stderr：与 lastResort 同口径，避免 handler 持有
+        # PipeSafeTextIO 包装前的旧流，也避免 pytest capsys 换流后日志
+        # 写到已失效的捕获对象
+        @property
+        def stream(self):
+            return sys.stderr
+
+        @stream.setter
+        def stream(self, value):  # noqa: ARG002 - 与 StreamHandler 签名一致
+            pass
+
+    handler = _StderrHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    root.addHandler(handler)
+    # 默认 WARNING：不把共享模块的 INFO 灌进 Rich 交互界面
+    root.setLevel(logging.WARNING)
+
+
 def main():
     """主函数：一次 Ctrl-C 中断交互外的命令时干净退出（无 traceback）。"""
     try:
@@ -8248,6 +8281,9 @@ def _main_impl():
             sys.stdout = PipeSafeTextIO(sys.stdout)
         if not isinstance(sys.stderr, PipeSafeTextIO):
             sys.stderr = PipeSafeTextIO(sys.stderr)
+    # 日志初始化放在管道包装之后：一次性命令的告警也经 PipeSafeTextIO
+    # 保护（下游 | head 关闭时静默丢弃，不以 120 退出）
+    _configure_cli_logging()
     if len(sys.argv) > 1:
         arg = sys.argv[1].strip().lower()
         if arg in {"--version", "-v"}:

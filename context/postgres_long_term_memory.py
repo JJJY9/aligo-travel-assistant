@@ -20,6 +20,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from utils.access_log import _safe_log_text
 from utils.chat_import import (
     filter_import_messages,
     prepare_import_messages,
@@ -398,7 +399,8 @@ class PostgresLongTermMemory:
                     # 由其创建）；本进程照常启用，读取最多稍慢。不标记
                     # schema 完成，下次构造重试。
                     logger.warning(
-                        "等待表结构初始化锁超时，跳过 DDL: %s", redact_secret(exc)
+                        "等待表结构初始化锁超时，跳过 DDL: %s",
+                        _safe_log_text(redact_secret(exc))
                     )
                     return False
                 if locked:
@@ -435,7 +437,8 @@ class PostgresLongTermMemory:
                             )
                         except Exception as exc:  # noqa: BLE001 - 仅提示，写入仍有 advisory lock 保护
                             logger.warning(
-                                "无法创建 trip_id 唯一索引: %s", redact_secret(exc)
+                                "无法创建 trip_id 唯一索引: %s",
+                                _safe_log_text(redact_secret(exc))
                             )
                         try:
                             # 读取按 created_at 排序（恢复的旧消息 created_at
@@ -462,7 +465,7 @@ class PostgresLongTermMemory:
                         except Exception as exc:  # noqa: BLE001 - 仅影响读取性能
                             logger.warning(
                                 "无法创建消息时间索引（读取会稍慢）: %s",
-                                redact_secret(exc),
+                                _safe_log_text(redact_secret(exc)),
                             )
                         try:
                             # 会话级操作（详情 / 删除 / 编辑末条 / 改名 / 置顶 /
@@ -496,7 +499,7 @@ class PostgresLongTermMemory:
                         except Exception as exc:  # noqa: BLE001 - 仅影响会话读取性能
                             logger.warning(
                                 "无法创建消息会话索引（会话读取会稍慢）: %s",
-                                redact_secret(exc),
+                                _safe_log_text(redact_secret(exc)),
                             )
                     finally:
                         with contextlib.suppress(Exception):
@@ -2833,7 +2836,7 @@ class PostgresLongTermMemory:
                 logger.warning(
                     "导出一致性快照连接中断（第 %d 次），整体重试：%s",
                     attempt,
-                    redact_secret(exc),
+                    _safe_log_text(redact_secret(exc)),
                 )
                 try:
                     self._reconnect()
@@ -2848,7 +2851,7 @@ class PostgresLongTermMemory:
                 logger.warning(
                     "导出一致性快照事务中断（第 %d 次），整体重试：%s",
                     attempt,
-                    redact_secret(exc),
+                    _safe_log_text(redact_secret(exc)),
                 )
                 try:
                     self._reconnect()
@@ -2858,7 +2861,8 @@ class PostgresLongTermMemory:
                 continue
             except Exception as exc:  # noqa: BLE001 - 快照失败退回逐项读取
                 logger.warning(
-                    "导出一致性快照失败（%s），退回逐项读取", redact_secret(exc)
+                    "导出一致性快照失败（%s），退回逐项读取",
+                    _safe_log_text(redact_secret(exc))
                 )
                 break
         return self._export_snapshot_queries()
