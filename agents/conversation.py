@@ -123,6 +123,9 @@ class ConversationRuntime:
         # 失败 / 被墓碑否决回合的用量账目：这些回合没有消息可承载 _meta.usage，
         # 累计到下一轮成功回合一起写入，否则面板与趋势永久少记
         self._unsettled_usage: dict[str, Any] | None = None
+        # 结转账目的读-改-写可能跨线程：Web 层在会话构建执行器里对重建的
+        # 活实例 seed，事件循环线程同时可能在本轮 ask 里 drain / accumulate
+        self._usage_lock = threading.Lock()
 
         # 与 Web 面板 / CLI 命令同一数据目录：MemoryManager 默认的
         # "data/memory" 会锚定到包根（wheel 下是 site-packages），与
@@ -1350,11 +1353,14 @@ class ConversationRuntime:
         任何消息，下一轮的增量快照会把它们一起减掉，Web 用量面板与近 7 天
         趋势因此永久少记。
         """
-        if not usage:
+        # 全 0 账目（快照未变的取消 / 早退回合）对总量没有任何贡献，却会
+        # 占用结转桶位、把更早的真实账目挤出有界队列，按「无用量」处理
+        if not usage or not any(usage.values()):
             return
-        self._unsettled_usage = add_usage(
-            getattr(self, "_unsettled_usage", None), usage
-        )
+        with self._usage_guard():
+            self._unsettled_usage = add_usage(
+                getattr(self, "_unsettled_usage", None), usage
+            )
 
     def take_pending_usage(self) -> dict[str, Any] | None:
         """取出并清空未结算用量（Web 层在会话被 LRU 淘汰前结转用）。
@@ -1362,10 +1368,21 @@ class ConversationRuntime:
         账目只存在于运行体内存：淘汰 / 关闭后新实例从零开始快照，未结算
         部分会永久少记；调用方负责把它结转给下次新建的同名会话。
         """
-        pending = getattr(self, "_unsettled_usage", None)
-        if pending:
+        with self._usage_guard():
+            pending = getattr(self, "_unsettled_usage", None)
+            if pending and any(pending.values()):
+                self._unsettled_usage = None
+                return pending
+            # 全 0 账目按无用量丢弃（旧实例可能残留历史版本写入的全 0 项）
             self._unsettled_usage = None
-        return pending
+            return None
+
+    def _usage_guard(self) -> Any:
+        """结转账目锁；兼容 __new__ 绕过 __init__ 构造的测试替身。"""
+        lock = getattr(self, "_usage_lock", None)
+        if lock is None:
+            lock = self._usage_lock = threading.Lock()
+        return lock
 
     def seed_unsettled_usage(self, usage: dict[str, Any] | None) -> None:
         """并入从旧实例结转的未结算用量（下一个成功回合统一 drain）。"""
@@ -1404,11 +1421,12 @@ class ConversationRuntime:
         self, usage: dict[str, Any] | None
     ) -> dict[str, Any] | None:
         """把之前未结算的用量并入本轮用量并清空账目（本轮若落库失败会再记账）。"""
-        pending = getattr(self, "_unsettled_usage", None)
-        if not pending:
-            return usage
-        self._unsettled_usage = None
-        return add_usage(pending, usage)
+        with self._usage_guard():
+            pending = getattr(self, "_unsettled_usage", None)
+            if not pending:
+                return usage
+            self._unsettled_usage = None
+            return add_usage(pending, usage)
 
     def _usage_snapshot(self) -> dict[str, Any] | None:
         tracker = getattr(self.model, "usage", None)
@@ -1418,4 +1436,7 @@ class ConversationRuntime:
         after = self._usage_snapshot()
         if before is None or after is None:
             return None
-        return {key: after[key] - before[key] for key in before}
+        delta = {key: after[key] - before[key] for key in before}
+        # 快照未变（取消 / 失败发生在任何模型调用之前）：返回 None 哨兵，
+        # 与「没有用量」同语义，避免全 0 非空 dict 进入结转与持久化链路
+        return delta if any(delta.values()) else None

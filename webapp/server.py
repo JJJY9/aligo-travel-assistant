@@ -88,7 +88,14 @@ from utils.errors import (
 from utils.execution_checkpoint import clear_session_checkpoints
 from utils.circuit_breaker import CircuitBreaker, CircuitOpenError
 from utils.console import configure_stdio, strip_terminal_controls
-from utils.doctor import STATUS_FAIL, STATUS_OK, STATUS_WARN, CheckResult, run_doctor
+from utils.doctor import (
+    STATUS_FAIL,
+    STATUS_OK,
+    STATUS_WARN,
+    CheckResult,
+    run_doctor,
+    skill_loadable_count,
+)
 from utils.identifiers import is_valid_web_id, is_valid_web_session_id
 from utils.idempotency import IdempotencyCache, make_key
 from utils.knowledge_admin import (
@@ -159,6 +166,7 @@ from utils.trip_import import (
     trip_export_roundtrip_problems,
     trip_skip_label,
 )
+from utils.trip_sort import trip_sort_key
 from utils.travel_stats import summarize_travel
 from utils.timestamps import chronological_key, to_aware
 from utils.turn_meta import extract_turn_meta
@@ -2191,7 +2199,8 @@ class AligoWebApp:
         if not callable(take):
             return
         pending = take()
-        if not pending:
+        # 全 0 账目（快照未变的取消回合）不占桶位，避免把真实结转挤出上限
+        if not pending or not any(pending.values()):
             return
         with self._sessions_lock:
             # 淘汰方在释放 _sessions_lock 后才结转，重建方可能已在锁内新建
@@ -3285,12 +3294,76 @@ RATE_LIMIT_PROBE_BUDGET_SEC = 2.0
 RATE_LIMIT_PROBE_MAX_LATENCY_SEC = 1.5
 
 
-def _skills_status() -> tuple[bool, int, bool]:
-    """技能目录健康口径（/api/health 与 Prometheus 指标共用）。"""
+_SKILLS_STATUS_TTL_SEC = 60.0
+_skills_status_cache: dict[
+    str, tuple[tuple[Any, ...], float, tuple[bool, int, bool, int]]
+] = {}
+_skills_status_cache_lock = threading.Lock()
+
+
+def _skills_signature(scripts: dict[str, Path]) -> tuple[Any, ...]:
+    """技能目录内容指纹：脚本 / SKILL.md 的 mtime 与大小变化即失效。"""
+    items: list[tuple[Any, ...]] = []
+    for name in sorted(scripts):
+        script = scripts[name]
+        try:
+            script_stat_value = script.stat()
+            script_stat: Any = (
+                script_stat_value.st_mtime_ns,
+                script_stat_value.st_size,
+            )
+        except OSError:
+            script_stat = None
+        skill_md = script.parent.parent / "SKILL.md"
+        try:
+            md_stat = skill_md.stat()
+            skill_md_stat: Any = (md_stat.st_mtime_ns, md_stat.st_size)
+        except OSError:
+            skill_md_stat = None
+        items.append((name, script_stat, skill_md_stat))
+    return tuple(items)
+
+
+def _skills_status() -> tuple[bool, int, bool, int]:
+    """技能目录健康口径（/api/health 与 Prometheus 指标共用）。
+
+    除「目录存在且有 agent.py」外还要有至少一个可调度技能：脚本存在但
+    语法错误 / 缺 SKILL.md / 无 AgentBase 子类时，doctor 判为全部损坏，
+    健康与指标不能继续报绿。静态校验（AST + frontmatter）按目录内容
+    指纹做 60 秒 TTL 缓存，抓取频率高的指标接口不会每次重复解析。
+    """
     root = resolve_skills_root()
     scripts = skill_scripts(root)
     found = root.is_dir()
-    return (found and bool(scripts), len(scripts), found)
+    count = len(scripts)
+    if not (found and scripts):
+        return (found and bool(scripts), count, found, 0)
+    signature = _skills_signature(scripts)
+    cache_key = str(root)
+    now = time.monotonic()
+    with _skills_status_cache_lock:
+        cached = _skills_status_cache.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == signature
+            and cached[1] > now
+        ):
+            return cached[2]
+    try:
+        loadable = skill_loadable_count(scripts)
+    except Exception as exc:  # noqa: BLE001 - 校验失败不能把健康检查打成 500
+        logger.warning("技能静态校验失败，按旧口径计为可调度：%s", exc)
+        loadable = count
+    result = (loadable > 0, count, found, loadable)
+    with _skills_status_cache_lock:
+        if len(_skills_status_cache) >= 32:
+            _skills_status_cache.pop(next(iter(_skills_status_cache)), None)
+        _skills_status_cache[cache_key] = (
+            signature,
+            now + _SKILLS_STATUS_TTL_SEC,
+            result,
+        )
+    return result
 
 
 def _rate_limit_info(state: AligoWebApp) -> dict[str, Any]:
@@ -4974,9 +5047,9 @@ def _usage_summary(
 # 内容长度，命中即直接复用上次的汇总结果。
 # 每个用户在缓存里按 tz 分槽（有界）：同一账号在两个时区的浏览器交替刷新
 # 时，单槽位会让两条指纹互相顶掉、每次都全量重放历史。
-_USAGE_SUMMARY_CACHE: dict[
-    str, dict[str, tuple[tuple[Any, ...], dict[str, Any]]]
-] = {}
+_USAGE_SUMMARY_CACHE: OrderedDict[
+    str, OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]]
+] = OrderedDict()
 _USAGE_SUMMARY_CACHE_MAX = 64
 _USAGE_SUMMARY_TZ_PER_USER = 4
 _usage_summary_cache_lock = threading.Lock()
@@ -4989,23 +5062,30 @@ def _usage_history_fingerprint(
     # 历史没变也必须重新汇总（否则会把第 8 天的 bucket 继续算进 7 天合计）
     # 日期按请求时区取：同一用户换时区（面板时区参数变化）不能命中旧窗口
     zone = _usage_zone(tz)
+    # 槽位键用解析后的时区：非法 / 未知 tz 与缺省结果完全相同（都退回
+    # 服务器本地），原始字符串作键会让客户端轮换非法 tz 无限造槽、顶穿
+    # 用户级缓存，每次 /api/status 都重新全量重放历史
+    zone_key = zone.key if zone is not None else ""
     today = (
         datetime.now(zone).date().isoformat()
         if zone is not None
         else datetime.now().date().isoformat()
     )
+    # naive 时间戳按进程本地时区分桶：进程时区世代变化后旧桶必须失效
+    # （与会话列表缓存 _sessions_base_fingerprint 同口径）
     if not history:
-        return (today, tz or "", 0)
+        return (today, zone_key, 0, _tz_epoch())
     first = history[0]
     last = history[-1]
     return (
         today,
-        tz or "",
+        zone_key,
         len(history),
         str(first.get("timestamp") or ""),
         len(str(first.get("content") or "")),
         str(last.get("timestamp") or ""),
         len(str(last.get("content") or "")),
+        _tz_epoch(),
     )
 
 
@@ -5014,25 +5094,33 @@ def _usage_summary_for_user(
 ) -> dict[str, Any]:
     """带缓存的用量汇总（/api/status 专用；导出路径仍走实时计算）。"""
     fingerprint = _usage_history_fingerprint(history, tz)
-    tz_key = tz or ""
+    zone = _usage_zone(tz)
+    tz_key = zone.key if zone is not None else ""
     with _usage_summary_cache_lock:
         per_user = _USAGE_SUMMARY_CACHE.get(user_id)
-        cached = per_user.get(tz_key) if per_user else None
-        if cached is not None and cached[0] == fingerprint:
-            return cached[1]
+        if per_user is not None:
+            cached = per_user.get(tz_key)
+            if cached is not None and cached[0] == fingerprint:
+                # 最近使用移到表尾：只来一次的新用户不能把最热的用户挤出
+                _USAGE_SUMMARY_CACHE.move_to_end(user_id)
+                per_user.move_to_end(tz_key)
+                return cached[1]
     summary = _usage_summary(history, tz)
     with _usage_summary_cache_lock:
         per_user = _USAGE_SUMMARY_CACHE.get(user_id)
         if per_user is None:
             if len(_USAGE_SUMMARY_CACHE) >= _USAGE_SUMMARY_CACHE_MAX:
                 # 用户 ID 来自请求参数：缓存必须封顶，不能随访问过的用户增长
-                _USAGE_SUMMARY_CACHE.pop(next(iter(_USAGE_SUMMARY_CACHE)), None)
-            per_user = {}
+                _USAGE_SUMMARY_CACHE.popitem(last=False)
+            per_user = OrderedDict()
             _USAGE_SUMMARY_CACHE[user_id] = per_user
+        else:
+            _USAGE_SUMMARY_CACHE.move_to_end(user_id)
         if tz_key not in per_user and len(per_user) >= _USAGE_SUMMARY_TZ_PER_USER:
             # 时区别名切换 / 多设备使用：每个用户只保留最近几个时区槽位
-            per_user.pop(next(iter(per_user)), None)
+            per_user.popitem(last=False)
         per_user[tz_key] = (fingerprint, summary)
+        per_user.move_to_end(tz_key)
     return summary
 
 
@@ -5772,7 +5860,7 @@ def create_app(model: Any = None) -> FastAPI:
         breaker_state = state.breaker.get_status()["state"]
         # 技能缺失时对话链路只剩空结果（doctor 的「技能目录」同为 fail）：
         # 健康检查不能继续报 ok，否则监控全绿而线上无法对话
-        skills_ok, skills_count, skills_found = _skills_status()
+        skills_ok, skills_count, skills_found, skills_loadable = _skills_status()
         return {
             # 熔断打开 / 半开说明服务已无法正常对话（半开期只有单个试探
             # 回合放行、其余对话请求 503）：健康检查不能继续报 ok
@@ -5799,6 +5887,7 @@ def create_app(model: Any = None) -> FastAPI:
             },
             "skills": {
                 "count": skills_count,
+                "loadable": skills_loadable,
                 "dir_found": skills_found,
                 "ok": skills_ok,
             },
@@ -5934,15 +6023,19 @@ def create_app(model: Any = None) -> FastAPI:
             "# TYPE aligo_sessions_max gauge\n"
             f"aligo_sessions_max {state.max_sessions}\n"
         )
-        skills_ok, skills_count, _skills_found = _skills_status()
+        skills_ok, skills_count, _skills_found, skills_loadable = _skills_status()
         body += (
-            "# HELP aligo_skills_ok 1 if the skills directory is present "
-            "and has agent scripts (same check as /api/health).\n"
+            "# HELP aligo_skills_ok 1 if at least one skill is loadable "
+            "(SKILL.md and agent.py both pass the doctor checks).\n"
             "# TYPE aligo_skills_ok gauge\n"
             f"aligo_skills_ok {1 if skills_ok else 0}\n"
             "# HELP aligo_skills_count Number of skill agent scripts discovered.\n"
             "# TYPE aligo_skills_count gauge\n"
             f"aligo_skills_count {skills_count}\n"
+            "# HELP aligo_skills_loadable Number of skills passing the static "
+            "doctor checks (schedulable; broken scripts do not count).\n"
+            "# TYPE aligo_skills_loadable gauge\n"
+            f"aligo_skills_loadable {skills_loadable}\n"
         )
         backends = describe_backends(wait_for_create=False)
         body += (
@@ -6724,9 +6817,16 @@ def create_app(model: Any = None) -> FastAPI:
             featured_trip = upcoming_trips[0][1]
         else:
             featured_trip = None
-        # 最近 5 条行程附带与其它行程的日期重叠信息（列表用徽标提示）
+        # 最近 5 条行程附带与其它行程的日期重叠信息（列表用徽标提示）。
+        # 两个后端的 get_trip_history 都按插入序返回，备份恢复会把旧行程
+        # 追加到表尾：直接取尾部会把真实近期行程挤出「最近行程」窗口，
+        # 与跨会话总结 / memory-query 同一陷阱（见 utils.trip_sort）
+        recent_trips = sorted(
+            (trip for trip in data["trip_history"] if isinstance(trip, dict)),
+            key=trip_sort_key,
+        )[-5:]
         trips_view = _trips_with_conflicts(
-            data["trip_history"][-5:], data["trip_history"], intervals=trip_intervals
+            recent_trips, data["trip_history"], intervals=trip_intervals
         )        # 历史 / 手写数据可能含孤立代理项：不清洗会让响应 UTF-8 编码
         # 失败（该接口对用户永久 500），与会话接口统一出口清洗
         return _json_safe_value(
@@ -8395,7 +8495,13 @@ def create_app(model: Any = None) -> FastAPI:
                 "past": "已结束",
             }[status]
         total = len(trips)
-        ordered = trips[::-1] if order == "desc" else trips
+        # order=desc 承诺「新→旧」：按出发日期排序而不是插入序倒排，
+        # 备份恢复追加的旧行程不能排到真实近期行程之前
+        ordered = (
+            sorted(trips, key=trip_sort_key, reverse=True)
+            if order == "desc"
+            else trips
+        )
         page = ordered[offset : offset + limit]
         # 页面冲突要按完整历史计算：区间表按完整历史建一次，当前页复用
         trip_intervals = {

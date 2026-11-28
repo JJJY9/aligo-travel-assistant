@@ -6437,9 +6437,25 @@ function restoreSidebar() {
 
 /* ---------- 记忆与数据面板 ---------- */
 
+// 片段数 chip / 分类统计的请求序号：多处动作会并发触发刷新（打开面板、
+// 删除后 Promise.all、导入收尾），只渲染最后一次发起的结果
+let kbStatusSeq = 0;
+let kbCategorySeq = 0;
+
 async function refreshKnowledge() {
+  const seq = ++kbStatusSeq;
   try {
     const data = await getJSON("/api/knowledge");
+    if (seq !== kbStatusSeq) return;
+    // 导入持写锁超过等待上限时状态接口返回 available=false / 正在写入：
+    // 这不是真实故障，保留上一次有效 chip，避免面板闪红
+    if (
+      data.available === false &&
+      String(data.reason || "").includes("正在写入") &&
+      els.knowledgeChip.firstElementChild
+    ) {
+      return;
+    }
     els.knowledgeChip.innerHTML = "";
     const chip = document.createElement("span");
     chip.className = data.available ? "badge" : "badge err";
@@ -6448,6 +6464,7 @@ async function refreshKnowledge() {
       : `知识库 · ${data.reason || "不可用"}`;
     els.knowledgeChip.appendChild(chip);
   } catch {
+    if (seq !== kbStatusSeq) return;
     // 瞬时失败（429 / 网络抖动 / 导入持锁 503）保留上一次有效状态，
     // 与片段列表「失败保留已渲染数据」一致；从未成功加载过才提示未知
     if (!els.knowledgeChip.firstElementChild) {
@@ -6495,8 +6512,10 @@ function knowledgeQueryParams(
 
 async function refreshKnowledgeCategories() {
   if (!els.kbCategoryFilter) return;
+  const seq = ++kbCategorySeq;
   try {
     const data = await getJSON("/api/knowledge/categories");
+    if (seq !== kbCategorySeq) return;
     const categories = Array.isArray(data.categories) ? data.categories : [];
     const current = state.kbCategory;
     els.kbCategoryFilter.innerHTML = "";

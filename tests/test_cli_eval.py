@@ -25,8 +25,12 @@ from agents import rag_knowledge_agent
 from utils import knowledge_stats, rag_eval
 
 
-def _status(available, reason=None, collection="business_travel_knowledge"):
+def _status(available, reason=None, collection="business_travel_knowledge", documents=3):
     data = {"available": available, "collection": collection}
+    if available:
+        # 空集合（documents=0）会命中 CLI 的「集合为空」守卫：普通用例
+        # 默认给非空集合，避免被新增的预检短路
+        data["documents"] = documents
     if reason:
         data["reason"] = reason
     return data
@@ -284,6 +288,39 @@ def test_text_mode_shows_rag_eval_warning(monkeypatch):
     print("✓ 文本模式展示评测 warning（含 min_score 归因）")
 
 
+def test_empty_kb_guard_before_agent(monkeypatch):
+    """空集合：在加载嵌入模型 / 构造 Agent 之前失败（与 Web 评测同口径）。"""
+    monkeypatch.setattr(
+        knowledge_stats,
+        "knowledge_status",
+        lambda: {**_status(True, documents=0), "dimension": 512},
+    )
+    monkeypatch.setattr(
+        knowledge_stats, "configured_dimension_mismatch", lambda dimension: None
+    )
+    constructed = []
+
+    class _Agent:
+        def __init__(self, **kwargs):
+            constructed.append(kwargs)
+            raise AssertionError("空库不应构造 Agent（会加载嵌入模型）")
+
+    monkeypatch.setattr(rag_knowledge_agent, "RAGKnowledgeAgent", _Agent)
+    code, out = _run(monkeypatch)
+    assert code == 1
+    assert "集合为空" in out, out
+    assert constructed == []
+
+    code, out = _run(monkeypatch, as_json=True)
+    payload = json.loads(out)
+    assert code == 1
+    assert payload["ok"] is False and payload["skipped"] is False
+    assert payload["empty"] is True
+    assert "集合为空" in payload["error"]
+    assert constructed == []
+    print("✓ 空集合在构造 Agent 前失败（文本 / JSON）")
+
+
 def test_config_dimension_mismatch_precheck_before_agent(monkeypatch):
     """换模型未重建：CLI eval 在加载嵌入模型前按配置维度失败（与 kb 同口径）。"""
     monkeypatch.setattr(
@@ -373,6 +410,7 @@ if __name__ == "__main__":
         test_hint_when_all_miss,
         test_text_mode_shows_rag_eval_warning,
         test_config_dimension_mismatch_precheck_before_agent,
+        test_empty_kb_guard_before_agent,
         test_json_output,
         test_parse_eval_args,
     ):

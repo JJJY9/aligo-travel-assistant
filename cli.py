@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import unicodedata
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2400,6 +2401,58 @@ def _args_have_json(args: list[str]) -> bool:
     return False
 
 
+_STRICT_TODAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_cli_today(value: str) -> date | None:
+    """解析 ``--today YYYY-MM-DD``（严格 ISO，同 Web 面板的 today 参数）。
+
+    服务器（容器常为 UTC）与用户浏览器时区不同时，「进行中 / 即将出行」
+    按进程本地日期会与面板分叉；显式传入浏览器日期可对齐口径。非法日期
+    返回 None（按用法错误处理，不做静默回退）。
+    """
+    text = value.strip()
+    if not _STRICT_TODAY_RE.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _parse_stats_args(args: list[str]) -> tuple[str, bool, date | None] | None:
+    """解析 stats 的 ``<user_id> [--json] [--today YYYY-MM-DD]``。"""
+    user_id = None
+    as_json = False
+    today: date | None = None
+    index = 0
+    while index < len(args):
+        item = args[index]
+        lowered = item.lower()
+        if lowered == "--json":
+            as_json = True
+        elif lowered == "--today" or lowered.startswith("--today="):
+            if "=" in item:
+                value = item.split("=", 1)[1]
+            else:
+                index += 1
+                if index >= len(args):
+                    return None
+                value = args[index]
+            parsed_today = _parse_cli_today(value)
+            if parsed_today is None:
+                return None
+            today = parsed_today
+        elif item.startswith("-") or user_id is not None:
+            return None
+        else:
+            user_id = item
+        index += 1
+    if user_id is None or not _valid_user_id(user_id):
+        return None
+    return user_id, as_json, today
+
+
 def _parse_user_and_json_args(args: list[str]) -> tuple[str, bool] | None:
     """解析 ``<user_id> [--json]``（位置不限、大小写不敏感、可重复）。"""
     user_id = None
@@ -2743,6 +2796,33 @@ def run_rag_eval_standalone(min_hit5: float = 0.8, as_json: bool = False) -> int
             )
         else:
             print(f"评测失败：知识库不可用（{_plain_safe(safe_reason)}）")
+        return 1
+
+    # 空集合（初始化中断 / 片段被删空）在 knowledge_status 里仍是
+    # available=True：Web /api/knowledge/eval 与 `cli kb` 都另判空，
+    # CLI 评测不做的话会白加载 / 下载嵌入模型再跑满 30 题给 0%
+    if int(status.get("documents") or 0) <= 0:
+        from utils.skill_paths import knowledge_init_command
+
+        message = (
+            "评测失败：知识集合为空，无法评测；请运行初始化脚本写入内置知识："
+            f"{knowledge_init_command()}"
+        )
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "skipped": False,
+                        "empty": True,
+                        "error": message,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(message)
         return 1
 
     # 独立 CLI 从不加载嵌入模型，但模型目录配置可零成本推断维度：换模型
@@ -3723,11 +3803,14 @@ def _cli_fail(message: str, as_json: bool) -> int:
     return 1
 
 
-def run_stats_standalone(user_id: str, as_json: bool = False) -> int:
-    """用户数据概览（`python cli.py stats <user_id> [--json]`）。
+def run_stats_standalone(
+    user_id: str, as_json: bool = False, today: date | None = None
+) -> int:
+    """用户数据概览（`python cli.py stats <user_id> [--json] [--today DATE]`）。
 
     只读汇总：偏好条数、行程统计（总数 / 出行天数 / 到访城市 / 进行中 /
     即将出行）、会话与消息数（含归档数），与 Web 记忆面板同口径。
+    ``today`` 显式传入面板的浏览器日期：缺省仍按进程本地日期（旧行为）。
 
     Returns:
         0 汇总成功；1 参数 / 读取失败
@@ -3750,7 +3833,9 @@ def run_stats_standalone(user_id: str, as_json: bool = False) -> int:
                     {
                         "ok": False,
                         "error": str(exc),
-                        "corrupt_backup": exc.backup,
+                        # 隔离失败 / 无可用备份时 backup 为空串：按路径消费
+                        # 该字段的脚本会把 "" 当 CWD 使用，统一输出 null
+                        "corrupt_backup": exc.backup or None,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -3821,7 +3906,7 @@ def run_stats_standalone(user_id: str, as_json: bool = False) -> int:
     # （会话已删 / 从未落库）不计入，否则统计永久偏大且 CLI 无法清理；
     # 重复条目（整数 42 与字符串 "42" 并存）按字符串去重只计一次
     archived_alive = {str(sid) for sid in archived if str(sid) in session_ids}
-    travel = summarize_travel(trips)
+    travel = summarize_travel(trips, today=today)
     # 与面板 / 状态接口同口径：null / 空白 / 全空列表与不可寻址脏键
     # 不计入偏好条数（与 webapp 的 /api/status 同一函数）
     visible = visible_preferences(preferences)
@@ -6301,14 +6386,15 @@ def run_trips_export_standalone(
     query: str = "",
     html: bool = False,
     status: str = "",
+    today: date | None = None,
 ) -> int:
     """导出全部行程
-    （`python cli.py trips-export <user_id> [path] [--stdout] [--force] [--ics|--html] [--query 关键词] [--status S]`）。
+    （`python cli.py trips-export <user_id> [path] [--stdout] [--force] [--ics|--html] [--query 关键词] [--status S] [--today DATE]`）。
 
     ``ics=True`` 时导出 iCalendar（与 Web 的 /api/trips/calendar 同一实现），
     ``html=True`` 时导出可打印的 HTML 台账（与 Web 的 /api/trips/export?
     format=html 同一实现），否则导出带 BOM 的 CSV；``query`` / ``status``
-    先按面板口径过滤再导出。
+    先按面板口径过滤再导出，``today`` 显式传入浏览器日期（缺省进程本地）。
 
     Returns:
         0 导出成功；1 参数 / 读取 / 写入失败
@@ -6354,7 +6440,11 @@ def run_trips_export_standalone(
         trips = filter_trips_by_query(trips, needle)
     status_label = _TRIP_STATUS_FILTERS.get(status.strip(), "")
     if status_label:
-        trips = [trip for trip in trips if trip_state_label(trip) == status_label]
+        trips = [
+            trip
+            for trip in trips
+            if trip_state_label(trip, today) == status_label
+        ]
 
     skipped = 0
     truncated_end = 0
@@ -7194,23 +7284,39 @@ _TRIP_STATUS_FILTERS = {
 
 def _parse_trips_list_args(
     args: list[str],
-) -> tuple[str, str, bool, str] | None:
+) -> tuple[str, str, bool, str, date | None] | None:
     """解析 trips 的 ``<user_id> [--query 关键词] [--status S] [--json]``。
 
     ``--query`` / ``--status`` 支持 ``--x 值`` 与 ``--x=值``，``--json``
-    不限位置；未知参数、缺值、非法用户 ID、非法状态或位置参数过多返回 None。
+    不限位置；``--today YYYY-MM-DD`` 与面板的浏览器日期对齐状态徽标；
+    未知参数、缺值、非法用户 ID、非法状态或位置参数过多返回 None。
     """
 
     user_id: str | None = None
     query = ""
     status = ""
     as_json = False
+    today: date | None = None
     index = 0
     while index < len(args):
         item = args[index]
         lowered = item.lower()
         if lowered == "--json":
             as_json = True
+            index += 1
+            continue
+        if lowered == "--today" or lowered.startswith("--today="):
+            if "=" in item:
+                value = item.split("=", 1)[1]
+            else:
+                index += 1
+                if index >= len(args):
+                    return None
+                value = args[index]
+            parsed_today = _parse_cli_today(value)
+            if parsed_today is None:
+                return None
+            today = parsed_today
             index += 1
             continue
         if lowered == "--status" or lowered.startswith("--status="):
@@ -7250,7 +7356,7 @@ def _parse_trips_list_args(
         or user_id.startswith("-")
     ):
         return None
-    return user_id, query, as_json, status
+    return user_id, query, as_json, status, today
 
 
 def run_trips_import_standalone(
@@ -7414,15 +7520,17 @@ def run_trips_list_standalone(
     as_json: bool = False,
     query: str = "",
     status_filter: str = "",
+    today: date | None = None,
 ) -> int:
     """列出用户行程
-    （`python cli.py trips <user_id> [--query 关键词] [--status S] [--json]`）。
+    （`python cli.py trips <user_id> [--query 关键词] [--status S] [--json] [--today DATE]`）。
 
     ``query`` 按路线 / 起止日期 / 目的做不区分大小写的过滤（与面板关键词
     筛选一致，冲突提示仍按完整历史计算）；``status_filter`` 接受
     active / upcoming / past（或面板标签 进行中 / 即将出行 / 已结束），
     与面板状态徽标同一口径，无日期的行程在按状态过滤时不出现；
-    ``as_json`` 输出原始行程（含冲突列表与状态标签）。
+    ``today`` 显式传入浏览器日期（缺省按进程本地日期）；``as_json``
+    输出原始行程（含冲突列表与状态标签）。
 
     Returns:
         0 列出成功（含无行程 / 无匹配）；1 参数 / 读取失败
@@ -7433,6 +7541,7 @@ def run_trips_list_standalone(
         trip_state_label,
         trips_with_conflicts,
     )
+    from utils.trip_sort import trip_sort_key
 
     if not _valid_web_id(user_id):
         return _cli_fail(
@@ -7483,15 +7592,20 @@ def run_trips_list_standalone(
         print(f"用户 {user_id}：还没有行程记录")
         return 0
 
-    # 与 Web 记忆面板一致：新→旧展示，并标注状态与日期重叠
+    # 与 Web 记忆面板一致：新→旧展示，并标注状态与日期重叠。
+    # 按出发日期排序而不是插入序倒排：备份恢复追加的旧行程不能排到
+    # 真实近期行程之前（与 /api/status、/api/trips?order=desc 同口径）
     from utils.json_safe import sanitize_json
 
     views = trips_with_conflicts(trips)
+    views.sort(key=trip_sort_key, reverse=True)
     needle = query.strip()
     status_label = _TRIP_STATUS_FILTERS.get(status_filter.strip(), "")
     if status_label:
         views = [
-            trip for trip in views if trip_state_label(trip) == status_label
+            trip
+            for trip in views
+            if trip_state_label(trip, today) == status_label
         ]
     if needle:
         views = filter_trips_by_query(views, needle)
@@ -7547,7 +7661,7 @@ def run_trips_list_standalone(
     else:
         header = f"用户 {user_id}：共 {len(views)} 条行程（新→旧）"
     print(header)
-    for trip in reversed(views):
+    for trip in views:
         start = _single_line_safe(trip.get("start_date") or "日期未记录")
         end = _single_line_safe(trip.get("end_date") or "")
         dates = f"{start} ~ {end}" if end and end != start else str(start)
@@ -7556,7 +7670,7 @@ def run_trips_list_standalone(
             f"{_single_line_safe(trip.get('destination') or '—')}"
         )
         marks = []
-        state = trip_state_label(trip)
+        state = trip_state_label(trip, today)
         if state:
             marks.append(f"[{state}]")
         conflicts = trip.get("conflicts") or []
@@ -8034,17 +8148,19 @@ def _parse_session_export_args(
 
 def _parse_export_args(
     args: list[str], allow_ics: bool = False
-) -> tuple[str | None, bool, bool, bool, str, str] | None:
-    """解析导出命令的 [path] [--stdout] [--force] [--ics] [--query 关键词] [--status S]。
+) -> tuple[str | None, bool, bool, bool, str, str, date | None] | None:
+    """解析导出命令的 [path] [--stdout] [--force] [--ics] [--query 关键词] [--status S] [--today DATE]。
 
-    ``--ics`` / ``--query`` / ``--status`` 只在 ``allow_ics=True``
-    （trips-export）时接受；冲突 / 未知参数 / 非法状态返回 None。
+    ``--ics`` / ``--query`` / ``--status`` / ``--today`` 只在
+    ``allow_ics=True``（trips-export）时接受；冲突 / 未知参数 / 非法状态 /
+    非法日期返回 None。
     """
     to_stdout = False
     force = False
     ics = False
     query = ""
     status = ""
+    today: date | None = None
     paths: list[str] = []
     index = 0
     while index < len(args):
@@ -8056,6 +8172,20 @@ def _parse_export_args(
             force = True
         elif lowered == "--ics" and allow_ics:
             ics = True
+        elif allow_ics and (
+            lowered == "--today" or lowered.startswith("--today=")
+        ):
+            if "=" in item:
+                value = item.split("=", 1)[1]
+            else:
+                index += 1
+                if index >= len(args):
+                    return None
+                value = args[index]
+            parsed_today = _parse_cli_today(value)
+            if parsed_today is None:
+                return None
+            today = parsed_today
         elif allow_ics and (
             lowered == "--query" or lowered.startswith("--query=")
         ):
@@ -8092,7 +8222,15 @@ def _parse_export_args(
         index += 1
     if len(paths) > 1 or (to_stdout and paths):
         return None
-    return (paths[0] if paths else None), to_stdout, force, ics, query, status
+    return (
+        paths[0] if paths else None,
+        to_stdout,
+        force,
+        ics,
+        query,
+        status,
+        today,
+    )
 
 
 _COMMANDS_HINT = (
@@ -8616,17 +8754,22 @@ def _main_impl():
                 )
             )
         if arg == "stats":
-            parsed_stats = _parse_user_and_json_args(sys.argv[2:])
+            parsed_stats = _parse_stats_args(sys.argv[2:])
             if parsed_stats is None:
                 # 参数错误也遵守 --json 契约：stdout 只输出合法 JSON，
                 # 否则 `... | jq .error` 在真实进程入口直接解析失败
                 _cli_fail(
-                    "用法：python cli.py stats <user_id> [--json]",
+                    "用法：python cli.py stats <user_id> [--json] "
+                    "[--today YYYY-MM-DD]",
                     any(item.lower() == "--json" for item in sys.argv[2:]),
                 )
                 sys.exit(2)
-            stats_user, stats_json = parsed_stats
-            sys.exit(run_stats_standalone(stats_user, as_json=stats_json))
+            stats_user, stats_json, stats_today = parsed_stats
+            sys.exit(
+                run_stats_standalone(
+                    stats_user, as_json=stats_json, today=stats_today
+                )
+            )
         if arg == "preferences":
             parsed_pref = _parse_user_and_json_args(sys.argv[2:])
             if parsed_pref is None:
@@ -8804,7 +8947,8 @@ def _main_impl():
             if parsed_trips_list is None:
                 _cli_fail(
                     "用法：python cli.py trips <user_id> [--query 关键词] "
-                    "[--status active|upcoming|past] [--json]",
+                    "[--status active|upcoming|past] [--json] "
+                    "[--today YYYY-MM-DD]",
                     _args_have_json(sys.argv[2:]),
                 )
                 sys.exit(2)
@@ -8813,6 +8957,7 @@ def _main_impl():
                 trips_query,
                 trips_list_json,
                 trips_status,
+                trips_today,
             ) = parsed_trips_list
             sys.exit(
                 run_trips_list_standalone(
@@ -8820,6 +8965,7 @@ def _main_impl():
                     as_json=trips_list_json,
                     query=trips_query,
                     status_filter=trips_status,
+                    today=trips_today,
                 )
             )
         if arg == "trips-dedupe":
@@ -9121,7 +9267,7 @@ def _main_impl():
             if parsed_export is None:
                 print(usage)
                 sys.exit(2)
-            target, to_stdout, force, _, _, _ = parsed_export
+            target, to_stdout, force, _, _, _, _ = parsed_export
             sys.exit(
                 run_sessions_export_standalone(
                     batch_positional[0],
@@ -9203,10 +9349,10 @@ def _main_impl():
             trips_usage = (
                 "用法：python cli.py trips-export <user_id> [path] "
                 "[--stdout] [--force] [--ics|--html] [--query 关键词] "
-                "[--status active|upcoming|past]"
+                "[--status active|upcoming|past] [--today YYYY-MM-DD]"
             )
             trips_positional, trips_flags = _split_positionals(
-                sys.argv[2:], frozenset({"--query", "--status"})
+                sys.argv[2:], frozenset({"--query", "--status", "--today"})
             )
             if not 1 <= len(trips_positional) <= 2 or not _valid_user_id(
                 trips_positional[0]
@@ -9222,7 +9368,15 @@ def _main_impl():
             if parsed_export is None:
                 print(trips_usage)
                 sys.exit(2)
-            target, to_stdout, force, ics, export_query, export_status = parsed_export
+            (
+                target,
+                to_stdout,
+                force,
+                ics,
+                export_query,
+                export_status,
+                export_today,
+            ) = parsed_export
             if html_flag and ics:
                 # 两种格式互斥：同时指定时不能静默只导一种
                 print(trips_usage)
@@ -9237,6 +9391,7 @@ def _main_impl():
                     query=export_query,
                     html=html_flag,
                     status=export_status,
+                    today=export_today,
                 )
             )
         if arg == "trips-import":

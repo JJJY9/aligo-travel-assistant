@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+from datetime import date
 
 import pytest
 
@@ -49,11 +50,64 @@ def _message(session_id, role="user", content="内容"):
     return {"session_id": session_id, "role": role, "content": content}
 
 
-def _run(user_id, as_json=False):
+def _run(user_id, as_json=False, today=None):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        code = cli.run_stats_standalone(user_id, as_json=as_json)
+        code = cli.run_stats_standalone(user_id, as_json=as_json, today=today)
     return code, buf.getvalue()
+
+
+def test_stats_corrupt_backup_without_path_is_null(monkeypatch):
+    """隔离失败 / 无可用备份时 corrupt_backup 输出 null，不能是空串路径。"""
+
+    def boom(user_id, allow_quarantined=False):
+        raise cli._QuarantinedMemoryError(
+            "", message="记忆文件损坏且隔离备份尚未完成，请稍后重试"
+        )
+
+    monkeypatch.setattr(cli, "_open_cli_store", boom)
+    code, out = _run("u1", as_json=True)
+    assert code == 1
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert payload["corrupt_backup"] is None, payload
+    assert "尚未完成" in payload["error"]
+    print("✓ 无可用隔离备份时 corrupt_backup 为 null")
+
+
+def test_stats_today_aligns_panel_date(monkeypatch):
+    """--today 显式对齐面板浏览器日期：进行中 / 即将出行不再按进程本地日期。"""
+    store = _FakeStore(
+        trips=[
+            {
+                "destination": "北京",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-03",
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    code, out = _run("u-stats-today", as_json=True, today=date(2026, 12, 1))
+    assert code == 0
+    payload = json.loads(out)
+    assert payload["travel"]["active"] == 1, payload["travel"]
+    assert payload["travel"]["upcoming"] == 0, payload["travel"]
+
+
+def test_stats_today_argument_parse():
+    """--today 严格 ISO；非法日期按用法错误拒绝。"""
+    assert cli._parse_stats_args(
+        ["u-stats", "--today", "2026-12-01", "--json"]
+    ) == ("u-stats", True, date(2026, 12, 1))
+    assert cli._parse_stats_args(["u-stats", "--today=2026-12-01"]) == (
+        "u-stats",
+        False,
+        date(2026, 12, 1),
+    )
+    assert cli._parse_stats_args(["u-stats", "--today", "2026-1-1"]) is None
+    assert cli._parse_stats_args(["u-stats", "--today"]) is None
 
 
 def test_stats_text_and_json(monkeypatch):
@@ -359,4 +413,15 @@ if __name__ == "__main__":
         test_stats_lightweight_summary_filters_ids(_mp)
     finally:
         _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_stats_today_aligns_panel_date(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_stats_corrupt_backup_without_path_is_null(_mp)
+    finally:
+        _mp.undo()
+    test_stats_today_argument_parse()
     print("\n全部通过")

@@ -851,6 +851,64 @@ def test_health_degraded_when_skills_missing(monkeypatch):
     print("✓ 技能缺失时 health 标记 degraded")
 
 
+def test_health_degraded_when_all_skills_broken(monkeypatch, tmp_path):
+    """技能脚本全部损坏（doctor 判 FAIL）时 health / metrics 不能报绿。"""
+    from webapp import server as server_module
+
+    root = tmp_path / "skills"
+    skill_dir = root / "badskill"
+    (skill_dir / "script").mkdir(parents=True)
+    (skill_dir / "script" / "agent.py").write_text(
+        "class Broken:\n    pass\n", encoding="utf-8"
+    )
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: badskill\ndescription: test\n---\nbody\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(server_module, "resolve_skills_root", lambda: root)
+    client = _client()
+    data = client.get("/api/health").json()
+    assert data["status"] == "degraded"
+    assert data["skills"]["ok"] is False
+    assert data["skills"]["count"] == 1
+    assert data["skills"]["loadable"] == 0
+    text = client.get("/metrics").text
+    assert "aligo_skills_ok 0" in text
+    assert "aligo_skills_loadable 0" in text
+    print("✓ 技能全部损坏时 health / metrics 标记不可用")
+
+
+def test_health_ok_when_some_skills_broken(monkeypatch, tmp_path):
+    """部分技能损坏保持 ok，只把可调度数暴露给监控。"""
+    from webapp import server as server_module
+
+    root = tmp_path / "skills-mixed"
+    good_dir = root / "good"
+    (good_dir / "script").mkdir(parents=True)
+    (good_dir / "script" / "agent.py").write_text(
+        "from agentscope.agent import AgentBase\n"
+        "class GoodAgent(AgentBase):\n    pass\n",
+        encoding="utf-8",
+    )
+    (good_dir / "SKILL.md").write_text(
+        "---\nname: good\ndescription: test\n---\nbody\n", encoding="utf-8"
+    )
+    bad_dir = root / "bad"
+    (bad_dir / "script").mkdir(parents=True)
+    (bad_dir / "script" / "agent.py").write_text(
+        "def (broken\n", encoding="utf-8"
+    )
+    (bad_dir / "SKILL.md").write_text(
+        "---\nname: bad\ndescription: test\n---\nbody\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(server_module, "resolve_skills_root", lambda: root)
+    data = _client().get("/api/health").json()
+    assert data["status"] == "ok"
+    assert data["skills"]["ok"] is True
+    assert data["skills"]["count"] == 2
+    assert data["skills"]["loadable"] == 1
+    print("✓ 部分技能损坏时 health 保持 ok 并暴露可调度数")
+
+
 def test_health_marks_configured_redis_fallback_degraded(monkeypatch):
     """配置 REDIS_URL 但限流器为进程内（启动时 Redis 不可用）时标记降级。
 
@@ -15513,6 +15571,55 @@ def test_next_trip_from_full_history():
         _cleanup(user_id)
 
 
+def test_status_recent_trips_use_start_date_window():
+    """「最近行程」与 /api/trips?order=desc 按出发日期取窗口，不按插入序。"""
+    from context.storage import create_long_term_memory
+
+    user_id = _unique_user("web_test_recent_trips")
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            for day in range(20, 26):
+                store.save_trip_history(
+                    {
+                        "origin": "上海",
+                        "destination": "北京",
+                        "start_date": f"2026-11-{day}",
+                    }
+                )
+            # 备份恢复的旧行程追加在表尾：直接取尾部会挤掉真实近期行程
+            for year in range(2018, 2023):
+                store.save_trip_history(
+                    {
+                        "origin": "广州",
+                        "destination": "南京",
+                        "start_date": f"{year}-03-01",
+                    }
+                )
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+
+        status = _client().get(
+            "/api/status", params={"user_id": user_id}
+        ).json()
+        assert len(status["trips"]) == 5
+        assert all(
+            trip["start_date"].startswith("2026-11") for trip in status["trips"]
+        ), status["trips"]
+        listed = _client().get(
+            "/api/trips",
+            params={"user_id": user_id, "order": "desc", "limit": 200},
+        ).json()
+        starts = [trip["start_date"] for trip in listed["trips"]]
+        assert starts == sorted(starts, reverse=True), starts
+        assert starts[0].startswith("2026-11")
+    finally:
+        _cleanup(user_id)
+    print("✓ 最近行程窗口按出发日期而非插入序")
+
+
 def test_usage_by_day_local_date():
     """by_day 把 UTC 时间戳按本地日期分桶（固定时区 + 跨日时间戳）。
 
@@ -16000,7 +16107,82 @@ def test_usage_summary_cached_per_user(monkeypatch):
 
 
 
-def test_usage_cache_fingerprint_rolls_with_day(monkeypatch):
+def test_usage_summary_cache_normalizes_invalid_tz(monkeypatch):
+    """非法 / 未知时区合并回缺省槽：轮换 tz 不能绕开用户级缓存。"""
+    from webapp import server as server_module
+
+    server_module._USAGE_SUMMARY_CACHE.clear()
+    calls = {"n": 0}
+    real = server_module._usage_summary
+
+    def counting(history, tz=None):
+        calls["n"] += 1
+        return real(history, tz)
+
+    monkeypatch.setattr(server_module, "_usage_summary", counting)
+    try:
+        first = server_module._usage_summary_for_user(
+            "u-badtz", [], "Not/Zone1"
+        )
+        second = server_module._usage_summary_for_user(
+            "u-badtz", [], "Not/Zone2"
+        )
+        third = server_module._usage_summary_for_user("u-badtz", [])
+        assert calls["n"] == 1, "非法 tz 与缺省结果相同，必须命中同一槽"
+        assert first == second == third
+        assert len(server_module._USAGE_SUMMARY_CACHE["u-badtz"]) == 1
+    finally:
+        server_module._USAGE_SUMMARY_CACHE.clear()
+    print("✓ 非法时区归一到缺省缓存槽")
+
+
+def test_usage_summary_cache_evicts_lru(monkeypatch):
+    """缓存按最近使用淘汰：命中刷新位置，热用户不被一次性新用户挤出。"""
+    from webapp import server as server_module
+
+    server_module._USAGE_SUMMARY_CACHE.clear()
+    try:
+        for index in range(server_module._USAGE_SUMMARY_CACHE_MAX):
+            server_module._usage_summary_for_user(f"u-lru-{index}", [])
+        # 命中 u0（移到表尾）后插入新用户：被淘汰的应是最久未用的 u1
+        calls = {"n": 0}
+        real = server_module._usage_summary
+
+        def counting(history, tz=None):
+            calls["n"] += 1
+            return real(history, tz)
+
+        monkeypatch.setattr(server_module, "_usage_summary", counting)
+        server_module._usage_summary_for_user("u-lru-0", [])
+        server_module._usage_summary_for_user("u-lru-new", [])
+        assert calls["n"] == 1, "新用户只应触发一次汇总"
+        assert "u-lru-0" in server_module._USAGE_SUMMARY_CACHE
+        assert "u-lru-1" not in server_module._USAGE_SUMMARY_CACHE
+        assert (
+            len(server_module._USAGE_SUMMARY_CACHE)
+            == server_module._USAGE_SUMMARY_CACHE_MAX
+        )
+    finally:
+        server_module._USAGE_SUMMARY_CACHE.clear()
+    print("✓ 用量缓存按 LRU 淘汰")
+
+
+def test_usage_cache_fingerprint_includes_tz_epoch(monkeypatch):
+    """进程时区世代进入指纹：TZ 变化后旧 by_day 槽位必须失效。"""
+    from webapp import server as server_module
+
+    history = [
+        {"role": "assistant", "content": "{}", "timestamp": "t", "session_id": "s"}
+    ]
+    monkeypatch.setattr(server_module, "_tz_epoch", lambda: (1, 2, 3, ("A", "B")))
+    first = server_module._usage_history_fingerprint(history)
+    monkeypatch.setattr(server_module, "_tz_epoch", lambda: (4, 5, 6, ("C", "D")))
+    second = server_module._usage_history_fingerprint(history)
+    assert first != second
+    print("✓ 用量缓存指纹包含进程时区世代")
+
+
+
     """跨过午夜后指纹必须变化：近 7 天窗口要向前滚动。"""
     from webapp import server as server_module
 
@@ -19322,6 +19504,30 @@ def test_pending_usage_carry_seeds_live_rebuilt_session():
         state.close_all()
         _cleanup(user)
     print("✓ 结转并入已重建的活会话")
+
+
+def test_pending_usage_zero_entry_is_dropped():
+    """全 0 结转账目不占桶位：旧版本残留的零账目不能把真实账目挤出上限。"""
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+    user = _unique_user("web_test_pending_zero")
+    try:
+        session = state.get_session(user, "s-zero")
+        # 模拟旧版本绕过「全 0 按无用量」守卫直接写入的残留账目
+        session.runtime._unsettled_usage = {
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "time": 0.0,
+        }
+        state._carry_pending_usage(session)
+        assert user not in state._pending_usage, state._pending_usage.get(user)
+    finally:
+        session.close()
+        state.close_all()
+        _cleanup(user)
+    print("✓ 全 0 结转账目不写入用户桶")
 
 
 def test_weather_executor_threads_are_daemon_and_not_registered():

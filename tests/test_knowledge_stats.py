@@ -75,10 +75,33 @@ def test_missing_database():
 
 def test_default_knowledge_base_if_present():
     status = knowledge_status()
-    if not status["available"]:
-        pytest.skip(f"本地未初始化知识库：{status.get('reason')}")
+    # 空集合是合法状态（available=True、documents=0）：面板 / CLI 删空后
+    # 本用例是对本地环境的断言，不能变成假失败
+    if not status["available"] or int(status.get("documents") or 0) <= 0:
+        pytest.skip(
+            f"本地知识库为空或不可用：{status.get('reason', '知识集合为空')}"
+        )
     assert status["documents"] > 0
     print(f"✓ 本地知识库：{status['documents']} 片段")
+
+
+def test_default_knowledge_base_skips_empty_collection(monkeypatch):
+    """已初始化但空集合：本地环境用例应跳过而不是断言失败。"""
+    module = sys.modules[__name__]
+    monkeypatch.setattr(
+        module,
+        "knowledge_status",
+        lambda: {"available": True, "documents": 0, "collection": "c"},
+    )
+    with pytest.raises(pytest.skip.Exception):
+        test_default_knowledge_base_if_present()
+    monkeypatch.setattr(
+        module,
+        "knowledge_status",
+        lambda: {"available": True, "documents": 5, "collection": "c"},
+    )
+    test_default_knowledge_base_if_present()
+    print("✓ 空知识库按跳过处理，非空仍断言")
 
 
 def test_dimension_mismatch_best_effort(monkeypatch):
@@ -387,6 +410,7 @@ if __name__ == "__main__":
         test_status_options_mask_path_and_details,
         test_status_lock_timeout_reports_busy,
         test_status_load_probe_does_not_hold_read_lock,
+        test_default_knowledge_base_skips_empty_collection,
     ):
         mp = pytest.MonkeyPatch()
         try:
@@ -400,8 +424,10 @@ if __name__ == "__main__":
     except pytest.skip.Exception as exc:
         print(f"直跑跳过 test_default_knowledge_base_if_present（{exc}）")
     status = knowledge_status()
-    if status["available"]:
+    if status["available"] and int(status.get("documents") or 0) > 0:
         print(f"✓ 本地知识库：{status['documents']} 片段")
+    elif status["available"]:
+        print("（本地知识集合为空）")
     else:
         print(f"（本地知识库不可用：{status.get('reason')}）")
     if _DIRECT_RUN_SKIP:

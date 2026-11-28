@@ -5972,6 +5972,46 @@ def test_trip_frequent_destinations_ignore_dirty_dates():
     print("✓ 行程更新按出发日期可解析性维护常去目的地")
 
 
+def test_frequent_destinations_merge_whitespace_variants():
+    """常去目的地读侧按 strip 合并：" 上海" 与 "上海" 不能出现两条 chip。"""
+    memory = LongTermMemory("u-trip-space", tempfile.mkdtemp())
+    memory.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-01-05",
+        }
+    )
+    # 备份恢复按保真保留的前导空白形态（不同日期，不会被存储去重命中）
+    memory.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": " 上海",
+            "start_date": "2026-02-05",
+        }
+    )
+    assert memory.get_statistics()["frequent_destinations"] == {"上海": 2}
+    assert memory.get_frequent_destinations(10) == [("上海", 2)]
+    from utils.travel_stats import summarize_travel
+
+    assert summarize_travel(memory.get_trip_history(limit=None))["cities"] == 1
+
+
+def test_pg_frequent_destinations_merge_whitespace_variants():
+    """PostgreSQL 常去目的地与 JSON 同口径：空白变体折叠后计数。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store._fetchall = lambda sql, params=None: [
+        ("上海", "2026-01-05"),
+        (" 上海", "2026-02-05"),
+        ("   ", "2026-03-05"),
+    ]
+    assert store.get_frequent_destinations(10) == [("上海", 2)]
+    print("✓ PostgreSQL 常去目的地折叠空白变体")
+
+
 def test_bulk_message_dedupe_normalizes_legacy_int_session_id():
     """旧数据的整数 session_id 与解析后的字符串 id 视为同一会话（幂等恢复）。"""
     root = tempfile.mkdtemp()
