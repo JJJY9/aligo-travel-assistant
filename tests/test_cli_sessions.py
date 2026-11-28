@@ -1841,7 +1841,7 @@ def test_collapsed_whitespace_chunk_equivalence(monkeypatch):
         "a b  c   d",
     ]
     for chunk in (1, 2, 3, 5, 8):
-        monkeypatch.setattr(cli, "_WHITESPACE_CHUNK", chunk)
+        monkeypatch.setattr("utils.text_search._WHITESPACE_CHUNK", chunk)
         for sample in samples:
             assert cli._collapsed_whitespace(sample) == " ".join(
                 sample.split()

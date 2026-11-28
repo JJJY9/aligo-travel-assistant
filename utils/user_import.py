@@ -114,11 +114,17 @@ def _normalize_timestamp(value: Any) -> str | None:
 
 
 def _clean_session_id(value: Any) -> tuple[str | None, bool]:
-    """返回 ``(session_id, 是否合法)``；缺失 / 空白按无会话处理。"""
+    """返回 ``(session_id, 是否合法)``；缺失 / 空白按无会话处理。
+
+    首尾空白的旧会话 ID（``" s3 "``）不做 strip 改名：存储层按原字符串
+    判定归属，改名会在自恢复时把 ``" s3 "`` 的消息重复写进 ``"s3"``、
+    标题 / 置顶落到两个键。这类 Web 不可寻址的 ID 与含内部空白的 ID
+    同口径按「会话 ID 非法」跳过并报错。
+    """
     if value is None:
         return None, True
-    text = str(value).strip()
-    if not text:
+    text = str(value)
+    if not text.strip():
         return None, True
     if not is_valid_web_session_id(text):
         # 与 Web 路径参数（pydantic-core 的 Rust 正则 ^[\w-]{1,64}$）同一

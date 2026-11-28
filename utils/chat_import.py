@@ -106,9 +106,15 @@ def filter_import_messages(
     提问已在目标库中（命中去重）时，该会话随后的回答一律跳过，直到下一条
     提问：避免恢复出没有对应提问的尾部回答、破坏前端问答配对与
     「删除最后一轮」。无会话归属的消息不做轮次配对，只按单条去重。
+
+    新提问被保留后，它的回答必须跟着保留：回答只按（会话, 角色, 内容）
+    多重集去重，目标库另一轮同文回答（模板化回复 / 失败文案）会让新提问
+    的回答被当作重复扣减，留下没有回答的孤儿提问。``kept_question`` 记录
+    上一条被保留的是新提问的会话，其紧随回答不参与跨轮去重。
     """
     kept: list[dict[str, Any]] = []
     skipped_turns: set[str] = set()
+    kept_question: set[str] = set()
     for message in messages:
         role = str(message.get("role") or "")
         if role not in _MESSAGE_ROLES:
@@ -125,13 +131,21 @@ def filter_import_messages(
                 existing[key] -= 1
                 if session_key is not None:
                     skipped_turns.add(session_key)
+                    # 被跳过的提问不能把后续回答误配给前一条新提问
+                    kept_question.discard(session_key)
                 continue
             # 新的提问：该会话回到正常轮次
             if session_key is not None:
                 skipped_turns.discard(session_key)
+                kept_question.add(session_key)
         elif session_key is not None and session_key in skipped_turns:
             if duplicate:
                 existing[key] -= 1
+            continue
+        elif session_key is not None and session_key in kept_question:
+            # 新提问的回答：同文回答属于本轮的合法内容，不做跨轮去重
+            kept_question.discard(session_key)
+            kept.append(message)
             continue
         if duplicate:
             existing[key] -= 1

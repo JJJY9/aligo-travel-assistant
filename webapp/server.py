@@ -130,8 +130,8 @@ from utils.preference_values import (
 )
 from utils.rate_limit import CapacityRetry, create_rate_limiter
 from utils.session_ids import RESERVED_SESSION_IDS
-from utils.session_title import session_title_from_content
-from utils.text_search import ci_find
+from utils.session_title import auto_title_from_messages, session_title_from_content
+from utils.text_search import ci_find, collapsed_whitespace
 from utils.redis_lock import DistributedLock
 from utils.stored_message import (
     render_stored_message,
@@ -1407,6 +1407,10 @@ class LastTurnPayload(BaseModel):
     # 本轮唯一标识（助手消息 _meta.client_turn_id）：带它时只有「最后一轮
     # 确实是这一轮」才删除，另一标签页 / CLI 并发追加同文提问时不会误删
     turn_id: str | None = Field(default=None, max_length=64)
+    # 回退操作幂等令牌（客户端为一次编辑 / 重新生成生成）：响应丢失后的
+    # 重试回放首次结果，而不是按同文 expect 再删上一轮（连续同文提问时
+    # 会把更早的一对问答一并删掉）
+    rollback_id: str | None = Field(default=None, max_length=64)
 
 
 _DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
@@ -4646,7 +4650,9 @@ def _match_snippet(text: str, needle: str, radius: int = 36) -> str:
         needle = " ".join(needle.split())
         if not needle:
             return ""
-        haystack = " ".join(haystack.split())
+        # 与 CLI 摘要共用分块折叠：整条 50MB 消息 split+join 会为每个 token
+        # 物化一个 str（峰值数百 MB），多词查询的回退路径此前无长度分支
+        haystack = collapsed_whitespace(haystack)
         position = _ci_find(haystack, needle)
         if position < 0:
             return ""
@@ -4821,7 +4827,9 @@ def _group_sessions(
     for entry in sessions:
         custom = custom_titles.get(entry["session_id"])
         if custom:
-            entry["title"] = custom
+            # 与详情 / 导出 / CLI 的 str(...) 口径一致：手写或损坏文件里
+            # 的非字符串标题不能让列表返回对象（前端渲染 [object Object]）
+            entry["title"] = str(custom)
 
     pinned_ids = _id_set(pinned)
     for entry in sessions:
@@ -5293,8 +5301,14 @@ def _user_data_markdown(user_id: str, data: dict[str, Any]) -> str:
 
     lines.extend(["", "## 最近行程", ""])
     trips = data.get("trip_history") or []
-    if trips:
-        for trip in trips[-10:]:
+    # 按出发日期取窗口：恢复旧备份会把旧行程追加在表尾，按插入序取尾部
+    # 会把最旧的恢复行程当成「最近行程」（与 /api/status 的 trip_sort_key
+    # 口径一致）；过滤非 dict 脏行，避免 trip.get 崩溃
+    recent_trips = sorted(
+        (trip for trip in trips if isinstance(trip, dict)), key=trip_sort_key
+    )[-10:]
+    if recent_trips:
+        for trip in recent_trips:
             route = (
                 f"{_md_inline(trip.get('origin') or '—')} → "
                 f"{_md_inline(trip.get('destination') or '—')}"
@@ -7162,10 +7176,8 @@ def create_app(model: Any = None) -> FastAPI:
             _close_long_term(store)
         title = str(titles.get(session_id) or "")
         if not title:
-            for message in messages:
-                if message.get("role") == "user":
-                    title = _session_title_from_content(message.get("content"))
-                    break
+            # 与列表 / 合集导出同口径：首条用户消息为空白时继续找后续提问
+            title = auto_title_from_messages(messages)
         rendered_messages = []
         for message in messages:
             rendered, meta = render_stored_message_with_meta(message)
@@ -7261,6 +7273,9 @@ def create_app(model: Any = None) -> FastAPI:
         try:
             if not store.set_session_archived(session_id, payload.archived):
                 raise HTTPException(status_code=404, detail="会话不存在或没有消息")
+            # 读回存储态再回显：历史脏条目（整数 / 首尾空白）下写入结果
+            # 可能与入参不同，直接回显会把失败报成成功（与 pin 端点同口径）
+            archived = session_id in _id_set(store.get_archived_sessions())
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
@@ -7268,7 +7283,7 @@ def create_app(model: Any = None) -> FastAPI:
             raise _storage_failure("操作失败", exc) from exc
         finally:
             _close_long_term(store)
-        return {"session_id": session_id, "archived": payload.archived}
+        return {"session_id": session_id, "archived": archived}
 
     @app.get("/api/sessions/{session_id}/export", dependencies=[Depends(_cross_site_side_effect)])
     @_export_guard()
@@ -7306,14 +7321,8 @@ def create_app(model: Any = None) -> FastAPI:
 
         raw_title = str(titles.get(session_id) or "")
         if not raw_title:
-            raw_title = "Aligo 对话"
-            for message in messages:
-                if message.get("role") == "user":
-                    raw_title = (
-                        _session_title_from_content(message.get("content"))
-                        or raw_title
-                    )
-                    break
+            # 与列表 / 合集导出同口径：首条用户消息为空白时继续找后续提问
+            raw_title = auto_title_from_messages(messages) or "Aligo 对话"
         filename_base = _safe_filename(session_id, "conversation")
         # 文件名带用户维度（与 CLI session-export 的 aligo_<用户>_<会话> 对齐）：
         # 单会话导出不含用户时，同名会话在不同账号间互相覆盖
@@ -7512,6 +7521,7 @@ def create_app(model: Any = None) -> FastAPI:
         session_id: str,
         expect: str | None,
         turn_id: str | None = None,
+        rollback_id: str | None = None,
         request: Request | None = None,
     ) -> dict[str, Any]:
         """删除最后一轮的共享实现（DELETE 查询串 / POST body 两种入口）。
@@ -7524,6 +7534,10 @@ def create_app(model: Any = None) -> FastAPI:
         ``turn_id`` 为助手消息 _meta.client_turn_id：带了它时还要确认
         「最后一轮确实是这一轮」，另一标签页 / CLI 并发追加同文提问时
         不会误删对方刚写入的问答。
+
+        ``rollback_id`` 是客户端为一次编辑 / 重新生成生成的幂等令牌：
+        同令牌的重试在成功删除后直接回放首次结果，不再按同文 expect
+        继续删更早的一轮（连续同文提问时尤其危险）。
         """
         lock = state.lock_for(user_id)
         try:
@@ -7543,6 +7557,25 @@ def create_app(model: Any = None) -> FastAPI:
                 ),
             ) from None
         try:
+            replay_key = (
+                make_key(
+                    user_id,
+                    session_id,
+                    rollback_id,
+                    endpoint="last-turn",
+                    message=expect or "",
+                )
+                if rollback_id
+                else None
+            )
+            if replay_key is not None:
+                # 同一回退操作的重试（响应丢失 / 代理重发）：首次已删除时
+                # 直接回放，绝不能按同文 expect 再删上一轮
+                replay = await asyncio.to_thread(
+                    state.idempotency.get, replay_key
+                )
+                if isinstance(replay, dict) and "removed" in replay:
+                    return replay
 
             def _remove_last_turn() -> int:
                 # 破坏性操作：PostgreSQL 不可用时 strict 打开返回 503，
@@ -7580,6 +7613,18 @@ def create_app(model: Any = None) -> FastAPI:
                 )
                 # 被删除轮次仍可能留在摘要缓存里（冷却期不校验窗口）
                 _invalidate_summary_caches(user_id)
+                if replay_key is not None:
+                    # 必须在 discard_session 之后写入：它按会话清空全部
+                    # 条目，会把刚写好的回退记录一并抹掉
+                    await asyncio.to_thread(
+                        state.idempotency.put,
+                        replay_key,
+                        {
+                            "session_id": session_id,
+                            "removed": removed,
+                            "mismatch": False,
+                        },
+                    )
 
                 def _truncate_short_term() -> None:
                     # 短期记忆只是上下文缓存：清理失败不影响已完成的长期记忆删除。
@@ -7621,6 +7666,7 @@ def create_app(model: Any = None) -> FastAPI:
         user_id: str = Query(..., pattern=_ID_PATTERN),
         expect: str | None = Query(default=None, max_length=6000),
         turn_id: str | None = Query(default=None, max_length=64),
+        rollback_id: str | None = Query(default=None, max_length=64),
     ) -> dict[str, Any]:
         """删除会话最后一轮对话（供「编辑上一条提问」后重新发送使用）。
 
@@ -7630,7 +7676,8 @@ def create_app(model: Any = None) -> FastAPI:
         """
         await asyncio.to_thread(_enforce_write_rate_limit, state, request)
         return await _delete_last_turn_impl(
-            user_id, session_id, expect, turn_id, request=request
+            user_id, session_id, expect, turn_id,
+            rollback_id=rollback_id, request=request
         )
 
     @app.post("/api/sessions/{session_id}/last-turn")
@@ -7648,6 +7695,7 @@ def create_app(model: Any = None) -> FastAPI:
         await asyncio.to_thread(_enforce_write_rate_limit, state, request)
         return await _delete_last_turn_impl(
             payload.user_id, session_id, payload.expect, payload.turn_id,
+            rollback_id=payload.rollback_id,
             request=request,
         )
 

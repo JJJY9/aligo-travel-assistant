@@ -54,11 +54,13 @@ from utils.preference_values import (
 from utils.progress import format_progress_event
 from utils.trip_dedupe import trip_id_text
 from utils.session_title import (
+    auto_title_from_messages,
     normalized_preview_from_content,
     session_title_from_content,
 )
 from utils.timestamps import chronological_key
 from utils.text_search import ci_find as _ci_find
+from utils.text_search import collapsed_whitespace as _collapsed_whitespace
 from utils.turn_meta import attach_turn_meta, build_turn_meta, strip_turn_meta
 from utils.usage import add_usage
 from utils.version import APP_VERSION
@@ -141,33 +143,6 @@ def _single_line_safe(value: object) -> str:
     列表行、标题回显与偏好值必须单行，否则存储内容可以用换行伪造列表行。
     """
     return " ".join(_strip_display_unsafe(value).split())
-
-
-_WHITESPACE_CHUNK = 1 << 20
-
-
-def _collapsed_whitespace(text: str) -> str:
-    """与 ``" ".join(text.split())`` 逐字符等价，按空白边界分块限制峰值内存。
-
-    导入允许 50MB 级单条消息：整条 ``split()`` 会为每个 token 各建一个
-    str（45M 字符单条消息实测峰值多出约 800MB）。这里只在空白边界切块，
-    token 不会被切开，输出与整条 split-join 完全一致。
-    """
-    n = len(text)
-    if n <= _WHITESPACE_CHUNK:
-        return " ".join(text.split())
-    pieces: list[str] = []
-    start = 0
-    while start < n:
-        end = min(start + _WHITESPACE_CHUNK, n)
-        # 块边界右移到空白之后：token 不会被切成两半
-        while end < n and not text[end].isspace():
-            end += 1
-        tokens = text[start:end].split()
-        if tokens:
-            pieces.append(" ".join(tokens))
-        start = end
-    return " ".join(pieces)
 
 
 def _display_width(value: object) -> int:
@@ -5372,8 +5347,10 @@ def _session_summaries(store, *, needle: str = "") -> list[dict]:
 
     history = store.get_chat_history()
     titles = store.get_session_titles() or {}
-    pinned = {str(item) for item in (store.get_pinned_sessions() or [])}
-    archived = {str(item) for item in (store.get_archived_sessions() or [])}
+    pinned = {str(item).strip() for item in (store.get_pinned_sessions() or [])}
+    archived = {
+        str(item).strip() for item in (store.get_archived_sessions() or [])
+    }
     grouped: dict[str, dict] = {}
     best_keys: dict[str, str] = {}
     for message in history:
@@ -5723,8 +5700,8 @@ def run_session_delete_standalone(
                 archived = store.get_archived_sessions() or []
                 exists = (
                     session_id in titles
-                    or any(str(item) == session_id for item in pinned)
-                    or any(str(item) == session_id for item in archived)
+                    or any(str(item).strip() == session_id for item in pinned)
+                    or any(str(item).strip() == session_id for item in archived)
                 )
                 metadata_only = bool(exists)
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
@@ -5941,7 +5918,10 @@ def run_session_pin_standalone(
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             return _fail(f"操作失败：{exc}")
         try:
-            current = [str(item) for item in store.get_pinned_sessions() or []]
+            current = [
+                str(item).strip()
+                for item in store.get_pinned_sessions() or []
+            ]
             saved = session_id in current
         except Exception:  # noqa: BLE001 - 读回失败时按提交值展示
             saved = pinned
@@ -6019,10 +5999,10 @@ def run_session_show_standalone(
                 (store.get_session_titles() or {}).get(session_id) or ""
             )
             pinned = session_id in [
-                str(item) for item in store.get_pinned_sessions() or []
+                str(item).strip() for item in store.get_pinned_sessions() or []
             ]
             archived = session_id in [
-                str(item) for item in store.get_archived_sessions() or []
+                str(item).strip() for item in store.get_archived_sessions() or []
             ]
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             return _fail(f"读取会话状态失败：{exc}")
@@ -6223,10 +6203,8 @@ def run_session_export_standalone(
 
     title = str(titles.get(session_id) or "")
     if not title:
-        for message in messages:
-            if message.get("role") == "user":
-                title = session_title_from_content(message.get("content", ""))
-                break
+        # 与 Web 列表 / 导出同口径：首条用户消息为空白时继续找后续提问
+        title = auto_title_from_messages(messages)
     # 换行会伪造导出结构：先折叠空白；尖括号的转义按出口区分——HTML 导出
     # 由 render_session_html 统一 _escape（预转义会双重转义成 &amp;lt;），
     # Markdown 导出用 sanitize_title

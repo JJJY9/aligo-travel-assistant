@@ -13,11 +13,17 @@ _TITLE_MAX_CHARS = 40
 def session_title_from_content(content: object) -> str:
     """折叠空白后取前 40 字符，只扫描到足够长度即停止。"""
     result = ""
-    for match in re.finditer(r"\S+", str(content or "")):
-        piece = (" " if result else "") + match.group(0)
-        if len(result) + len(piece) >= _TITLE_MAX_CHARS:
-            return (result + piece)[:_TITLE_MAX_CHARS]
-        result += piece
+    source = str(content or "")
+    for match in re.finditer(r"\S+", source):
+        sep = " " if result else ""
+        token_len = match.end() - match.start()
+        if len(result) + len(sep) + token_len >= _TITLE_MAX_CHARS:
+            # 只按 span 切片，不再复制整段超长 token（"hi " + 50MB 连续
+            # 非空白 token 时 group(0) 会物化整段，峰值翻倍）
+            need = _TITLE_MAX_CHARS - len(result) - len(sep)
+            piece = source[match.start() : match.start() + need] if need > 0 else ""
+            return (result + sep + piece)[:_TITLE_MAX_CHARS]
+        result += sep + match.group(0)
     return result[:_TITLE_MAX_CHARS]
 
 
@@ -29,9 +35,31 @@ def normalized_preview_from_content(content: object, limit: int) -> str:
     会生成数千万项中间列表（数百 MB 内存），会话预览只需要前 80 字。
     """
     result = ""
-    for match in re.finditer(r"\S+", str(content or "")):
-        piece = (" " if result else "") + match.group(0)
-        if len(result) + len(piece) > limit:
-            return (result + piece)[:limit] + "…"
-        result += piece
+    source = str(content or "")
+    for match in re.finditer(r"\S+", source):
+        sep = " " if result else ""
+        token_len = match.end() - match.start()
+        if len(result) + len(sep) + token_len > limit:
+            need = limit - len(result) - len(sep)
+            piece = source[match.start() : match.start() + need] if need > 0 else ""
+            return (result + sep + piece)[:limit] + "…"
+        result += sep + match.group(0)
     return result[:limit]
+
+
+def auto_title_from_messages(messages: object) -> str:
+    """从消息列派生自动标题：跳过派生为空的用户消息，返回首个非空标题。
+
+    列表聚合与会话导出在首条用户消息为空白（导入允许纯空白内容）时会
+    继续找后续用户消息；会话详情 / 单会话导出 / CLI 导出此前停在首条上
+    直接回退「新对话 / Aligo 对话」，同一会话的标题在各入口不一致。
+    """
+    if not isinstance(messages, (list, tuple)):
+        return ""
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        title = session_title_from_content(message.get("content"))
+        if title:
+            return title
+    return ""

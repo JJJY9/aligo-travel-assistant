@@ -226,12 +226,18 @@ def _session_meta_guard(func):
     ``pg_advisory_xact_lock`` 使用同一 key、互相阻塞；选会话级是为了复用
     ``_advisory_lock`` 的重连重获逻辑（写入语句在重试时会换连接，事务级
     锁会随旧连接丢失）。
+
+    与批量导入互斥还需 ``chat_messages`` 锁：setter 用 INSERT…WHERE EXISTS
+    判断会话是否存在，导入事务提交前这些消息不可见，只看 session_meta
+    会把正在恢复的新会话误报成不存在（404）。锁序与 add_chat_turn /
+    delete_chat_session 一致：session_meta → chat_messages。
     """
 
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
         with self._advisory_lock(f"aligo:session_meta:{self.user_id}"):
-            return func(self, *args, **kwargs)
+            with self._advisory_lock(f"aligo:chat_messages:{self.user_id}"):
+                return func(self, *args, **kwargs)
 
     return wrapper
 

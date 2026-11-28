@@ -6510,3 +6510,20 @@ def test_import_exclusion_pg_lock_timeout_reports_busy():
     else:
         raise AssertionError("存储故障必须上抛")
     print("✓ PG 导入互斥只有等锁超时才报导入占用")
+
+
+def test_parse_rejects_padded_session_ids_instead_of_renaming():
+    """首尾空白的旧会话 ID 按非法跳过，不能静默改名成另一会话。"""
+    payload = {
+        "chat_history": [
+            {"role": "user", "content": "旧问", "session_id": " s3 "},
+            {"role": "user", "content": "正常", "session_id": "s3"},
+        ]
+    }
+    sections, errors = parse_user_export(
+        json.dumps(payload, ensure_ascii=False)
+    )
+    assert [m["content"] for m in sections["messages"]] == ["正常"]
+    assert {m["session_id"] for m in sections["messages"]} == {"s3"}
+    assert any("会话 ID 非法" in e for e in errors), errors
+    print("✓ 首尾空白会话 ID 报非法，不再 strip 改名")

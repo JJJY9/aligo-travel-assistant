@@ -35,7 +35,9 @@ _CACHE_LOCK = threading.Lock()
 
 
 def _cache_key(role: str, content: str) -> tuple[str, str]:
-    return role, content
+    # 手写 / 损坏记忆里的 role 可能是 list / dict：不可哈希值作字典键会
+    # TypeError，让该会话详情与导出永久 500；归一为字符串只影响键
+    return (role if isinstance(role, str) else str(role)), content
 
 
 def _cache_get(key: tuple[str, str]) -> str | None:

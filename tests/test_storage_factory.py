@@ -8654,3 +8654,97 @@ def test_postgres_fallback_log_is_single_line(monkeypatch):
     assert "\n" not in messages[0] and "\x1b" not in messages[0], messages[0]
     assert "DETAIL" in messages[0], messages[0]
     print("✓ PG 回退告警单行化")
+
+
+def test_add_chat_turn_inserts_chronologically():
+    """暂存时间戳 + 并发写入：回合落库后列表序仍等于时间序（与 PG 一致）。"""
+    from utils.timestamps import chronological_key
+
+    storage_dir = tempfile.mkdtemp()
+    memory = LongTermMemory("u-order-turn", storage_dir)
+    memory.add_chat_turn(
+        "B-q", "B-a", "sB",
+        user_timestamp="2026-01-01T10:05:00",
+        assistant_timestamp="2026-01-01T10:06:00",
+    )
+    memory.add_chat_turn(
+        "C-q", "C-a", "sC",
+        user_timestamp="2026-01-01T10:07:00",
+        assistant_timestamp="2026-01-01T10:08:00",
+    )
+    # A 回合开始得早（user 10:00），编排结束后才与其他会话的消息一起落库
+    memory.add_chat_turn(
+        "A-q", "A-a", "sA",
+        user_timestamp="2026-01-01T10:00:00",
+        assistant_timestamp="2026-01-01T10:10:00",
+    )
+    keys = [
+        chronological_key(message["timestamp"])
+        for message in memory.data["chat_history"]
+    ]
+    assert keys == sorted(keys), keys
+    # 「最近 2 条」按时间序是 C-a、A-a；追加序会错拿 A-q/A-a
+    assert [m["content"] for m in memory.get_chat_history(limit=2)] == [
+        "C-a",
+        "A-a",
+    ]
+    print("✓ add_chat_turn 按时间序插入（limit 窗口与 PG 一致）")
+
+
+def test_session_meta_refs_tolerate_whitespace_entries():
+    """历史脏条目 " s1"：取消置顶 / 恢复归档必须真正清掉（与读路径 strip 同口径）。"""
+    storage_dir = tempfile.mkdtemp()
+    path = Path(storage_dir) / "u-ref-strip.json"
+    path.write_text(
+        json.dumps(
+            {
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "Q",
+                        "session_id": "s1",
+                        "timestamp": "2026-01-01T10:00:00",
+                    }
+                ],
+                "pinned_sessions": [" s1"],
+                "archived_sessions": [" s1"],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    memory = LongTermMemory("u-ref-strip", storage_dir)
+    assert memory.get_pinned_sessions() == [" s1"]
+    assert memory.set_session_pinned("s1", False) is True
+    assert memory.get_pinned_sessions() == [], "带空白的置顶条目应被一次清掉"
+    assert memory.set_session_archived("s1", False) is True
+    assert memory.get_archived_sessions() == [], "带空白的归档条目应被一次清掉"
+    print("✓ 置顶 / 归档按 strip 口径清理历史脏条目")
+
+
+def test_pg_session_meta_setter_takes_chat_messages_lock():
+    """标题 / 置顶 / 归档写元数据前同时取 chat_messages 锁（与导入互斥）。"""
+    import contextlib
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-meta-lock"
+    locks: list[str] = []
+
+    @contextlib.contextmanager
+    def fake_lock(name):
+        locks.append(name)
+        yield
+
+    memory._advisory_lock = fake_lock
+    memory._fetchone = lambda *args, **kwargs: (1,)
+    memory._execute = lambda *args, **kwargs: None
+    memory._session_exists = lambda session_id: True
+
+    assert memory.set_session_title("s1", "标题") is True
+    assert locks == [
+        "aligo:session_meta:u-meta-lock",
+        "aligo:chat_messages:u-meta-lock",
+    ], locks
+    print("✓ PG 元数据写入按 session_meta → chat_messages 顺序取锁")

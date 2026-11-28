@@ -3,6 +3,7 @@
 持久化存储用户信息，支持跨会话访问
 """
 import contextlib
+import bisect
 import errno
 import functools
 import json
@@ -171,8 +172,10 @@ def _session_ref_matches(value: object, session_id: str) -> bool:
     成员判断既清不掉删除会话留下的整数幽灵，也会让批量恢复把 ``"42"``
     追加在 ``42`` 旁边形成重复条目。``None`` 跳过（避免 ``str(None)`` 造出
     名为 None 的幽灵引用），其余按字符串比较，与 PostgreSQL（TEXT 列）一致。
+    首尾空白一并归一：Web 读路径 ``_id_set`` 会 strip 后判定置顶 / 归档，
+    存储侧不 strip 会让 ``" s1"`` 这类历史脏条目「显示已置顶却取消不掉」。
     """
-    return value is not None and str(value) == session_id
+    return value is not None and str(value).strip() == str(session_id).strip()
 
 
 def _drop_session_refs(values: Any, session_id: str) -> bool:
@@ -2259,9 +2262,14 @@ class LongTermMemory:
             return False
         now = datetime.now().isoformat()
         # 与短期记忆共享同一消息时间戳：内容指纹（角色+内容+时间戳）
-        # 才能在回填 / 重放与实时副本之间对齐
-        user_ts = user_timestamp or now
+        # 才能在回填 / 重放与实时副本之间对齐。没有暂存提问时间戳时用
+        # 回答的写入时刻（此前用本函数内的 now，可能晚于调用方传入的
+        # 回答时刻，按时间序插入会把回答排到提问前面）；回答早于提问
+        # （时钟回拨 / 参数颠倒）同样按提问时刻钳平，保证整轮问答顺序
         assistant_ts = assistant_timestamp or now
+        user_ts = user_timestamp or assistant_ts
+        if chronological_key(user_ts) > chronological_key(assistant_ts):
+            assistant_ts = user_ts
         history = self.data["chat_history"]
         from utils.user_import import _MAX_MESSAGES
 
@@ -2274,29 +2282,41 @@ class LongTermMemory:
             raise MemoryPersistenceError(
                 f"聊天消息总数已达上限 {_MAX_MESSAGES}，请先清理历史消息"
             )
-        start = len(history)
         total_before = int(self.data["statistics"].get("total_messages") or 0)
-        history.append(
-            {
-                "role": "user",
-                "content": user_content,
-                "timestamp": user_ts,
-                "session_id": session_id,
-            }
-        )
-        history.append(
-            {
-                "role": "assistant",
-                "content": assistant_content,
-                "timestamp": assistant_ts,
-                "session_id": session_id,
-            }
-        )
+        user_message = {
+            "role": "user",
+            "content": user_content,
+            "timestamp": user_ts,
+            "session_id": session_id,
+        }
+        assistant_message = {
+            "role": "assistant",
+            "content": assistant_content,
+            "timestamp": assistant_ts,
+            "session_id": session_id,
+        }
+        # 按时间序插入而非无条件追加：用户消息用的是回合开始前暂存的
+        # 时间戳（长编排期间另一进程可能已写入更晚的消息），追加会让
+        # 列表序≠时间序，get_chat_history(limit) 的尾部窗口与 PostgreSQL
+        # 按 created_at 取到的消息集合不一致。等键时 bisect_right 自然
+        # 保持「先插 user 再插 assistant」的提问在前顺序
+        inserted_indexes: list[int] = []
+        for message in (user_message, assistant_message):
+            index = bisect.bisect_right(
+                history,
+                chronological_key(message["timestamp"]),
+                key=lambda item: chronological_key(item.get("timestamp")),
+            )
+            history.insert(index, message)
+            inserted_indexes.append(index)
         self.data["statistics"]["total_messages"] = total_before + 2
         try:
             self._persist()
         except BaseException:
-            del history[start:]
+            # 两条消息可能插在任意位置（期间无其它写者，索引仍有效）；
+            # 从后往前删除避免前面的下标位移
+            for index in sorted(inserted_indexes, reverse=True):
+                del history[index]
             self.data["statistics"]["total_messages"] = total_before
             raise
         logger.debug("Added chat turn to long-term memory")
