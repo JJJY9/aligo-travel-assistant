@@ -1975,6 +1975,17 @@ def test_leave_filtered_view_on_first_send():
     print("✓ 首条消息离开归档/搜索视图立即重载侧栏")
 
 
+def test_knowledge_refresh_race_and_busy_chip():
+    """chip / 分类并发刷新只认最后一次；「正在写入」不把已有 chip 闪红。"""
+    results = _run_harness("knowledgeRefreshRace")
+    assert results["chip_text"] == "知识库 · 142 片段", results
+    assert results["chip_count"] == 1, "旧响应不能重复绘制 chip"
+    assert results["chip_after_busy"] == "知识库 · 142 片段", results
+    assert results["chip_count_after_busy"] == 1, "正在写入不应新增错误 chip"
+    assert results["category_texts"][-1] == "A（2）", results["category_texts"]
+    print("✓ 知识库 chip / 分类刷新竞态守卫")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -2101,4 +2112,5 @@ if __name__ == "__main__":
     test_session_toggle_unknown_outcome_reconciles()
     test_kb_save_keeps_legacy_edit_disabled()
     test_leave_filtered_view_on_first_send()
+    test_knowledge_refresh_race_and_busy_chip()
     print("\n全部通过")

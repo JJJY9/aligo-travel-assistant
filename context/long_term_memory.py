@@ -95,6 +95,27 @@ def _read_text_with_retry(path: str) -> tuple[os.stat_result, str]:
             time.sleep(0.03)
 
 
+def _merged_frequent_destinations(raw: object) -> dict[str, int]:
+    """常去目的地的展示口径：按 strip 后的城市名合并计数。
+
+    写入 / 迁移重建保留目的地原文（备份恢复按保真保留 " 上海" 这类前导
+    空白，见 utils/user_import），而到访城市按 strip 去重——读侧不合并会
+    让面板出现两条同名 chip，且与概览城市数矛盾。只合并展示，不改盘上键。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    merged: dict[str, int] = {}
+    for city, count in raw.items():
+        name = str(city).strip()
+        if not name:
+            continue
+        value = 0
+        if isinstance(count, int) and not isinstance(count, bool):
+            value = count
+        merged[name] = merged.get(name, 0) + value
+    return merged
+
+
 def _trip_date_is_valid(value: object) -> bool:
     """行程出发日期是否为可解析的 YYYY-MM-DD（常去目的地统计口径）。
 
@@ -3230,7 +3251,9 @@ class LongTermMemory:
         Returns:
             [(destination, count), ...]
         """
-        freq = self.data["statistics"]["frequent_destinations"]
+        freq = _merged_frequent_destinations(
+            self.data["statistics"]["frequent_destinations"]
+        )
         # 同数量时按城市名排序：与 PostgreSQL 的 ORDER BY trip_count DESC,
         # destination 同一口径，展示顺序不再随写入顺序变化
         sorted_dest = sorted(
@@ -3246,7 +3269,11 @@ class LongTermMemory:
         self._persist()
     def get_statistics(self) -> dict[str, Any]:
         """获取统计信息"""
-        return self.data["statistics"].copy()
+        stats = self.data["statistics"].copy()
+        stats["frequent_destinations"] = _merged_frequent_destinations(
+            stats.get("frequent_destinations")
+        )
+        return stats
 
     def export_snapshot(self) -> dict[str, Any]:
         """导出一致快照：磁盘有变化时在写锁内重载，再逐项读取。

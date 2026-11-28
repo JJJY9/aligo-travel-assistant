@@ -360,6 +360,25 @@ def _agent_script_problem(script_path: Path) -> str | None:
     return "agent.py 未找到 AgentBase / SimplePromptSkill 子类"
 
 
+def skill_loadable_count(scripts: dict[str, Path] | None = None) -> int:
+    """可调度技能数：SKILL.md 与 agent.py 都通过静态校验的技能。
+
+    ``check_skills`` 与 Web /api/health、Prometheus 指标共用同一口径：
+    只数 ``script/agent.py`` 存在会把「全部技能损坏」误报为健康。
+    """
+    if scripts is None:
+        from utils.skill_paths import resolve_skills_root, skill_scripts
+
+        scripts = skill_scripts(resolve_skills_root())
+    loadable = 0
+    for name in scripts:
+        script_path = Path(scripts[name])
+        if _skill_md_problem(script_path) or _agent_script_problem(script_path):
+            continue
+        loadable += 1
+    return loadable
+
+
 def check_skills() -> CheckResult:
     """检查技能目录：源码运行 / wheel 安装后都应能发现技能脚本。"""
     from utils.skill_paths import resolve_skills_root, skill_scripts

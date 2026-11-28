@@ -7,6 +7,7 @@ import contextlib
 import io
 import os
 import sys
+from datetime import date
 
 import pytest
 
@@ -285,6 +286,7 @@ def test_parse_export_args_ics_flag(monkeypatch):
         True,
         "",
         "",
+        None,
     )
     assert cli._parse_export_args(["out.ics", "--ics"], allow_ics=True) == (
         "out.ics",
@@ -293,18 +295,29 @@ def test_parse_export_args_ics_flag(monkeypatch):
         True,
         "",
         "",
+        None,
     )
     assert cli._parse_export_args(["--ics"]) is None, "sessions-export 不接受 --ics"
     assert cli._parse_export_args(
         ["--ics", "--query", "上海"], allow_ics=True
-    ) == (None, False, False, True, "上海", "")
+    ) == (None, False, False, True, "上海", "", None)
     assert cli._parse_export_args(
         ["--query=会议"], allow_ics=True
-    ) == (None, False, False, False, "会议", "")
+    ) == (None, False, False, False, "会议", "", None)
+    assert cli._parse_export_args(["--today", "2026-12-01", "--status", "active"], allow_ics=True) == (
+        None,
+        False,
+        False,
+        False,
+        "",
+        "active",
+        date(2026, 12, 1),
+    )
+    assert cli._parse_export_args(["--today", "2026-1-1"], allow_ics=True) is None
     assert cli._parse_export_args(["--query", "--ics"], allow_ics=True) is None
     assert cli._parse_export_args(["--query"]) is None
     assert cli._parse_export_args(["--query", "x"]) is None, "sessions-export 不接受 --query"
-    print("✓ --ics / --query 只在 trips-export 中接受")
+    print("✓ --ics / --query / --today 只在 trips-export 中接受")
 
 
 def test_main_dispatch_ics(monkeypatch):
@@ -589,6 +602,7 @@ def test_export_status_arg_parsing():
         False,
         "",
         "past",
+        None,
     )
     assert cli._parse_export_args(["--status=已结束"], allow_ics=True) is not None
     assert cli._parse_export_args(["--status", "bogus"], allow_ics=True) is None

@@ -1263,7 +1263,7 @@ def test_session_export_missing_and_invalid(monkeypatch):
 
 
 def test_session_export_flag_parsing():
-    assert cli._parse_export_args([]) == (None, False, False, False, "", "")
+    assert cli._parse_export_args([]) == (None, False, False, False, "", "", None)
     assert cli._parse_export_args(["out.md"]) == (
         "out.md",
         False,
@@ -1271,9 +1271,26 @@ def test_session_export_flag_parsing():
         False,
         "",
         "",
+        None,
     )
-    assert cli._parse_export_args(["--stdout"]) == (None, True, False, False, "", "")
-    assert cli._parse_export_args(["--force"]) == (None, False, True, False, "", "")
+    assert cli._parse_export_args(["--stdout"]) == (
+        None,
+        True,
+        False,
+        False,
+        "",
+        "",
+        None,
+    )
+    assert cli._parse_export_args(["--force"]) == (
+        None,
+        False,
+        True,
+        False,
+        "",
+        "",
+        None,
+    )
     assert cli._parse_export_args(["out.md", "--force"]) == (
         "out.md",
         False,
@@ -1281,6 +1298,7 @@ def test_session_export_flag_parsing():
         False,
         "",
         "",
+        None,
     )
     assert cli._parse_export_args(["out.md", "--stdout"]) is None
     assert cli._parse_export_args(["a.md", "b.md"]) is None

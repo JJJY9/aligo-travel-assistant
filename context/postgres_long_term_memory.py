@@ -2748,7 +2748,11 @@ class PostgresLongTermMemory:
                 continue
             if not _trip_start_is_valid(start_date):
                 continue
-            key = str(destination)
+            # 与 JSON 后端 / 到访城市同口径：前导 / 尾部空白折叠后再计数，
+            # 备份保真保留的 " 上海" 与 "上海" 合并成同一目的地
+            key = str(destination).strip()
+            if not key:
+                continue
             counts[key] = counts.get(key, 0) + 1
         return counts
 

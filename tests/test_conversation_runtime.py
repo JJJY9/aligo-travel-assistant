@@ -2236,6 +2236,61 @@ def test_assistant_meta_not_sent_to_intention_prompt():
     print("✓ 助手 _meta 不进入意图 prompt")
 
 
+def test_zero_usage_delta_is_not_settled():
+    """快照未变的取消 / 早退回合不产生全 0 结转账目（会挤掉真实账目）。"""
+    import types
+
+    from config_agentscope import UsageTracker
+
+    runtime, _ = _make_runtime()
+    tracker = UsageTracker()
+    runtime.model = types.SimpleNamespace(usage=tracker)
+    delta = runtime._usage_delta(tracker.snapshot())
+    assert delta is None, "快照不变必须返回 None 哨兵"
+    runtime._accumulate_unsettled_usage(delta)
+    assert runtime.take_pending_usage() is None
+    print("✓ 全 0 用量增量不进入结转")
+
+
+def test_legacy_zero_pending_usage_discarded():
+    """旧版本可能写入全 0 账目：取出时按无用量丢弃。"""
+    runtime, _ = _make_runtime()
+    runtime._unsettled_usage = {
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "time": 0.0,
+    }
+    assert runtime.take_pending_usage() is None
+    assert runtime._unsettled_usage is None
+    print("✓ 全 0 结转账目按无用量丢弃")
+
+
+def test_unsettled_usage_mutations_are_locked():
+    """结转的读-改-写走同一把锁（seed 经 accumulate，只加锁一次）。"""
+    class _SpyLock:
+        def __init__(self) -> None:
+            self.entered = 0
+
+        def __enter__(self):
+            self.entered += 1
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    runtime, _ = _make_runtime()
+    spy = _SpyLock()
+    runtime._usage_lock = spy
+    runtime._accumulate_unsettled_usage({"calls": 1, "total_tokens": 10})
+    runtime.seed_unsettled_usage({"calls": 1, "total_tokens": 5})
+    drained = runtime._drain_unsettled_usage(None)
+    assert spy.entered == 3, "accumulate / seed / drain 各加锁一次"
+    assert drained == {"calls": 2, "total_tokens": 15}
+    print("✓ 结转账目的读-改-写由同一把锁保护")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -2326,6 +2381,9 @@ if __name__ == "__main__":
         _mp2.undo()
     test_runtime_wires_epoch_guard_into_persist()
     test_assistant_meta_not_sent_to_intention_prompt()
+    test_zero_usage_delta_is_not_settled()
+    test_legacy_zero_pending_usage_discarded()
+    test_unsettled_usage_mutations_are_locked()
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")
     print("\n全部通过")

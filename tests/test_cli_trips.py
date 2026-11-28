@@ -1210,28 +1210,35 @@ def test_trips_query_args_and_dispatch(monkeypatch):
         cli._parse_trips_list_args(["u1", "--query", "--json"]) is None
     ), "缺值的 --query 不能把 --json 当成关键词"
     assert cli._parse_trips_list_args(["u1", "--bad"]) is None
-    assert cli._parse_trips_list_args(["u1"]) == ("u1", "", False, "")
+    assert cli._parse_trips_list_args(["u1"]) == ("u1", "", False, "", None)
     assert cli._parse_trips_list_args(
         ["--json", "u1", "--query=上海"]
-    ) == ("u1", "上海", True, "")
+    ) == ("u1", "上海", True, "", None)
     assert cli._parse_trips_list_args(["u1", "--query", "会 议"]) == (
         "u1",
         "会 议",
         False,
         "",
+        None,
     )
     assert cli._parse_trips_list_args(["u1", "--status", "active"]) == (
         "u1",
         "",
         False,
         "active",
+        None,
     )
     assert cli._parse_trips_list_args(["u1", "--status=即将出行"]) == (
         "u1",
         "",
         False,
         "即将出行",
+        None,
     )
+    assert cli._parse_trips_list_args(
+        ["u1", "--today", "2026-12-01"]
+    ) == ("u1", "", False, "", date(2026, 12, 1))
+    assert cli._parse_trips_list_args(["u1", "--today", "2026-1-1"]) is None
     assert cli._parse_trips_list_args(["u1", "--status"]) is None
     assert cli._parse_trips_list_args(["u1", "--status", "someday"]) is None
     assert cli._parse_trips_list_args(["u1", "--status", "--json"]) is None
@@ -1240,8 +1247,8 @@ def test_trips_query_args_and_dispatch(monkeypatch):
     monkeypatch.setattr(
         cli,
         "run_trips_list_standalone",
-        lambda user_id, as_json=False, query="", status_filter="": (
-            calls.append((user_id, as_json, query, status_filter)) or 0
+        lambda user_id, as_json=False, query="", status_filter="", today=None: (
+            calls.append((user_id, as_json, query, status_filter, today)) or 0
         ),
     )
     monkeypatch.setattr(
@@ -1250,14 +1257,14 @@ def test_trips_query_args_and_dispatch(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0
-    assert calls[-1] == ("u1", True, "上海", "")
+    assert calls[-1] == ("u1", True, "上海", "", None)
     monkeypatch.setattr(
         sys, "argv", ["cli.py", "trips", "u1", "--status", "upcoming", "--json"]
     )
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0
-    assert calls[-1] == ("u1", True, "", "upcoming")
+    assert calls[-1] == ("u1", True, "", "upcoming", None)
     print("✓ trips --query / --status 参数解析与 dispatch")
 
 

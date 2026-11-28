@@ -1,8 +1,12 @@
 """
 行程统计（Web /api/status 与 CLI stats 共用）
 
-与记忆面板同口径：出行天数含首尾两天；到访城市按目的地去重；进行中 /
-即将出行以自然日判断。日期缺失或非法的行程只计入总行程数（城市与常去目的地同口径）。
+与记忆面板同口径：出行天数含首尾两天；到访城市按目的地 strip 后去重；
+进行中 / 即将出行以自然日判断。日期缺失或非法的行程只计入总行程数。
+注意「到访城市」与 statistics.frequent_destinations 分工不同：前者按
+trip_interval 的身份口径（斜杠 / 未补零 / 全角数字可识别），后者只累计
+严格 ISO 日期的行程（见 _trip_date_is_valid），同一份历史可能前者多、
+后者少。
 """
 from datetime import datetime
 from typing import Any
@@ -35,8 +39,9 @@ def summarize_travel(
         else:
             interval = trip_interval(trip)
         if interval is None:
-            # 日期缺失 / 非法的行程只计入总行程数（与常去目的地统计一致：
-            # 两者都按可解析日期的行程统计，避免面板一边显示城市一边 cities=0）
+            # 日期缺失 / 非法的行程只计入总行程数：常去目的地同样只统计
+            # 严格 ISO 日期的行程（见 long_term_memory._trip_date_is_valid），
+            # 但到访城市按 trip_interval 的身份口径，两者并非完全同集合
             continue
         destination = str(trip.get("destination") or "").strip()
         if destination:

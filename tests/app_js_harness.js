@@ -6961,6 +6961,65 @@ async function scenarioArchivedLeaveOnFirstSend(source) {
   };
 }
 
+async function scenarioKnowledgeRefreshRace(source) {
+  // 片段数 chip / 分类统计的并发刷新：旧响应晚到不能覆盖新计数；
+  // 导入持锁的「正在写入」200 响应不能把已有 chip 闪成红色
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    __req = [];
+    getJSON = (url) => new Promise((resolve, reject) => { __req.push({ url, resolve, reject }); });
+  `);
+  const first = run("refreshKnowledge()");
+  await tick();
+  const second = run("refreshKnowledge()");
+  await tick();
+  run("__req[1].resolve({ available: true, documents: 142 });");
+  await second;
+  run("__req[0].resolve({ available: true, documents: 141 });");
+  await first;
+  const chipText = run(
+    "els.knowledgeChip.children.length ? els.knowledgeChip.children[els.knowledgeChip.children.length - 1].textContent : ''"
+  );
+  const chipCount = run("els.knowledgeChip.children.length");
+  // 导入持锁超时：available=false + 正在写入，保留已有 chip
+  run(`
+    __busy = [];
+    getJSON = (url) => new Promise((resolve) => { __busy.push(resolve); });
+  `);
+  const busy = run("refreshKnowledge()");
+  await tick();
+  run('__busy[0]({ available: false, reason: "知识库正在写入（导入进行中），请稍后刷新" });');
+  await busy;
+  const chipAfterBusy = run(
+    "els.knowledgeChip.children.length ? els.knowledgeChip.children[els.knowledgeChip.children.length - 1].textContent : ''"
+  );
+  const chipCountAfterBusy = run("els.knowledgeChip.children.length");
+
+  run(`
+    __catReq = [];
+    getJSON = (url) => new Promise((resolve, reject) => { __catReq.push({ url, resolve, reject }); });
+  `);
+  const catFirst = run("refreshKnowledgeCategories()");
+  await tick();
+  const catSecond = run("refreshKnowledgeCategories()");
+  await tick();
+  run("__catReq[1].resolve({ categories: [{ category: 'A', count: 2 }] });");
+  await catSecond;
+  run("__catReq[0].resolve({ categories: [{ category: 'A', count: 1 }] });");
+  await catFirst;
+  const categoryTexts = run(
+    "els.kbCategoryFilter.children.map((node) => node.textContent)"
+  );
+  return {
+    chip_text: chipText,
+    chip_count: chipCount,
+    chip_after_busy: chipAfterBusy,
+    chip_count_after_busy: chipCountAfterBusy,
+    category_texts: categoryTexts,
+  };
+}
+
 async function main() {
   let source = fs.readFileSync(appPath, "utf8");
   const stripped = source.replace(/\ninit\(\);\s*$/, "\n// init() disabled by harness\n");
@@ -7173,6 +7232,8 @@ async function main() {
     payload = await scenarioKbSaveRestoresLockedRowButtons(source);
   } else if (scenario === "archivedLeaveOnFirstSend") {
     payload = await scenarioArchivedLeaveOnFirstSend(source);
+  } else if (scenario === "knowledgeRefreshRace") {
+    payload = await scenarioKnowledgeRefreshRace(source);
   } else {
     throw new Error(`unknown scenario: ${scenario}`);
   }
