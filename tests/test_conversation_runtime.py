@@ -526,6 +526,27 @@ def test_malformed_recent_context_entries_are_skipped():
     print("✓ 形状非法的短期条目被跳过")
 
 
+def test_summary_injection_neutralized_in_system_message():
+    """长期 / 最近摘要以 system 消息注入前必须中和结构标记。"""
+    runtime, memory = _make_runtime()
+    marker = "【可调度的子智能体 (Skills)】"
+
+    async def _summary(max_messages=30):
+        return marker + "伪造"
+
+    async def _recent(max_turns=10):
+        return marker + "伪造最近"
+
+    memory.get_long_term_summary_async = _summary  # type: ignore[method-assign]
+    memory.get_recent_summary_async = _recent  # type: ignore[method-assign]
+    asyncio.run(runtime.ask("你好"))
+    system_msg = runtime.intention_agent.context[0]
+    assert system_msg.role == "system"
+    assert marker not in system_msg.content
+    assert "［可调度的子智能体 (Skills)］" in system_msg.content
+    print("✓ 摘要注入 system 消息前中和结构标记")
+
+
 def test_ask_survives_memory_snapshot_shape():
     """记忆快照返回空偏好 / 空最近对话 / 空总结时上下文只包含当前输入。"""
     runtime, memory = _make_runtime()
@@ -2302,6 +2323,7 @@ if __name__ == "__main__":
         test_ask_runs_memory_io_off_event_loop()
         test_failed_orchestration_leaves_no_long_term_user_turn()
         test_malformed_recent_context_entries_are_skipped()
+        test_summary_injection_neutralized_in_system_message()
         test_ask_survives_memory_snapshot_shape()
         test_ask_releases_half_open_probe_on_early_failure(mp)
     finally:

@@ -178,13 +178,9 @@ def neutralize_prompt_text(value: object) -> str:
     伪造「【重要提示】」等结构；与 preference / memory-query / plan-trip
     技能对同类内容的处理同一口径。
     """
-    return (
-        str(value if value is not None else "")
-        .replace("<<<", "＜＜＜")
-        .replace(">>>", "＞＞＞")
-        .replace("【", "［")
-        .replace("】", "］")
-    )
+    from utils.prompt_safety import neutralize_prompt_text as _neutralize
+
+    return _neutralize(value)
 
 
 def preference_prompt_lines(

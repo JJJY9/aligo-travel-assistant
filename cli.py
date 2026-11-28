@@ -46,6 +46,7 @@ from utils.preference_values import (
     has_preference_value,
     is_blank_pref_item,
     is_manageable_pref_type,
+    neutralize_prompt_text,
     preference_prompt_lines,
     preference_value_problem,
     shadow_preference_types,
@@ -1151,7 +1152,9 @@ class AligoCLI:
         chat_summary = await self.memory_manager.get_long_term_summary_async(max_messages=50)
         if chat_summary:
             summary_parts.append("\n【历史会话总结】")
-            summary_parts.append(chat_summary)
+            # 摘要来自模型总结的会话历史（可能含第三方搜索 / RAG 文本），
+            # 作为 system 记忆注入前中和结构标记
+            summary_parts.append(neutralize_prompt_text(chat_summary))
 
         # 3. 智能筛选相关历史行程（同为同步存储读取，放线程池避免阻塞循环）
         all_trips = await asyncio.to_thread(
@@ -1181,11 +1184,17 @@ class AligoCLI:
 
             if trips_to_show:
                 summary_parts.append("\n【历史行程】")
+
+                def _trip_text(value: object) -> str:
+                    # 行程字段可经备份导入写入外部内容：中和结构标记并
+                    # 压成单行，避免在 system 记忆里伪造段落
+                    return " ".join(neutralize_prompt_text(value).split())
+
                 for i, trip in enumerate(trips_to_show[:3], 1):
-                    origin = trip.get("origin", "未知")
-                    destination = trip.get("destination", "未知")
-                    start_date = trip.get("start_date", "")
-                    purpose = trip.get("purpose", "")
+                    origin = _trip_text(trip.get("origin", "未知"))
+                    destination = _trip_text(trip.get("destination", "未知"))
+                    start_date = _trip_text(trip.get("start_date", ""))
+                    purpose = _trip_text(trip.get("purpose", ""))
 
                     # 标记相关性
                     relevance_mark = "✦ " if trip in relevant_trips else ""

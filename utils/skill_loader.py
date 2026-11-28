@@ -12,6 +12,9 @@ from utils.skill_paths import resolve_skills_root
 MAX_SKILL_DESCRIPTION_CHARS = 500
 MAX_SKILL_PROMPT_CHARS = 4000
 MAX_SKILL_CONTENT_CHARS = 20000
+# 技能 display_name 来自 frontmatter，外部技能包可以写任意长：清单预算
+# 只限制 description 时，超长 name 仍能把每轮意图 prompt 撑大
+MAX_SKILL_NAME_CHARS = 80
 # 预算告警按技能目录去重：CLI / Web 都是长期进程，每轮重复刷屏没有价值
 _WARNED_BUDGET_DIRS: set[str] = set()
 
@@ -217,6 +220,10 @@ class SkillLoader:
             display_name = name
             if skill_mapping and name in skill_mapping:
                 display_name = skill_mapping[name]
+            display_name = str(display_name)
+            if len(display_name) > MAX_SKILL_NAME_CHARS:
+                display_name = display_name[:MAX_SKILL_NAME_CHARS] + "…"
+                clipped = True
 
             desc = str(info.get("description") or "")
             desc = desc.replace(chr(10), " ")
@@ -229,8 +236,10 @@ class SkillLoader:
             if used + len(line) + 2 > MAX_SKILL_PROMPT_CHARS:
                 # 只省略描述，保留序号与技能名：整条省略会让该技能从
                 # 意图清单里消失、永远不被调度
-                line = f"{index}. {display_name} - （描述已省略）"
-                clipped = True
+                shortened = f"{index}. {display_name} - （描述已省略）"
+                if shortened != line:
+                    line = shortened
+                    clipped = True
             used += len(line) + 2
             prompt_lines.append(line)
             index += 1

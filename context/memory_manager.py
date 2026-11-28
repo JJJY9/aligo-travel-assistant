@@ -26,6 +26,7 @@ from utils.preference_values import (
     has_preference_value,
     is_manageable_pref_type,
 )
+from utils.prompt_safety import neutralize_prompt_text
 from utils.timestamps import to_aware
 from utils.trip_sort import normalized_date_key, trip_sort_key
 from utils.turn_meta import strip_turn_meta
@@ -890,13 +891,7 @@ class MemoryManager:
         # <<< >>> 或【】：拼进总结 prompt 前中和分隔符并放进数据块——
         # 总结输出会作为 system 消息注入意图 prompt，不能被跨会话注入结构
         def _neutralize(text: object) -> str:
-            return (
-                str(text or "")
-                .replace("<<<", "＜＜＜")
-                .replace(">>>", "＞＞＞")
-                .replace("【", "［")
-                .replace("】", "］")
-            )
+            return neutralize_prompt_text(text)
 
         history_str = (
             _neutralize("\n".join(history_text))
@@ -1072,12 +1067,7 @@ class MemoryManager:
             lines.append(f"{item.get('role')}: {content}")
 
         def _neutralize(text: str) -> str:
-            return (
-                text.replace("<<<", "＜＜＜")
-                .replace(">>>", "＞＞＞")
-                .replace("【", "［")
-                .replace("】", "］")
-            )
+            return neutralize_prompt_text(text)
 
         prompt = (
             "请用不超过200字总结下面这段最近的差旅对话，保留：用户的偏好与"

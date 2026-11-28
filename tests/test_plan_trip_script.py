@@ -132,12 +132,53 @@ def test_compact_recent_dialogue_trims_assistant_json():
         {"role": "user", "content": "x" * 10000},
     ]
     compacted = module._compact_recent_dialogue(messages)
-    assert len(compacted) == 4
-    assert compacted[0]["content"] == "规划好了"
-    assert compacted[1]["content"] == "改成周五"
-    assert "已省略" in compacted[2]["content"]
-    assert len(compacted[3]["content"]) == 4000
+    # 固定取 4 条会从回答中间切开：回合对齐后补回上一轮的提问（5 条，
+    # 以用户消息开头）
+    assert len(compacted) == 5
+    assert compacted[0]["role"] == "user"
+    assert compacted[0]["content"] == "第一问"
+    assert compacted[1]["content"] == "规划好了"
+    assert compacted[2]["content"] == "改成周五"
+    assert "已省略" in compacted[3]["content"]
+    assert len(compacted[4]["content"]) == 4000
     print("✓ 最近对话压缩为摘要并截断")
+
+
+def test_compact_recent_dialogue_summarizes_nested_answer():
+    """追问摘要要看到 trip-budget / ask-question 的嵌套 data.answer。"""
+    import importlib.util
+    import json
+
+    path = (
+        Path(project_root)
+        / ".claude"
+        / "skills"
+        / "plan-trip"
+        / "script"
+        / "agent.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_plan_trip_agent", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    content = json.dumps(
+        {
+            "status": "success",
+            "results": [
+                {
+                    "agent_name": "trip-budget",
+                    "status": "success",
+                    "data": {"answer": "杭州三日预算约 2500 元"},
+                }
+            ],
+            "_meta": {},
+        },
+        ensure_ascii=False,
+    )
+    compacted = module._compact_recent_dialogue(
+        [{"role": "assistant", "content": content}]
+    )
+    assert compacted[0]["content"] == "杭州三日预算约 2500 元"
+    print("✓ 嵌套 data.answer 进入追问摘要")
 
 
 def test_plan_trip_uses_shared_model_factory():
@@ -197,6 +238,7 @@ if __name__ == "__main__":
 
 
     test_compact_recent_dialogue_trims_assistant_json()
+    test_compact_recent_dialogue_summarizes_nested_answer()
     test_plan_trip_uses_shared_model_factory()
     test_script_configures_utf8_stdio_for_redirection()
     print("\n全部通过")

@@ -245,6 +245,106 @@ def test_memory_query_neutralizes_injected_delimiters():
     print("✓ memory-query 中和注入的数据块分隔符")
 
 
+def test_memory_query_strips_turn_meta_from_dialogue():
+    """短期记忆助手消息的 _meta 不能进入记忆查询 prompt。"""
+    agent_class = _load_skill("memory-query", "MemoryQueryAgent")
+
+    class _LongTerm:
+        def get_trip_history(self, limit=None):
+            return []
+
+        def get_preference(self):
+            return {}
+
+    class _Memory:
+        long_term = _LongTerm()
+
+        async def get_long_term_summary_async(self, max_messages=30):
+            return ""
+
+    class _SkillLoader:
+        def get_skill_content(self, name):
+            return ""
+
+    class _Model:
+        def __init__(self):
+            self.prompts = []
+
+        async def __call__(self, messages, **kwargs):
+            self.prompts.append(messages)
+            return "好的"
+
+    assistant = json.dumps(
+        {
+            "answer": "上一轮答案",
+            "_meta": {"intents": ["plan_trip"], "client_turn_id": "t1"},
+        },
+        ensure_ascii=False,
+    )
+    agent = agent_class(
+        name="MemoryQueryAgent", model=_Model(), memory_manager=_Memory()
+    )
+    agent.skill_loader = _SkillLoader()
+    payload = json.dumps(
+        {
+            "context": {
+                "rewritten_query": "继续",
+                "recent_dialogue": [
+                    {"role": "user", "content": "安排一下"},
+                    {"role": "assistant", "content": assistant},
+                ],
+            }
+        },
+        ensure_ascii=False,
+    )
+    asyncio.run(
+        agent.reply(Msg(name="orchestrator", content=payload, role="user"))
+    )
+    prompt = str(agent.model.prompts[0])
+    assert "上一轮答案" in prompt
+    assert "_meta" not in prompt and "client_turn_id" not in prompt
+    print("✓ memory-query 剥离助手消息 _meta")
+
+
+def test_memory_query_unwraps_json_answer_envelope():
+    """模型回显 ```json {"answer": ...} ``` 时取正文而不是整段 JSON。"""
+    agent_class = _load_skill("memory-query", "MemoryQueryAgent")
+
+    class _LongTerm:
+        def get_trip_history(self, limit=None):
+            return []
+
+        def get_preference(self):
+            return {}
+
+    class _Memory:
+        long_term = _LongTerm()
+
+        async def get_long_term_summary_async(self, max_messages=30):
+            return ""
+
+    class _SkillLoader:
+        def get_skill_content(self, name):
+            return ""
+
+    class _Model:
+        async def __call__(self, messages, **kwargs):
+            return '```json\n{"answer": "你去过杭州"}\n```'
+
+    agent = agent_class(
+        name="MemoryQueryAgent", model=_Model(), memory_manager=_Memory()
+    )
+    agent.skill_loader = _SkillLoader()
+    payload = json.dumps({"context": {"rewritten_query": "我去过哪"}})
+    result = asyncio.run(
+        agent.reply(Msg(name="orchestrator", content=payload, role="user"))
+    )
+    data = json.loads(result.content)
+    assert data["status"] == "success"
+    assert data["answer"] == "你去过杭州"
+    print("✓ memory-query 解包 JSON 信封答案")
+
+
 def test_memory_query_tolerates_long_term_read_failure():
     """长记忆读取抛异常：按空记忆继续回答，而不是整题失败。"""
     agent_class = _load_skill("memory-query", "MemoryQueryAgent")

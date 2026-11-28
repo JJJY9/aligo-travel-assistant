@@ -27,6 +27,7 @@ from utils.llm_resilience import (
 )
 from utils.log_redact import redact_paths
 from utils.preference_values import neutralize_prompt_text
+from utils.prompt_safety import bounded_prompt_text
 from utils.user_query import extract_user_query
 from utils.json_parser import (
     decode_json_array_at,
@@ -963,13 +964,19 @@ class EventCollectionAgent(AgentBase):
         current_date = current.strftime("%Y年%m月%d日")
         weekday = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][current.weekday()]
 
+        # 用户原文可来自 CLI 超长输入 / 备份导入：限长并中和结构标记，
+        # 原样插值会让每轮事项收集抛 context_length_exceeded 或伪造段落
+        safe_user_query = neutralize_prompt_text(
+            bounded_prompt_text(user_query)
+        )
+
         prompt = f"""你是事项收集专家，负责提取旅行的基础信息。
 
 【当前时间】
 {current_date} {weekday}
 
 {background_info}【用户输入】
-{user_query}
+{safe_user_query}
 
 【提取要求】
 请尽可能提取以下信息：
