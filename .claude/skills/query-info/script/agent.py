@@ -6,11 +6,13 @@
 - 天气：Open-Meteo（无需 API Key，国内可达性好）
 - 搜索：ddgs（Dux Distributed Global Search，可选 bing/duckduckgo 等，需安装：pip install ddgs）
 """
+import contextlib
 import json
 import logging
 import os
 import re
 import sys
+import threading
 from typing import Any
 
 from agentscope.agent import AgentBase
@@ -31,6 +33,15 @@ from utils.log_redact import redact_paths
 from utils.user_query import extract_user_query
 
 logger = logging.getLogger(__name__)
+
+# 天气失败日志里的城市名来自用户提问（可能是住址 / 单位）：用户可见文案
+# 保留原文，日志只保留诊断文字（#587 隐私口径，与 INFO 只记长度一致）
+_WEATHER_NOT_FOUND_PATTERN = re.compile(r"(未找到城市)「[^」]*」")
+
+
+def _weather_error_log_text(exc: BaseException) -> str:
+    text = _safe_log_text(redact_paths(exc))
+    return _WEATHER_NOT_FOUND_PATTERN.sub(r"\1「***」", text)
 
 # 尝试导入 duckduckgo_search (旧包名) 或 ddgs (新包名)
 try:
@@ -56,6 +67,10 @@ _WEATHER_EXECUTOR = DaemonThreadPoolExecutor(
 # 单次网络搜索后端的总耗时上限：ddgs 内部约 5s/轮，多重试 / 多引擎叠加时
 # 一次查询可占用半分钟以上；超时按该后端失败继续下一个，不拖死整个回合
 _SEARCH_BACKEND_TIMEOUT_SEC = 20.0
+# 排队等待上限：20s 预算必须从任务真正开始执行时起算，否则池饱和时
+# 第 5 个会话排队耗尽预算会被误报成「后端超时」，还会把 auto 再排进
+# 同一个饱和队列
+_SEARCH_QUEUE_TIMEOUT_SEC = 5.0
 # 第三方 SERP 的 title / 摘要没有长度上限（实测单条 body 可达 3.7k 字符），
 # 5 条直接拼进摘要 prompt 会稀释指令并抬高 token 成本；与 memory-query /
 # ask-question 同口径按字符预算截断（只截 prompt，不改 sources 原文）
@@ -174,11 +189,33 @@ def _is_weather_text(query: str) -> bool:
     q = (query or "").strip()
     if not q:
         return False
-    if any(word in q for word in _WEATHER_EXCLUDE_WORDS):
-        return False
-    return _WEATHER_EN_PATTERN.search(q) is not None or any(
-        word in q for word in _WEATHER_WORDS
+    if not any(word in q for word in _WEATHER_EXCLUDE_WORDS):
+        return _WEATHER_EN_PATTERN.search(q) is not None or any(
+            word in q for word in _WEATHER_WORDS
+        )
+    # 含设备 / 商品词的问句按分句判定：排除词只在所在分句里否决，
+    # 「北京天气怎么样，需要带加湿器吗」仍应按天气处理
+    strong_words = tuple(
+        word for word in _WEATHER_WORDS if word not in ("湿度", "温度")
     )
+    for clause in re.split(r"[，,。；;！!？?]", q):
+        if not clause.strip():
+            continue
+        if any(word in clause for word in _WEATHER_EXCLUDE_WORDS):
+            # 「湿度计显示湿度多少」里的「湿度」来自设备名本身：先把设备词
+            # 抠掉再用强天气词判定，避免设备读数被当成天气
+            scrubbed = clause
+            for word in _WEATHER_EXCLUDE_WORDS:
+                scrubbed = scrubbed.replace(word, " ")
+            if _WEATHER_EN_PATTERN.search(scrubbed) or any(
+                word in scrubbed for word in strong_words
+            ):
+                return True
+        elif _WEATHER_EN_PATTERN.search(clause) or any(
+            word in clause for word in _WEATHER_WORDS
+        ):
+            return True
+    return False
 
 
 def _is_suspicious_url(url: str) -> bool:
@@ -216,14 +253,20 @@ def _normalize_result_url(href: object) -> str:
     duckduckgo 后端的 href 是协议相对的跳转链接
     ``//duckduckgo.com/l/?uddg=<urlencoded>``；直接按 http 前缀过滤会把
     DDG 的正常结果全部当成可疑链接丢弃，搜索恒定返回「未找到相关结果」。
+
+    pinned 的 ddgs 9.16.x 会先对 href 做一次 unquote，agent 拿到的 uddg
+    值可能已解码（目标 URL 自带的 & / + / # 是字面量）：不能再走
+    parse_qs / unquote_plus，否则 & 被当参数分隔符截断、+ 变空格、
+    # 之后的片段被丢弃。
     """
     url = str(href or "").strip()
     if url.startswith("//"):
         url = "https:" + url
+    head, _sep, query = url.partition("?")
     try:
-        from urllib.parse import parse_qs, urlparse
+        from urllib.parse import unquote, urlparse
 
-        parsed = urlparse(url)
+        parsed = urlparse(head)
         # hostname 已小写并剥离 userinfo / 端口；后缀字符串匹配会把
         # notduckduckgo.com 这类仿冒域名也当成 DuckDuckGo
         host = (parsed.hostname or "").lower()
@@ -232,11 +275,18 @@ def _normalize_result_url(href: object) -> str:
     if (
         host == "duckduckgo.com" or host.endswith(".duckduckgo.com")
     ) and parsed.path.startswith("/l/"):
-        target = (parse_qs(parsed.query).get("uddg") or [""])[0].strip()
-        if target.startswith("//"):
-            target = "https:" + target
-        if target.startswith(("http://", "https://")):
-            return target
+        marker = "uddg="
+        index = query.find(marker)
+        if index != -1:
+            value = query[index + len(marker) :]
+            # 剥掉 DDG 追加的尾部路由参数（编码形态下目标自带的 & 是
+            # %26；解码形态下 rut 是固定的尾部参数）
+            value = re.sub(r"&rut=[0-9A-Za-z_-]+$", "", value)
+            target = unquote(value).strip()
+            if target.startswith("//"):
+                target = "https:" + target
+            if target.startswith(("http://", "https://")):
+                return target
     return url
 
 
@@ -282,7 +332,7 @@ class InformationQueryAgent(AgentBase):
             except Exception as e:
                 logger.warning(
                     "Weather query failed, fallback to web search: %s",
-                    _safe_log_text(redact_paths(e)),
+                    _weather_error_log_text(e),
                 )
                 result = None
             if result is not None and result.get("query_success"):
@@ -346,7 +396,7 @@ class InformationQueryAgent(AgentBase):
             data = await loop.run_in_executor(_WEATHER_EXECUTOR, fetch_weather, city)
         except WeatherError as e:
             logger.warning(
-                "Weather query failed: %s", _safe_log_text(redact_paths(e))
+                "Weather query failed: %s", _weather_error_log_text(e)
             )
             message = str(e)
             results: dict[str, Any] = {"message": message}
@@ -476,11 +526,51 @@ class InformationQueryAgent(AgentBase):
             "sat", "sun",
         })
 
+        _ENGLISH_WEATHER_STOPWORDS = _ENGLISH_STOPWORDS | frozenset({
+            "hot", "cold", "warm", "cool", "sunny", "cloudy", "windy",
+            "rainy", "snowy", "degrees", "degree", "about", "like",
+        })
+
+        def _english_lower_city(text: str) -> str:
+            """全小写英文问句的城市兜底（weather in london）。
+
+            大写正则把首字母大写当消歧手段，小写问句此前直接提取失败；
+            Open-Meteo 支持英文地名，按天气词锚点取其后、停用词之前的
+            连续词段。
+            """
+            tokens = re.findall(r"[A-Za-z][A-Za-z.'-]*", text)
+            anchor = -1
+            for index, token in enumerate(tokens):
+                if token.lower() in ("weather", "forecast"):
+                    anchor = index
+            if anchor != -1 and anchor + 1 < len(tokens):
+                tokens = tokens[anchor + 1 :]
+            while tokens and (
+                tokens[0].strip(".'-").lower() in _ENGLISH_WEATHER_STOPWORDS
+            ):
+                tokens.pop(0)
+            candidate_tokens: list[str] = []
+            for token in tokens:
+                cleaned = token.strip(".'-")
+                if not cleaned:
+                    continue
+                if cleaned.lower() in _ENGLISH_WEATHER_STOPWORDS:
+                    break
+                candidate_tokens.append(cleaned)
+            candidate = " ".join(candidate_tokens).strip()
+            if (
+                len(candidate) >= 2
+                and candidate.lower() not in _ENGLISH_WEATHER_STOPWORDS
+            ):
+                return candidate
+            return ""
+
         def _english_city(text: str) -> str:
             """英文城市名（London / New York）：取最后一个首字母大写的词组。
 
             Open-Meteo 地理编码支持英文名；中文提取器此前对纯英文直接放弃，
-            「London天气」「London weather」都拿不到城市。
+            「London天气」「London weather」都拿不到城市。首字母大写匹配
+            失败时再按全小写兜底（「weather in london」）。
             """
             matches = re.findall(
                 r"[A-Z][A-Za-z.'-]*(?: [A-Z][A-Za-z.'-]*)*", text
@@ -489,7 +579,7 @@ class InformationQueryAgent(AgentBase):
                 cleaned = candidate.strip(" .'-")
                 if len(cleaned) >= 2 and cleaned.lower() not in _ENGLISH_STOPWORDS:
                     return cleaned
-            return ""
+            return _english_lower_city(text)
 
         def _destination_city(dest_text: str) -> str:
             """从目的地一侧的文本提取城市；提不到返回空串。"""
@@ -560,13 +650,26 @@ class InformationQueryAgent(AgentBase):
                         and candidate.lower() not in _ENGLISH_STOPWORDS
                     ):
                         return candidate
+                # 全小写 / 锚点前有疑问词的英文问句（what's the weather
+                # like in london）走兜底提取
+                fallback = _english_city(text)
+                if fallback:
+                    return fallback
             head = _QUERY_PREFIX_PATTERN.sub("", head)
             head = _TIME_WORDS_PATTERN.sub("", head)
             head = _clean_city_head(head)
             tail = _ROUTE_SPLIT_PATTERN.split(head, maxsplit=1)
             if len(tail) == 2 and tail[1].strip():
                 head = tail[1]
-            head = re.split(r"和|与|及|、|,|，|的", head, maxsplit=1)[0]
+            connector_parts = re.split(r"和|与|及|、|,|，|的", head, maxsplit=1)
+            # 「和田 / 共和 / 民和 / 太和」：地名内部的「和」不是多城市
+            # 连接词；首段不足两个连续中文时保留完整地名
+            head = (
+                connector_parts[0]
+                if len(connector_parts) > 1
+                and re.search(r"[一-龥]{2}", connector_parts[0])
+                else head
+            )
             head = _clean_city_head(head)
             match = re.search(r"[一-龥]{2,6}", head)
             if match:
@@ -682,6 +785,7 @@ class InformationQueryAgent(AgentBase):
             results: list[dict[str, Any]] = []
             backend_errors: list[str] = []
             empty_backends = 0
+            pool_busy = False
             loop = asyncio.get_running_loop()
             # ddgs 新版本已移除 bing 后端（调用会告警并必然失败）；ddgs 9.x
             # 的 google 引擎 disabled=True，请求会静默回退到 auto，当作独立
@@ -689,9 +793,12 @@ class InformationQueryAgent(AgentBase):
             # 单引擎与 auto 广搜兜底
             for backend in ("duckduckgo", "auto"):
                 try:
+                    started = threading.Event()
+
                     def _search(backend_name: str = backend) -> list:
                         # 每个后端用全新 DDGS 实例：共享实例在前两个后端失败后
                         # 会让 auto 兜底直接报网络错误（实测），逐一新建可恢复
+                        started.set()
                         return list(
                             DDGS(
                                 proxy=_ddgs_proxy_for_backend(backend_name)
@@ -706,19 +813,46 @@ class InformationQueryAgent(AgentBase):
 
                     # ddgs.text 是同步网络调用，必须放到专用线程池，
                     # 否则会卡住事件循环（SSE 心跳与其它会话全部停顿）；
-                    # 单后端总耗时超限按失败处理，继续下一个后端
+                    # 排队与执行分两段计时：池饱和时排队超时按「搜索繁忙」
+                    # 处理，执行预算从任务真正开始时起算
+                    future = loop.run_in_executor(_SEARCH_EXECUTOR, _search)
+                    queue_budget = min(
+                        _SEARCH_QUEUE_TIMEOUT_SEC, _SEARCH_BACKEND_TIMEOUT_SEC
+                    )
                     try:
                         search_results = await asyncio.wait_for(
-                            loop.run_in_executor(_SEARCH_EXECUTOR, _search),
-                            timeout=_SEARCH_BACKEND_TIMEOUT_SEC,
+                            asyncio.shield(future), timeout=queue_budget
                         )
                     except asyncio.TimeoutError:
-                        backend_errors.append(
-                            f"搜索后端 {backend} 超时"
-                            f"（>{_SEARCH_BACKEND_TIMEOUT_SEC:.0f}s）"
-                        )
-                        logger.warning("DDGS backend %s timed out", backend)
-                        continue
+                        if (
+                            not started.is_set()
+                            and _SEARCH_QUEUE_TIMEOUT_SEC
+                            <= _SEARCH_BACKEND_TIMEOUT_SEC
+                        ):
+                            # 还没开始就耗尽排队预算：线程池已饱和，
+                            # 不再把 auto 排进同一队列
+                            future.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await future
+                            backend_errors.append(f"{backend} 排队超时")
+                            logger.warning(
+                                "DDGS backend %s queue timed out", backend
+                            )
+                            pool_busy = True
+                            break
+                        try:
+                            search_results = await asyncio.wait_for(
+                                future, timeout=_SEARCH_BACKEND_TIMEOUT_SEC
+                            )
+                        except asyncio.TimeoutError:
+                            backend_errors.append(
+                                f"搜索后端 {backend} 超时"
+                                f"（>{_SEARCH_BACKEND_TIMEOUT_SEC:.0f}s）"
+                            )
+                            logger.warning(
+                                "DDGS backend %s timed out", backend
+                            )
+                            continue
                     if search_results:
                         for result in search_results:
                             href = _normalize_result_url(result.get("href", ""))
@@ -751,6 +885,14 @@ class InformationQueryAgent(AgentBase):
                     continue
 
             if not results:
+                if pool_busy:
+                    # 线程池饱和是「稍后重试」语义：文案不含瞬时错误标记，
+                    # 避免编排层把已耗尽的排队预算再重跑一遍
+                    return {
+                        "query_type": "网络搜索",
+                        "query_success": False,
+                        "results": {"error": "搜索服务繁忙，请稍后重试"},
+                    }
                 if not search_results and backend_errors and not empty_backends:
                     # 所有后端都抛了非「无结果」的异常：是搜索服务故障而
                     # 不是「没有结果」，不能把真实错误吞成未找到

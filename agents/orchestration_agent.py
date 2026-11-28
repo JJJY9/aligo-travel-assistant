@@ -229,13 +229,20 @@ def _trip_duration_days(value: Any) -> int | None:
         # 绕过下面的 >365 守卫，与 int 分支（100000 → None）口径不一致
         if text.startswith(("-", "－")):
             return None
+        # 日期形态（「3月4日」）不是时长：之前会被读成 3 天
+        if re.fullmatch(
+            r"(?:\d{4}\s*[年/.\-]\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]?", text
+        ):
+            return None
         match = re.search(r"\d+(?:\.\d+)?", text)
+        amount_end = 0
         if match:
             raw = match.group(0)
             # 超长数字串（float 溢出 / int 位数上限）不是时长
             if len(raw) > 32:
                 return None
             number = math.ceil(float(raw)) if "." in raw else int(raw)
+            amount_end = match.end()
         else:
             cn_digits = {
                 "一": 1,
@@ -251,14 +258,18 @@ def _trip_duration_days(value: Any) -> int | None:
             }
             if text[0] == "十":
                 number = 10
+                amount_end = 1
                 if len(text) > 1 and text[1] in cn_digits:
                     number += cn_digits[text[1]]
+                    amount_end = 2
             elif text[0] in cn_digits:
                 number = cn_digits[text[0]]
+                amount_end = 1
                 if len(text) > 1 and text[1] == "十":
                     number = number * 10 + (
                         cn_digits.get(text[2], 0) if len(text) > 2 else 0
                     )
+                    amount_end = 3 if len(text) > 2 else 2
             else:
                 return None
         # 「周末 3 天」「假期 3 天」里的「周」不是周单位：文本已经给出
@@ -266,9 +277,37 @@ def _trip_duration_days(value: Any) -> int | None:
         # 否则会把 3 天误算成 21 天并推导出离谱的返程日期
         if (
             ("周" in text or "星期" in text or re.search(r"个?礼拜(?!天)", text))
+            and "周年" not in text
             and not any(unit in text for unit in ("天", "日", "晚"))
         ):
             number *= 7
+        # 「一个月 / 一年」：按 30 / 365 天近似（与「一周 = 7 天」同口径）。
+        # 单位必须紧跟数字，且排除日期（「3月4日」）、纪念年份（「三周年」）
+        # 与偏移写法（「3个月后」）
+        if amount_end:
+            tail = text[amount_end:].lstrip()
+            unit_tail = tail[1:] if tail.startswith("个") else tail
+            if unit_tail.startswith("月"):
+                after = unit_tail[1:].lstrip()
+                if after[:1] in ("后", "前"):
+                    return None
+                if not re.match(r"\d", after) and after[:1] not in (
+                    "日",
+                    "号",
+                    "份",
+                    "初",
+                    "底",
+                    "中",
+                ):
+                    number *= 30
+            elif unit_tail.startswith("周年"):
+                return None
+            elif unit_tail.startswith("年"):
+                after = unit_tail[1:].lstrip()
+                if after[:1] in ("后", "前"):
+                    return None
+                if after[:1] not in ("半", "度", "级", "纪", "代"):
+                    number *= 365
     if number is None or number <= 0 or number > 365:
         return None
     return number
@@ -472,6 +511,7 @@ class OrchestrationAgent(AgentBase):
         checkpoint_key: str | None = None,
         checkpoint_scope: str | None = None,
         retry_deadline: float | None = None,
+        user_query: str | None = None,
     ) -> Msg:
         """
         协调执行流程
@@ -652,7 +692,9 @@ class OrchestrationAgent(AgentBase):
 
         # 准备上下文信息（短期 / 长期记忆读取是阻塞 IO，放到线程池，
         # 避免配置 Redis / PostgreSQL 时卡住共享事件循环）
-        context = await asyncio.to_thread(self._prepare_context, intention_data)
+        context = await asyncio.to_thread(
+            self._prepare_context, intention_data, user_query
+        )
 
         # 并行执行智能体（按优先级分组）
         results: list[dict[str, Any]] = []
@@ -804,12 +846,18 @@ class OrchestrationAgent(AgentBase):
             clean["content"] = strip_turn_meta(item["content"])
         return clean
 
-    def _prepare_context(self, intention_data: dict[str, Any]) -> dict[str, Any]:
+    def _prepare_context(
+        self, intention_data: dict[str, Any], user_query: str | None = None
+    ) -> dict[str, Any]:
         """
         准备上下文信息，供子智能体使用
 
         Args:
             intention_data: 意图识别结果
+            user_query: 本轮用户原话（可选）。调用方没有短期记忆
+                （plan_trip_execution 直跑 / 技能示例）时显式传入：
+                改写后的 query 常丢「必去 / 预算」等口语标记，
+                extract_requirements 只能从原话里取这些约束。
 
         Returns:
             上下文字典
@@ -862,6 +910,11 @@ class OrchestrationAgent(AgentBase):
                 if isinstance(preferences, dict)
                 else preferences
             )
+
+        # 调用方显式提供的本轮原话优先于短期记忆回填（无记忆管理器的直跑
+        # 入口靠它把「必去 / 预算」等口语约束带给校验层）
+        if user_query is not None:
+            context["user_query"] = str(user_query)
 
         return context
 
@@ -2066,6 +2119,20 @@ class OrchestrationAgent(AgentBase):
                                     # 不落库）、在 JSON 后端存成不可编辑记录
                                     value = strip_nul(value)
                                 if value not in (None, ""):
+                                    if (
+                                        target == "start_date"
+                                        and _trip_date(value)
+                                        and _trip_date(value)
+                                        == _trip_date(event_data.get("end_date"))
+                                    ):
+                                        # 只给返程日时 key_entities.date 就是
+                                        # 返程日：回填成出发日会造出 start=end
+                                        # 的单日假行程（并补上常住地出发地）
+                                        logger.warning(
+                                            "忽略与返程日期相同的 key_entities.date：%r",
+                                            str(value)[:20],
+                                        )
+                                        continue
                                     event_data[target] = value
                                     break
 

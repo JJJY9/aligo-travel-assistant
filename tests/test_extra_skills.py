@@ -711,6 +711,59 @@ def test_extra_skill_context_sanitizes_non_finite_numbers():
     print("✓ 数据块归一 NaN / Infinity（严格合法 JSON）")
 
 
+def test_extra_skill_unwraps_generic_result_envelope():
+    """正文放进 result / output / summary / 驼峰键时同样取回。"""
+    agent = _load("trip-notes", "TripNotesAgent")(model=None)
+    assert (
+        agent._unwrap_answer('{"status": "success", "result": "带伞、防蚊"}')
+        == "带伞、防蚊"
+    )
+    for key in ("output", "summary", "results", "trip-notes", "tripNotes"):
+        payload = json.dumps(
+            {"status": "success", key: "正文内容"}, ensure_ascii=False
+        )
+        assert agent._unwrap_answer(payload) == "正文内容", key
+    nested = '{"status": "success", "result": {"trip_notes": "带伞、防蚊"}}'
+    assert agent._unwrap_answer(nested) == "带伞、防蚊"
+    # 元信息不当正文；空信封仍按空响应
+    assert agent._unwrap_answer('{"status": "success"}') == ""
+    assert agent._unwrap_answer('{"status": "success", "answer": ""}') == ""
+    assert (
+        agent._unwrap_answer('{"status": "success", "message": "done"}') == ""
+    )
+    print("✓ 通用正文键（result/output/summary/驼峰）解包")
+
+
+def test_extra_skill_prose_json_snippet_is_not_truncation():
+    """散文里的未闭合 JSON 示例不等于 max_tokens 截断，正文不被丢弃。"""
+    agent = _load("safety-tips", "SafetyTipsAgent")(model=None)
+    fenced = (
+        "建议如下：\n```json\n{\"time\": \"23:00\"\n```\n"
+        "夜间避免独行，随身带好证件。"
+    )
+    assert agent._unwrap_answer(fenced) == fenced
+    prose = '参考 {"from": "机场" 到市区的路线\n- 夜间避免独行。'
+    assert agent._unwrap_answer(prose) == prose
+    print("✓ 散文中的未闭合 JSON 示例不丢弃正文")
+
+
+def test_extra_skill_placeholder_with_leading_preamble_is_empty():
+    """只回显模板占位、仅带前导套话时按空响应处理。"""
+    agent = _load("packing-list", "PackingListAgent")(model=None)
+    template = (
+        '{"status": "success", "packing_list": "建议正文", '
+        '"answer": "建议正文"}'
+    )
+    leading = "好的，以下是您的行李清单：\n" + template
+    assert agent._unwrap_answer(leading) == ""
+    fenced = "好的，以下是您的行李清单：\n```json\n" + template + "\n```"
+    assert agent._unwrap_answer(fenced) == ""
+    # 信封之后有正式 prose 时保持原样返回整段（既有语义）
+    with_prose = template + "\n正式建议：杭州三日约 2500 元"
+    assert agent._unwrap_answer(with_prose) == with_prose
+    print("✓ 前导套话 + 纯占位模板按空响应处理")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -740,5 +793,8 @@ if __name__ == "__main__":
     test_extra_skill_unwraps_repairable_envelope()
     test_extra_skill_non_string_rewritten_query_falls_back()
     test_extra_skill_context_sanitizes_non_finite_numbers()
+    test_extra_skill_unwraps_generic_result_envelope()
+    test_extra_skill_prose_json_snippet_is_not_truncation()
+    test_extra_skill_placeholder_with_leading_preamble_is_empty()
     test_registry_discovers_extra_skills()
     print("\n全部通过")

@@ -73,6 +73,51 @@ def _pick_envelope_value(
                     values.append(candidate.strip())
             elif isinstance(candidate, (list, dict)) and candidate:
                 values.append(candidate)
+    if shaped:
+        # 已知正文键全部落空时的通用扫描：模型常把正文放进 result /
+        # output / summary / results 或连字符 / 驼峰键（result 字典里再嵌
+        # 正确键）。元信息键（status / error / message 等）不是正文，
+        # 必须在扫描里排除，否则 {"status":"success","message":"done"}
+        # 会被当成答案。
+        meta_keys = {
+            "status",
+            "skill",
+            "error",
+            "code",
+            "message",
+            "msg",
+            "type",
+            "success",
+            "request_id",
+            "trace_id",
+        }
+        for source in (data, data.get("data")):
+            if not isinstance(source, dict):
+                continue
+            for key, candidate in source.items():
+                if not isinstance(key, str):
+                    continue
+                if key in (result_key, *_ENVELOPE_KEYS):
+                    continue
+                if key.strip().lower() in meta_keys:
+                    continue
+                if isinstance(candidate, str):
+                    if candidate.strip():
+                        values.append(candidate.strip())
+                elif isinstance(candidate, (list, dict)) and candidate:
+                    if isinstance(candidate, dict):
+                        # {"status": "success", "result": {"trip_notes": …}}：
+                        # 内层字符串先于整个字典作为候选
+                        values.extend(
+                            item
+                            for item in candidate.values()
+                            if (
+                                isinstance(item, str)
+                                and item.strip()
+                            )
+                            or (isinstance(item, (list, dict)) and item)
+                        )
+                    values.append(candidate)
     for value in values:
         if isinstance(value, str) and value not in _PLACEHOLDER_ANSWERS:
             return value, shaped
@@ -95,6 +140,24 @@ def _has_meaningful_residual(text: str, spans: list[tuple[int, int]]) -> bool:
     return any(
         char.isalnum() or "一" <= char <= "鿿" for char in residual
     )
+
+
+def _looks_like_own_envelope(text: str, start: int, result_key: str) -> bool:
+    """未闭合 JSON 片段是否像本技能的结果信封（或本身就在文本开头）。
+
+    散文里的 JSON 示例（「参考 {"from": "机场" 到市区」）不是截断答案：
+    只有片段带 status / skill / result_key 等信封键，或片段前除空白 /
+    一个围栏行外没有其它可读文字（裸的 / 围栏内的截断信封）时才算。
+    """
+    prefix = text[:start]
+    window = prefix[-2000:]
+    snippet = text[start : start + 2000]
+    for key in (result_key, *_ENVELOPE_KEYS, "status", "skill"):
+        marker = f'"{key}"'
+        if marker in window or marker in snippet:
+            return True
+    residual = re.sub(r"```[^\n`]*\n?", "", prefix).strip()
+    return not residual
 
 
 def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
@@ -129,9 +192,10 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
         if value is not None and end is not None:
             candidates.append((start, stripped[start:end]))
         elif looks:
-            # 看起来是结果对象、却没有任何闭合 / 可修复的结尾：max_tokens
-            # 截断。不能把残缺 JSON 原样当成功答案展示并落库
-            truncated_result = True
+            # 只有片段本身像结果信封、或位于文本开头时才按 max_tokens 截断：
+            # 散文里夹带的 JSON 示例（{"time": "23:00"}）不是本技能的答案
+            if _looks_like_own_envelope(stripped, start, result_key):
+                truncated_result = True
     candidates.append((0, stripped))
     candidates.sort(key=lambda item: item[0])
 
@@ -183,11 +247,11 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
     ]
     if non_placeholder:
         return non_placeholder[-1]
-    # 只命中模板占位：信封之后还有正式 prose 时原样返回整段；
-    # 只有占位模板本身则按空响应触发重试
-    if _has_meaningful_residual(
-        stripped, [(start, start + length) for start, _, length in matched]
-    ):
+    # 只命中模板占位：只有最后一个占位信封「之后」还有正式 prose 时才
+    # 原样返回整段；前置的「好的，以下是……」是套话，不能把整段模板
+    # JSON（含字面「建议正文」）救成成功答案
+    last_end = max(start + length for start, _, length in matched)
+    if _has_meaningful_residual(stripped, [(0, last_end)]):
         return text
     return ""
 

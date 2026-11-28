@@ -786,6 +786,141 @@ def test_custom_skill_directory_names_are_schedulable(monkeypatch):
     print("✓ 自定义技能目录名可调度（name != 目录名 / 缺 SKILL.md）")
 
 
+class _FixedPayloadModel:
+    """返回固定 JSON 负载的模型（单对象 / 数组 / 空调度等形态）。"""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def __call__(self, messages):
+        return json.dumps(self.payload, ensure_ascii=False)
+
+
+def test_single_object_schedule_is_wrapped_not_degraded():
+    """agent_schedule 写成单对象时归一为列表，合法计划不被降级。"""
+    for schedule in (
+        {"agent_name": "itinerary_planning", "priority": 1},
+        {"agent_name": "plan-trip", "priority": 1},
+    ):
+        agent = IntentionAgent(
+            name="IntentionAgent",
+            model=_FixedPayloadModel(
+                {
+                    "reasoning": "r",
+                    "intents": [{"type": "itinerary_planning"}],
+                    "key_entities": {},
+                    "rewritten_query": "q",
+                    "agent_schedule": schedule,
+                }
+            ),
+        )
+        data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+        assert data["agent_schedule"], (schedule, data)
+        assert data["agent_schedule"][0]["agent_name"] != "information_query", data
+    print("✓ 单对象 agent_schedule 归一为列表")
+
+
+def test_array_wrapped_intent_result_is_unwrapped():
+    """整个意图结果被单元素数组再包一层时解包，不降级。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            [
+                {
+                    "reasoning": "r",
+                    "intents": [{"type": "itinerary_planning"}],
+                    "key_entities": {},
+                    "rewritten_query": "q",
+                    "agent_schedule": [
+                        {"agent_name": "itinerary_planning", "priority": 1}
+                    ],
+                }
+            ]
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert [task["agent_name"] for task in data["agent_schedule"]] == [
+        "itinerary_planning"
+    ], data
+    print("✓ 单元素数组包装的意图结果可解包")
+
+
+def test_empty_schedule_with_actionable_intent_is_filled():
+    """模型显式给空调度但 intents 可执行：按意图补全，不能静默 no_agents。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "itinerary_planning", "confidence": 0.9}],
+                "key_entities": {"destination": "北京"},
+                "rewritten_query": "规划北京行程",
+                "agent_schedule": [],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert [task["agent_name"] for task in data["agent_schedule"]] == [
+        "itinerary_planning"
+    ], data
+    assert data["key_entities"]["destination"] == "北京"
+    print("✓ 空调度按可执行意图补全")
+
+
+def test_empty_schedule_greeting_stays_empty():
+    """纯问候 / 闲聊保持空调度（编排层仍按 no_agents 渲染「已记录」）。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "greeting"}],
+                "key_entities": {},
+                "rewritten_query": "你好",
+                "agent_schedule": [],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert data["agent_schedule"] == [], data
+    assert data["intents"][0]["type"] == "greeting"
+    print("✓ 问候 / 闲聊保持空调度")
+
+
+def test_intent_variants_fill_hyphen_skills():
+    """下划线意图类型（plan_trip / trip_budget）按连字符技能名补全。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "plan_trip"}, {"type": "trip_budget"}],
+                "key_entities": {},
+                "rewritten_query": "q",
+                "agent_schedule": [],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    names = [task["agent_name"] for task in data["agent_schedule"]]
+    assert names == ["plan-trip", "trip-budget"], names
+    print("✓ 意图类型下划线变体补全为技能名")
+
+
+def test_key_entity_dates_normalized_like_planner():
+    """「号 / 相对日期」与规划侧同口径归一，非法日期丢弃。"""
+    from agents.intention_agent import _clean_key_entities
+
+    assert _clean_key_entities({"date": "2026年3月4号"})["date"] == "2026-03-04"
+    assert _clean_key_entities({"date": "2026年2月30号"}) == {}
+    for text in ("3月4号", "下周一", "明天"):
+        value = _clean_key_entities({"date": text})["date"]
+        assert len(value) == 10 and value[4] == "-", (text, value)
+    # 非日期文本维持原样（不臆造日期）
+    assert _clean_key_entities({"date": "下个月再看"})["date"] == "下个月再看"
+    print("✓ key_entities 日期与规划侧同口径归一")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -817,6 +952,12 @@ if __name__ == "__main__":
     test_template_echo_does_not_schedule_placeholder_agent()
     test_string_schedule_entries_degrade_to_default_query()
     test_placeholder_entries_dropped_and_date_normalized()
+    test_single_object_schedule_is_wrapped_not_degraded()
+    test_array_wrapped_intent_result_is_unwrapped()
+    test_empty_schedule_with_actionable_intent_is_filled()
+    test_empty_schedule_greeting_stays_empty()
+    test_intent_variants_fill_hyphen_skills()
+    test_key_entity_dates_normalized_like_planner()
     test_trailing_template_example_does_not_override_real_result()
     test_underscore_skill_variants_are_accepted()
     test_priority_prompt_only_lists_dispatchable_skills()

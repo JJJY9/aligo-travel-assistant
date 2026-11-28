@@ -436,13 +436,24 @@ def _select_plan_result(text: str) -> dict | None:
     last_any_kind = "neutral"
     candidates: list[tuple[dict, int, str]] = []
     failed_tail = False
+    exempt_tail_start: int | None = None
     prev_end = 0
     for start, value, end, looks_like in iter_json_object_spans_with_repair(text):
         if value is None:
-            if (
+            kind = _label_kind(text[:start])
+            if kind == "supplement_narrative":
+                # 叙述式尾注（「注：若需调整（例如 {"title": …」）里的
+                # 截断片段不是结果对象：完整行程已在前，不能因此整份丢弃
+                if (
+                    end is None
+                    and start >= last_any_end
+                    and exempt_tail_start is None
+                ):
+                    exempt_tail_start = start
+            elif (
                 looks_like
                 and start >= last_any_end
-                and _label_kind(text[:start]) != "example"
+                and kind != "example"
             ):
                 failed_tail = True
             # 不可解析片段（JSON5 示例等）同样推进标签基线：其后真实结果
@@ -492,7 +503,9 @@ def _select_plan_result(text: str) -> dict | None:
         chosen, chosen_end = last_any, last_any_end
     else:
         return None
-    if has_unclosed_json_object(text[chosen_end:]):
+    if has_unclosed_json_object(text[chosen_end:]) and not (
+        exempt_tail_start is not None and exempt_tail_start >= chosen_end
+    ):
         raise ValueError("模型输出在结果对象处被截断，拒绝回退到更早的候选")
     return chosen
 
