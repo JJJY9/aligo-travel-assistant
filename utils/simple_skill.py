@@ -106,18 +106,33 @@ def _pick_envelope_value(
                         values.append(candidate.strip())
                 elif isinstance(candidate, (list, dict)) and candidate:
                     if isinstance(candidate, dict):
-                        # {"status": "success", "result": {"trip_notes": …}}：
-                        # 内层字符串先于整个字典作为候选
-                        values.extend(
-                            item
-                            for item in candidate.values()
-                            if (
-                                isinstance(item, str)
-                                and item.strip()
+                        # {"result": {"status": "success", "answer": …}}：
+                        # 内层字符串先于整个字典作为候选；内层的元信息键
+                        # （status / message / code 等）同样不是正文，否则
+                        # 会把 success / done 当成答案展示
+                        meaningful_keys = [
+                            key
+                            for key in candidate
+                            if not (
+                                isinstance(key, str)
+                                and key.strip().lower() in meta_keys
                             )
-                            or (isinstance(item, (list, dict)) and item)
-                        )
-                    values.append(candidate)
+                        ]
+                        if meaningful_keys:
+                            values.extend(
+                                item
+                                for key, item in candidate.items()
+                                if isinstance(key, str)
+                                and key.strip().lower() not in meta_keys
+                                and (
+                                    (isinstance(item, str) and item.strip())
+                                    or (
+                                        isinstance(item, (list, dict))
+                                        and item
+                                    )
+                                )
+                            )
+                            values.append(candidate)
     for value in values:
         if isinstance(value, str) and value not in _PLACEHOLDER_ANSWERS:
             return value, shaped
@@ -148,16 +163,35 @@ def _looks_like_own_envelope(text: str, start: int, result_key: str) -> bool:
     散文里的 JSON 示例（「参考 {"from": "机场" 到市区」）不是截断答案：
     只有片段带 status / skill / result_key 等信封键，或片段前除空白 /
     一个围栏行外没有其它可读文字（裸的 / 围栏内的截断信封）时才算。
+    单引号信封（模型常见的小瑕疵）同样按信封形状识别。
     """
     prefix = text[:start]
     window = prefix[-2000:]
     snippet = text[start : start + 2000]
     for key in (result_key, *_ENVELOPE_KEYS, "status", "skill"):
-        marker = f'"{key}"'
-        if marker in window or marker in snippet:
+        if (
+            f'"{key}"' in window
+            or f'"{key}"' in snippet
+            or f"'{key}'" in window
+            or f"'{key}'" in snippet
+        ):
             return True
     residual = re.sub(r"```[^\n`]*\n?", "", prefix).strip()
     return not residual
+
+
+def _envelope_key_in_window(text: str, result_key: str) -> bool:
+    """未闭合片段附近是否出现本技能的信封键（双 / 单引号均可）。
+
+    共享的 ``_looks_like_result_object`` 只认双引号键；模型用单引号回显
+    被 max_tokens 截断的信封时不会被判成截断，残缺 JSON 会作为成功答案
+    漏给用户。这里只看信封自己的键，散文里的普通 JSON 示例不受影响。
+    """
+    window = text[:2000]
+    return any(
+        f'"{key}"' in window or f"'{key}'" in window
+        for key in (result_key, *_ENVELOPE_KEYS, "status", "skill")
+    )
 
 
 def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
@@ -191,7 +225,7 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
     for start, value, end, looks in iter_json_object_spans_with_repair(stripped):
         if value is not None and end is not None:
             candidates.append((start, stripped[start:end]))
-        elif looks:
+        elif looks or _envelope_key_in_window(stripped[start:], result_key):
             # 只有片段本身像结果信封、或位于文本开头时才按 max_tokens 截断：
             # 散文里夹带的 JSON 示例（{"time": "23:00"}）不是本技能的答案
             if _looks_like_own_envelope(stripped, start, result_key):
@@ -222,15 +256,31 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
             continue
         _record(start, candidate, data)
 
-    if not matched:
-        # 严格解析全部失败的候选再按机械小瑕疵修复一遍：尾逗号 /
-        # 字符串内裸换行 / 单引号的模型信封不能原样漏给用户
+    if not matched or all(
+        value in _PLACEHOLDER_ANSWERS for _, value, _ in matched
+    ):
+        # 严格解析全部失败、或只命中模板占位时，再按机械小瑕疵修复一遍：
+        # 尾逗号 / 字符串内裸换行 / 单引号的正式信封不能漏给用户，也不能
+        # 因为前面恰好回显了模板占位就把随后的正式结果吞掉
         for start, candidate in dirty:
             _record(start, candidate, repair_json_object_fragment(candidate))
         matched.sort(key=lambda item: item[0])
 
     if not matched:
-        if envelope_spans or truncated_result:
+        def _leading_span(start: int) -> bool:
+            # 去掉围栏行后前缀为空：这段空信封就是整个输出（或围栏内
+            # 唯一内容），不是散文里夹带的 `{}` / `{"status": 200}`
+            prefix = stripped[:start]
+            lines = [
+                line
+                for line in prefix.splitlines()
+                if not line.strip().startswith("```")
+            ]
+            return not "".join(lines).strip()
+
+        if truncated_result or any(
+            _leading_span(start) for start, _ in envelope_spans
+        ):
             # 信封形状但没有任何正文（或正文被 max_tokens 截断）：按空响应
             # 处理触发重试，不能把残缺 JSON 当成功答案
             return ""
@@ -280,12 +330,9 @@ class SimplePromptSkill(AgentBase):
 
     @staticmethod
     def _neutralize(text: str) -> str:
-        return (
-            text.replace("<<<", "＜＜＜")
-            .replace(">>>", "＞＞＞")
-            .replace("【", "［")
-            .replace("】", "］")
-        )
+        from utils.prompt_safety import neutralize_prompt_text
+
+        return neutralize_prompt_text(text)
 
     def _payload(self, x: Msg | list[Msg]) -> tuple[dict[str, Any], str]:
         """解析编排输入为 (上下文数据, 用户问题)。"""
@@ -391,6 +438,15 @@ class SimplePromptSkill(AgentBase):
             if not isinstance(dialogue, list) or not dialogue:
                 break
             dialogue.pop(0)
+            # 丢弃提问后，紧跟的最旧助手回答成了没有提问的孤儿：继续
+            # 丢到下一次提问或空列表，保持窗口从「用户」开始（只对
+            # dict 条目判定；旧格式的纯字符串条目无法判断角色）
+            while (
+                dialogue
+                and isinstance(dialogue[0], dict)
+                and dialogue[0].get("role") != "user"
+            ):
+                dialogue.pop(0)
             if not dialogue:
                 context.pop("recent_dialogue", None)
             text = json.dumps(clipped_data, ensure_ascii=False)

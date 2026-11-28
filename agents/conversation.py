@@ -44,6 +44,7 @@ from utils.preference_values import (
     is_manageable_pref_type,
     preference_prompt_lines,
 )
+from utils.prompt_safety import neutralize_prompt_text
 from utils.result_formatter import normalize_results, result_to_markdown
 from utils.turn_meta import attach_turn_meta, build_turn_meta, strip_turn_meta
 from utils.usage import add_usage
@@ -1147,7 +1148,11 @@ class ConversationRuntime:
             )
             summary = ""
         if summary:
-            memory_parts.append(f"【历史会话总结】\n{summary}")
+            # 摘要来自模型总结的会话历史（可能含搜索 / RAG 第三方文本）：
+            # 作为数据注入前中和结构标记，避免伪造系统段落
+            memory_parts.append(
+                f"【历史会话总结】\n{neutralize_prompt_text(summary)}"
+            )
 
         # v2.0：当前会话最近对话的 200 字滚动摘要（内存管理器支持时才取，
         # 测试 / 自定义记忆实现不实现该方法时保持原行为）
@@ -1164,7 +1169,10 @@ class ConversationRuntime:
                 )
                 recent_summary = ""
             if recent_summary:
-                memory_parts.append(f"【最近对话摘要】\n{recent_summary}")
+                memory_parts.append(
+                    "【最近对话摘要】\n"
+                    + neutralize_prompt_text(recent_summary)
+                )
 
         messages: list[Msg] = []
         if memory_parts:

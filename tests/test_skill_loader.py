@@ -299,6 +299,25 @@ def test_get_skill_prompt_budget():
     print("✓ 技能 description 单条 / 总量预算")
 
 
+def test_get_skill_prompt_caps_long_name():
+    """超长技能 name 不能绕过清单预算（只限制 description 时仍可撑爆）。"""
+    from utils.skill_loader import MAX_SKILL_NAME_CHARS
+
+    root = tempfile.mkdtemp(prefix="chailv_skills_")
+    name = "n" * (MAX_SKILL_NAME_CHARS + 20)
+    _write(
+        os.path.join(root, name, "SKILL.md"),
+        f"---\nname: {name}\ndescription: 描述\n---\n",
+    )
+    _write(os.path.join(root, name, "script", "agent.py"), "")
+    loader = SkillLoader(root, dispatchable_only=True)
+    prompt = loader.get_skill_prompt()
+    line = prompt.splitlines()[0]
+    assert "…" in line, line
+    assert len(line) <= MAX_SKILL_NAME_CHARS + 20, len(line)
+    print("✓ 超长技能 name 同样受清单预算约束")
+
+
 def test_get_skill_content_is_capped():
     """超长技能正文截断并注明，避免每轮调用撑爆模型上下文。"""
     from utils.skill_loader import MAX_SKILL_CONTENT_CHARS
@@ -383,6 +402,7 @@ if __name__ == "__main__":
     test_duplicate_frontmatter_name_is_consistent()
     test_skill_name_is_stripped()
     test_get_skill_prompt_budget()
+    test_get_skill_prompt_caps_long_name()
     test_get_skill_content_is_capped()
     test_repo_skill_docs_use_valid_json_and_model_factory()
     test_load_skills_is_idempotent()

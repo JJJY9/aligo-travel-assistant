@@ -764,6 +764,96 @@ def test_extra_skill_placeholder_with_leading_preamble_is_empty():
     print("✓ 前导套话 + 纯占位模板按空响应处理")
 
 
+def test_extra_skill_single_quote_truncated_envelope_is_empty():
+    """单引号信封被 max_tokens 截断时同样按空响应触发重试。"""
+    agent = _load("trip-budget", "TripBudgetAgent")(model=None)
+    truncated = "{'status': 'success', 'budget_advice': '三天约 2500 元"
+    assert agent._unwrap_answer(truncated) == ""
+    prose = "参考 {'from': '机场' 到市区的路线\n- 夜间避免独行。"
+    assert agent._unwrap_answer(prose) == prose
+    print("✓ 单引号截断信封判空，散文示例不受影响")
+
+
+def test_extra_skill_template_echo_then_repairable_envelope():
+    """模板占位之后带尾逗号的正式信封：修复后取正式值，不漏整段原文。"""
+    agent = _load("trip-budget", "TripBudgetAgent")(model=None)
+    template = (
+        '{"status": "success", "budget_advice": "建议正文", '
+        '"answer": "建议正文"}'
+    )
+    formal = (
+        '{"status": "success", "budget_advice": "三天约2500元", '
+        '"answer": "三天约2500元",}'
+    )
+    text = (
+        "以下是输出示例：\n```json\n"
+        + template
+        + "\n```\n正式预算如下：\n```json\n"
+        + formal
+        + "\n```"
+    )
+    assert agent._unwrap_answer(text) == "三天约2500元"
+    print("✓ 模板回显后的可修复正式信封取正式值")
+
+
+def test_extra_skill_prose_with_inline_empty_envelope_keeps_text():
+    """散文里夹带的 {} / {"status": 200} 不是整条回答的信封。"""
+    agent = _load("trip-notes", "TripNotesAgent")(model=None)
+    for text in (
+        "差旅贴士：提前值机、带转换插头。"
+        "若系统返回空对象 {} 表示没有额外要求。",
+        '接口返回 {"status": 200} 时表示请求成功，无需再查。建议带伞。',
+        '系统状态 {"status": "正常"}，建议结伴出行。',
+    ):
+        assert agent._unwrap_answer(text) == text
+    # 裸空信封仍按空响应处理
+    assert agent._unwrap_answer("{}") == ""
+    print("✓ 散文中的内联空信封不吞掉真实回答")
+
+
+def test_extra_skill_nested_meta_not_answer():
+    """嵌套装信封的内层 status / message 不能当正文。"""
+    agent = _load("trip-notes", "TripNotesAgent")(model=None)
+    assert (
+        agent._unwrap_answer(
+            '{"status": "success", "result": {"status": "success", '
+            '"answer": "真实正文"}}'
+        )
+        == "真实正文"
+    )
+    assert (
+        agent._unwrap_answer(
+            '{"status": "success", "result": {"status": "success", '
+            '"message": "done"}}'
+        )
+        == ""
+    )
+    print("✓ 嵌套装信封的内层元信息不当正文")
+
+
+def test_extra_skill_clip_context_keeps_turn_boundary():
+    """按预算整条丢弃对话后，窗口不能以孤儿助手消息开头。"""
+    agent = _load("trip-notes", "TripNotesAgent")(model=None)
+    assistant = "A" * 4000
+    data = {
+        "context": {
+            "recent_dialogue": [
+                {"role": "user", "content": "第一问"},
+                {"role": "assistant", "content": assistant},
+                {"role": "user", "content": "第二问"},
+                {"role": "assistant", "content": assistant},
+                {"role": "user", "content": "第三问"},
+                {"role": "assistant", "content": assistant},
+            ]
+        }
+    }
+    clipped = json.loads(agent._clip_context(data))
+    dialogue = clipped.get("context", {}).get("recent_dialogue")
+    if dialogue:
+        assert dialogue[0].get("role") == "user", dialogue[0]
+    print("✓ 裁剪后的 recent_dialogue 以用户消息开头或整键移除")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -796,5 +886,10 @@ if __name__ == "__main__":
     test_extra_skill_unwraps_generic_result_envelope()
     test_extra_skill_prose_json_snippet_is_not_truncation()
     test_extra_skill_placeholder_with_leading_preamble_is_empty()
+    test_extra_skill_template_echo_then_repairable_envelope()
+    test_extra_skill_single_quote_truncated_envelope_is_empty()
+    test_extra_skill_prose_with_inline_empty_envelope_keeps_text()
+    test_extra_skill_nested_meta_not_answer()
+    test_extra_skill_clip_context_keeps_turn_boundary()
     test_registry_discovers_extra_skills()
     print("\n全部通过")

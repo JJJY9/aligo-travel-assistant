@@ -493,6 +493,55 @@ def test_unscheduled_must_see_not_demanded_by_validation():
     print("✓ 未安排项不再被校验强制覆盖（提示与校验同结论）")
 
 
+def test_plan_prompt_budget_bounds_all_info():
+    """超大上下文 / 上游结果不再原样拼接，数据块始终是合法 JSON 且有上限。"""
+    module = _load_plan_module()
+    good = _plan(
+        [
+            {
+                "day": 1,
+                "activities": [
+                    {"time": "09:00-12:00", "title": "西湖", "cost": 400}
+                ],
+            }
+        ],
+        estimated_budget=400,
+    )
+    model = _ScriptedModel([good])
+    agent = module.ItineraryPlanningAgent(
+        name="ItineraryPlanningAgent", model=model
+    )
+    previous_results = [
+        {
+            "agent_name": f"agent-{index}",
+            "result": {"data": {"answer": "x" * 20000}},
+        }
+        for index in range(6)
+    ]
+    content = json.dumps(
+        {
+            "context": {
+                "rewritten_query": "规划去杭州",
+                "recent_dialogue": [
+                    {"role": "assistant", "content": "y" * 40000}
+                ],
+            },
+            "previous_results": previous_results,
+        },
+        ensure_ascii=False,
+    )
+    asyncio.run(
+        agent.reply(Msg(name="orchestrator", content=content, role="user"))
+    )
+    prompt = model.prompts[0]
+    data_block = prompt.split("<<<\n", 1)[1].split("\n>>>", 1)[0]
+    assert len(data_block) <= 24000, len(data_block)
+    parsed = json.loads(data_block)
+    assert "user_query" in parsed
+    assert parsed.get("_truncated")
+    print("✓ 规划 prompt 数据块有总量预算且保持合法 JSON")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -508,4 +557,5 @@ if __name__ == "__main__":
     test_repair_prompt_keeps_valid_json_for_long_plan()
     test_unscheduled_schedule_does_not_demand_full_coverage()
     test_unscheduled_must_see_not_demanded_by_validation()
+    test_plan_prompt_budget_bounds_all_info()
     print("\n全部通过")

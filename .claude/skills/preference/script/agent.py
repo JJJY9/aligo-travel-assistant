@@ -31,6 +31,7 @@ from utils.preference_values import (
     preference_prompt_lines,
 )
 from utils.user_query import extract_user_query
+from utils.prompt_safety import bounded_prompt_text, neutralize_prompt_text
 from utils.json_parser import (
     decode_json_array_at,
     extract_json_from_async_response,
@@ -51,13 +52,7 @@ def _neutralize_prompt_data(value: object) -> str:
     偏好值可经备份导入写入外部内容，原样拼进 prompt 能伪造「【任务说明】」
     等结构。与 memory-query / plan-trip 对同类内容的处理一致。
     """
-    return (
-        str(value or "")
-        .replace("<<<", "＜＜＜")
-        .replace(">>>", "＞＞＞")
-        .replace("【", "［")
-        .replace("】", "］")
-    )
+    return neutralize_prompt_text(value)
 
 
 
@@ -900,7 +895,7 @@ class PreferenceAgent(AgentBase):
 {current_prefs_str}
 
 【新的用户输入】
-{user_query}
+{_neutralize_prompt_data(bounded_prompt_text(user_query))}
 
 【任务说明】
 {skill_instruction}
