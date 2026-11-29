@@ -1,6 +1,7 @@
 """行程 CSV 导入测试（无需 API Key、不访问网络）。
 
 运行：python tests/test_trip_import.py\n"""
+import contextlib
 import io
 import json
 import os
@@ -1830,6 +1831,78 @@ def test_ics_unparsable_dtend_warns_instead_of_silent_drop():
     print("✓ ICS 非法 DTEND 告警而不静默截断")
 
 
+def test_parse_csv_normalizes_crlf_like_cli():
+    """面板原样文本（CRLF）与 CLI 通用换行读法归一：多行字段字面值一致。
+
+    Windows / Excel 保存的导出文件经面板带 CRLF、经 CLI 是 LF；此前
+    同一文件两个入口入库的多行字段字面值不同，边界长度还会整行丢。
+    """
+    from utils.trip_export import render_trips_csv
+
+    trips = [
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "end_date": "",
+            "purpose": "第一行\n第二行",
+        }
+    ]
+    lf_text = render_trips_csv(trips)
+    crlf_text = lf_text.replace("\n", "\r\n")
+    lf_rows, lf_errors = parse_trips_csv(lf_text)
+    crlf_rows, crlf_errors = parse_trips_csv(crlf_text)
+    assert lf_errors == [] and crlf_errors == []
+    assert crlf_rows == lf_rows
+    assert crlf_rows[0]["purpose"] == "第一行\n第二行"
+    # 边界：100 字 + 一个换行，CRLF 也只占 100 个字面字符
+    boundary = "长" * 99 + "\n"
+    rows, errors = parse_trips_csv(
+        render_trips_csv([{**trips[0], "purpose": boundary}]).replace(
+            "\n", "\r\n"
+        )
+    )
+    assert errors == [] and len(rows) == 1, errors
+    assert rows[0]["purpose"] == boundary
+    print("✓ CSV 入口无关：CRLF 与 LF 解析结果一致")
+
+
+def test_import_trips_volume_guard_blocks_write(monkeypatch):
+    """导入后导出体积越限：与备份恢复同一互斥 + 复核，拒绝且不写库。"""
+    from utils import user_import as ui
+    from utils.errors import ImportVolumeError
+    from utils.trip_import import import_trips_from_text
+
+    entered: list[str] = []
+
+    @contextlib.contextmanager
+    def fake_exclusion(store):
+        entered.append("lock")
+        yield
+
+    monkeypatch.setattr(ui, "_import_exclusion", fake_exclusion)
+    monkeypatch.setattr(
+        ui,
+        "merged_backup_limit_problem",
+        lambda store, sections, **kwargs: "约 60.0 MB 超过导入上限 50 MB",
+    )
+    store = _ImportStore()
+    text = (
+        "出发地,目的地,出发日期\n"
+        "北京,上海,2026-12-01\n"
+    )
+    raised = None
+    try:
+        import_trips_from_text(store, text)
+    except ImportVolumeError as exc:
+        raised = exc
+    assert raised is not None, "越限必须拒绝导入"
+    assert "导入中止" in str(raised)
+    assert entered == ["lock"], entered
+    assert store.trips == [], "越限时不能写入任何行程"
+    print("✓ trips-import 导入互斥内复核导出体积，越限拒绝")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1881,6 +1954,7 @@ if __name__ == "__main__":
     test_ics_user_timezone_conversion()
     test_parse_ics_row_limit_can_be_disabled_for_export_roundtrip()
     test_trip_skip_label_and_roundtrip_counts()
+    test_parse_csv_normalizes_crlf_like_cli()
     test_ics_unparsable_end_roundtrip_no_duplicate_real_store()
     test_slash_date_roundtrip_no_duplicate_real_store()
     for case in (
@@ -1897,6 +1971,7 @@ if __name__ == "__main__":
         test_runner_dispatch_ics,
         test_import_rejects_oversized_raw_text,
         test_import_rejects_when_total_limit_would_be_exceeded,
+        test_import_trips_volume_guard_blocks_write,
     ):
         mp = pytest.MonkeyPatch()
         try:

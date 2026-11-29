@@ -709,3 +709,88 @@ def test_filter_keeps_answer_of_new_question_despite_same_text():
     # 目标库里的同文回答仍保留给原有那一轮，不被扣减
     assert existing[("s1", "assistant", "不客气，祝您旅途愉快。")] == 1
     print("✓ 新提问的跨轮同文回答不被去重吞掉")
+
+
+def test_message_content_key_matches_export_sanitize():
+    """去重键的内容维度与导出清洗同一口径：NUL 剥离、助手 JSON 归一。
+
+    导出端会改写消息原文（NUL 剔除、助手 JSON 重序列化）；按库内原文
+    去重会把清洗后的同一条消息当成新消息。两条路径必须逐字节一致。
+    """
+    from utils.exporter import sanitize_backup_data
+    from utils.chat_import import message_content_key
+
+    rows = [
+        {"role": "user", "content": "问题一\x00带NUL", "session_id": "s1"},
+        {
+            "role": "assistant",
+            "content": '{"status":"completed","data":{"v":NaN}}',
+            "session_id": "s1",
+        },
+        {"role": "assistant", "content": "普通回答", "session_id": "s1"},
+    ]
+    cleaned = sanitize_backup_data({"chat_history": rows})["chat_history"]
+    for row, cleaned_row in zip(rows, cleaned):
+        assert message_content_key(row["role"], row["content"]) == (
+            cleaned_row["content"]
+        ), row
+    print("✓ 去重内容键与导出清洗逐字节一致")
+
+
+def test_export_import_roundtrip_idempotent_for_sanitized_rows():
+    """导出→恢复自己的备份保持幂等：含 NUL / NaN 的存量行不再重复写入。
+
+    导出清洗会改写原文；此前恢复按库内原文去重，清洗后的提问命不中，
+    连同回答被整轮重复导入（README 承诺重复导入幂等）。修复后同账号
+    重导 0 新增，库内原始脏数据保持不变。
+    """
+    from utils.exporter import export_files
+
+    storage = tempfile.mkdtemp(prefix="chailv_import_rt_")
+    try:
+        store = LongTermMemory("u-rt", storage)
+        store.add_chat_messages(
+            [
+                {
+                    "role": "user",
+                    "content": "问题一\x00带NUL",
+                    "session_id": "s1",
+                    "timestamp": "2026-05-01T09:00:00",
+                },
+                {
+                    "role": "assistant",
+                    "content": "回答一",
+                    "session_id": "s1",
+                    "timestamp": "2026-05-01T09:00:05",
+                },
+                {
+                    "role": "assistant",
+                    "content": '{"status":"completed","data":{"v":NaN}}',
+                    "session_id": "s2",
+                    "timestamp": "2026-05-01T10:00:00",
+                },
+            ]
+        )
+        before = store.get_chat_history(limit=None)
+        out = os.path.join(storage, "backup")
+        json_path, _ = export_files(store.export_snapshot(), out, stem="rt")
+        text = open(json_path, encoding="utf-8").read()
+        sections, errors = parse_user_export(text)
+        assert errors == [], errors
+        # 预览与真实执行同一结论
+        preview = preview_user_import(store, sections)
+        assert preview["messages_added"] == 0, preview
+        counts = import_user_data(store, sections)
+        assert counts["messages_added"] == 0, counts
+        assert counts["messages_skipped"] == len(sections["messages"])
+        after = store.get_chat_history(limit=None)
+        assert len(after) == len(before)
+        # 原始脏数据保留（清洗只发生在导出产物里）
+        assert any(
+            message.get("content") == "问题一\x00带NUL" for message in after
+        )
+    finally:
+        import shutil
+
+        shutil.rmtree(storage, ignore_errors=True)
+    print("✓ 导出→同账号恢复幂等（含 NUL / NaN 存量行）")

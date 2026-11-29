@@ -2965,6 +2965,37 @@ async function scenarioUserBackupRestore(source) {
   run("__toasts.length = 0;");
   await run("importUserBackup()");
   results.ok_toasts = run("__toasts.slice()");
+  // 部分恢复：skipped 里的处理说明（墓碑会话跳过等）必须出现在摘要里
+  run(
+    `__importResult = ${JSON.stringify({
+      ...base,
+      messages_added: 5,
+      skipped: ["会话 s-del 最近被删除，已跳过其消息"],
+    })};`,
+  );
+  run("__toasts.length = 0;");
+  await run("importUserBackup()");
+  results.partial_skip_toasts = run("__toasts.slice()");
+  // UTF-16LE BOM 备份：与 /api/import / CLI 同编码口径，面板可直接读取
+  run(`
+    __utf16 = (() => {
+      const text = '{"preferences": {"home_location": "BJ"}}';
+      const bytes = [0xff, 0xfe];
+      for (const ch of text) {
+        const c = ch.charCodeAt(0);
+        bytes.push(c & 0xff, (c >> 8) & 0xff);
+      }
+      return new Uint8Array(bytes);
+    })();
+    els.importDataFile.files = [{
+      size: __utf16.length,
+      arrayBuffer: async () => __utf16.buffer,
+    }];
+  `);
+  run(`__importResult = ${JSON.stringify(base)};`);
+  run("__toasts.length = 0;");
+  await run("importUserBackup()");
+  results.utf16_toasts = run("__toasts.slice()");
   run(
     `__importResult = ${JSON.stringify({
       ...base,

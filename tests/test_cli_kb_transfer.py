@@ -242,7 +242,8 @@ def test_export_to_stdout_writes_no_file(monkeypatch):
     )
     assert code == 0
     payload = json.loads(out)
-    assert payload["ok"] is True
+    # 与写盘 / Web 知识导出同形：顶层只有导出内容，没有 success 信封
+    assert set(payload) == {"version", "exported_at", "documents"}
     assert payload["version"] == 1
     assert payload["documents"][0]["content"] == "住宿标准"
     print("✓ kb-export --stdout 打印 JSON 且不写文件")

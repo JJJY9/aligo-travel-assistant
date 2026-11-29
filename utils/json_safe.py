@@ -6,6 +6,7 @@ json.dumps 会输出裸 NaN/Infinity，标准解析器与 /api/status 之外的�
 但 Starlette JSONResponse（ensure_ascii=False）在 UTF-8 编码响应时抛
 UnicodeEncodeError，表现为该接口永久 500。
 """
+import json
 import math
 from typing import Any
 
@@ -52,6 +53,34 @@ def strip_nul(value: Any) -> Any:
                 cleaned[key] = strip_nul(item)
         return cleaned
     return value
+
+
+def sanitize_message_content(role: Any, content: Any) -> str:
+    """单条聊天消息内容的规范化文本（导出清洗与恢复去重共用）。
+
+    导出端会把消息原文改写：所有字符串里的 NUL 剥离、孤立代理项转义，
+    助手消息里的编排结果 JSON 还会解析后按固定参数重新序列化（NaN /
+    Infinity 归一 null、超深子树截断）。恢复端的（会话, 角色, 内容）
+    多重集去重若按库内原文比对，导出清洗过的同一条消息就永远命不中，
+    重导自己的备份会凭空多出重复问答。两侧统一走本函数，导出产物与
+    去重口径不再分叉；对已是规范形状的内容（正常生成的助手 JSON、
+    不含 NUL 的明文）是恒等变换。
+    """
+    text = sanitize_json(str(content or ""), strip_nuls=True)
+    if role != "user" and text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            try:
+                return json.dumps(
+                    sanitize_json(parsed, strip_nuls=True),
+                    ensure_ascii=False,
+                )
+            except (TypeError, ValueError):
+                pass
+    return text
 
 
 def sanitize_json(

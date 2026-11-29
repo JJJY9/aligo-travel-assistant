@@ -3861,9 +3861,10 @@ def test_chat_message_cap_surfaces_cleanup_hint(monkeypatch):
 
 
 def test_import_reads_export_snapshot_once(monkeypatch):
-    """预检与合并复核共用同一导出快照（dry-run 每次请求只读一次）；
-    真实写入在导入互斥锁内再取一次快照做并发体积复核（两次并发导入
-    各自锁外通过后合计越限会让账号永久无法导出）。"""
+    """dry-run 每请求只读一次快照（预检与合并复核共用）；真实写入只在
+    导入互斥锁内取一次快照做并发体积复核——解析并剔除后的 sections 已
+    被截断到各条数上限，锁外的条数 / 体积预检恒为空操作，不再为此整表
+    读一次快照。"""
     from utils import user_import as module
 
     calls = {"n": 0}
@@ -3891,10 +3892,10 @@ def test_import_reads_export_snapshot_once(monkeypatch):
             json={"backup": {"preferences": {"home_location": "北京"}}},
         )
         assert response.status_code == 200, response.text
-        assert calls["n"] == 2, calls
+        assert calls["n"] == 1, calls
     finally:
         _cleanup(user_id)
-    print("✓ 导入预检共用快照，真实写入在导入锁内复核一次")
+    print("✓ 导入 dry-run 共用快照，真实写入只在导入锁内取一次快照")
 
 
 def test_import_lock_volume_rejection_maps_to_413(monkeypatch):
@@ -5572,6 +5573,35 @@ def test_trips_import_runs_in_import_executor_and_maps_errors(monkeypatch):
             state.import_queue_slots.release()
     assert len(names) == 2, "背压 / 422 不应执行导入"
     print("✓ /api/trips/import 专用执行器 / 400 / 422 / 背压 503")
+
+
+def test_trips_import_maps_volume_error_to_413(monkeypatch):
+    """导入后导出体积越限：ImportVolumeError（ValueError 子类）映射 413。"""
+    from utils.errors import ImportVolumeError
+    from webapp import server as server_module
+
+    class _Store:
+        def close(self):
+            pass
+
+    def fake_import(store, text, dry_run=False, force_ics=False, user_tz=None):
+        raise ImportVolumeError(
+            "导入中止：约 60.0 MB 超过导入上限 50 MB"
+            "（导入后账号导出的备份将超过上限，请先清理部分数据后重试）"
+        )
+
+    monkeypatch.setattr(server_module, "import_trips_from_text", fake_import)
+    monkeypatch.setattr(
+        server_module, "_open_long_term", lambda user_id, **kwargs: _Store()
+    )
+    client = _client()
+    user = _unique_user("web_trip_volume")
+    response = client.post(
+        f"/api/trips/import?user_id={user}", json={"content": "x"}
+    )
+    assert response.status_code == 413, response.text
+    assert "导入中止" in response.json()["detail"]
+    print("✓ /api/trips/import 体积越限映射 413")
 
 
 def test_trips_import_rate_limited(monkeypatch):
@@ -20456,6 +20486,112 @@ def test_preference_size_limit_uses_compact_json_serialization():
         "超过 10000 字符的偏好仍须拒绝"
     )
     print("✓ 偏好大小校验与前端紧凑 JSON 口径一致")
+
+
+def test_sessions_export_reports_unassigned_messages():
+    """无会话归属的历史消息被排除时，导出响应头明示条数（不再静默）。"""
+    user_id = _unique_user("web_export_unassigned")
+    path = Path(MEMORY_DIR) / f"{user_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "有归属",
+                        "session_id": "s1",
+                        "timestamp": "2025-01-01T00:00:00",
+                    },
+                    {
+                        "role": "user",
+                        "content": "孤儿一",
+                        "timestamp": "2025-01-02T00:00:00",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "孤儿二",
+                        "timestamp": "2025-01-02T00:01:00",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    client = _client()
+    try:
+        for fmt in ("md", "html"):
+            response = client.get(
+                "/api/sessions/export",
+                params={"user_id": user_id, "format": fmt},
+            )
+            assert response.status_code == 200, (fmt, response.text)
+            assert "孤儿" not in response.text
+            assert (
+                response.headers.get("X-Aligo-Export-Skipped-Unassigned") == "2"
+            ), (fmt, dict(response.headers))
+        sessions = client.get(
+            "/api/sessions", params={"user_id": user_id}
+        ).json()
+        assert sessions["total"] == 1, sessions
+    finally:
+        _cleanup(user_id)
+    print("✓ 会话导出头明示被排除的无归属消息条数")
+
+
+def test_import_rejects_pathological_backup_structure(monkeypatch):
+    """海量空对象的退化载荷在完整解析前被结构预算拒绝（413）。"""
+    from utils import user_import as module
+
+    monkeypatch.setattr(module, "_MAX_BACKUP_JSON_NODES", 100)
+    client = _client()
+    user_id = _unique_user("web_import_nodes")
+    try:
+        response = client.post(
+            "/api/import",
+            params={"user_id": user_id},
+            json={"backup": {"chat_history": [{} for _ in range(200)]}},
+        )
+        assert response.status_code == 413, response.text
+        assert "结构过于复杂" in response.json()["detail"]
+        assert response.headers.get("connection", "").lower() == "close"
+    finally:
+        _cleanup(user_id)
+    print("✓ 退化备份结构在解析前被拒绝")
+
+
+def test_import_volume_hint_matches_channel(monkeypatch):
+    """知识轴超限：真实与预览 413 都给出面板可执行的同一补救方向。"""
+    from utils import user_import as module
+
+    def fake_merged(store, sections, **kwargs):
+        if isinstance(sections, dict) and sections.get("knowledge"):
+            return "知识片段 50002 条超过导入上限 50000"
+        return None
+
+    monkeypatch.setattr(module, "merged_backup_limit_problem", fake_merged)
+    client = _client()
+    user_id = _unique_user("web_import_hint")
+    payload = {"backup": {"knowledge": [{"content": "知识一", "metadata": {}}]}}
+    try:
+        details = []
+        for params in (
+            {"user_id": user_id, "dry_run": 1},
+            {"user_id": user_id},
+        ):
+            response = client.post(
+                "/api/import", params=params, json=payload
+            )
+            assert response.status_code == 413, (params, response.text)
+            details.append(response.json()["detail"])
+        for detail in details:
+            assert "面板知识库中删除部分片段" in detail, detail
+            assert "--skip-knowledge" in detail, detail
+        assert "请先清理部分数据后重试" not in details[0], details[0]
+    finally:
+        _cleanup(user_id)
+    print("✓ 知识轴超限提示按入口区分（预览与真实一致）")
 
 
 if __name__ == "__main__":

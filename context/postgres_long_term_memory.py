@@ -23,6 +23,7 @@ from typing import Any
 from utils.access_log import _safe_log_text
 from utils.chat_import import (
     filter_import_messages,
+    message_content_key,
     prepare_import_messages,
     session_dedupe_key,
 )
@@ -1275,7 +1276,11 @@ class PostgresLongTermMemory:
                         (self.user_id,),
                     )
                     existing = Counter(
-                        (session_dedupe_key(session_id), role, content)
+                        (
+                            session_dedupe_key(session_id),
+                            role,
+                            message_content_key(role, content),
+                        )
                         for session_id, role, content in cursor.fetchall()
                     )
                     kept = filter_import_messages(incoming, existing)

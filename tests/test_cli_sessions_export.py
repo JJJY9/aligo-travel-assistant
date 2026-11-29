@@ -355,6 +355,37 @@ def test_dispatch_rejects_bad_ids(monkeypatch):
     print("✓ session(s)-export dispatch 非法 ID 退出码 2")
 
 
+def test_export_reports_unassigned_messages(monkeypatch):
+    """无会话归属的历史消息被跳过时明确提示（文件模式 stdout / --stdout 走
+    stderr），不再静默输出「全部会话」的成功摘要。"""
+    messages = [
+        _msg("user", "有归属", "exp-a", "2026-11-01T10:00:00"),
+        _msg("user", "孤儿一", None, "2026-11-01T11:00:00"),
+        _msg("assistant", "孤儿二", None, "2026-11-01T11:01:00"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "sessions.md"
+        store = _FakeStore(messages)
+        code, out = _run(monkeypatch, store, "u-unassigned", str(path))
+        assert code == 0, out
+        assert "另有 2 条无会话归属的历史消息未包含" in out, out
+        assert "user-export" in out
+        assert "孤儿一" not in path.read_text(encoding="utf-8")
+
+    store = _FakeStore(messages)
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *a, **k: store
+    )
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.run_sessions_export_standalone("u-unassigned", None, True)
+    assert code == 0
+    assert out.getvalue().startswith("# Aligo 会话导出")
+    assert "无会话归属" not in out.getvalue(), "数据通道不能被提示污染"
+    assert "另有 2 条无会话归属的历史消息未包含" in err.getvalue()
+    print("✓ sessions-export 提示无会话归属消息（stdout 保持纯净）")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -375,6 +406,7 @@ if __name__ == "__main__":
         test_stdout_failure_writes_stderr,
         test_export_cleans_placeholder_on_interrupt,
         test_export_keeps_concurrent_force_snapshot,
+        test_export_reports_unassigned_messages,
     ):
         mp = pytest.MonkeyPatch()
         try:

@@ -1655,6 +1655,25 @@ class UserImportPayload(BaseModel):
     backup: dict[str, Any]
 
 
+class _BackupStructureTooLarge(RuntimeError):
+    """备份结构超过解析预算（见 ``utils.user_import.backup_structure_problem``）。"""
+
+
+def _parse_user_import_payload(text: str) -> UserImportPayload:
+    """解析恢复载荷前先做结构预算检查（在导入执行器线程里跑）。
+
+    JSON 解析会把 ``{}`` / ``[]`` 放大约 24 倍：64MB 的退化载荷在完整
+    解析时峰值可达 1.5GB 以上，单请求即可让进程 OOM。结构扫描不构建
+    对象，超预算的载荷在解析前就被拒绝。
+    """
+    from utils.user_import import backup_structure_problem
+
+    problem = backup_structure_problem(text)
+    if problem:
+        raise _BackupStructureTooLarge(problem)
+    return UserImportPayload.model_validate_json(text)
+
+
 class SessionCapacityError(RuntimeError):
     """会话槽位全部在用、无法为新会话腾位（每个会话常驻一条数据库连接）。"""
 
@@ -7268,9 +7287,25 @@ def create_app(model: Any = None) -> FastAPI:
         titles = sanitize_json(titles)
         if not messages:
             raise HTTPException(status_code=404, detail="没有可导出的会话")
+        from utils.session_markdown import group_sessions
+
+        grouped = group_sessions(messages)
+        # 无会话归属的历史消息（旧版本写入 / 手工备份）不进会话导出：
+        # 用响应头明示被排除的条数（与 CLI 提示同口径），避免调用方把
+        # 「全部会话」当成包含所有消息的完整归档
+        unassigned = max(
+            0, len(messages) - sum(len(items) for _, items in grouped)
+        )
+        unassigned_headers = (
+            {"X-Aligo-Export-Skipped-Unassigned": str(unassigned)}
+            if unassigned
+            else {}
+        )
         safe_user = _safe_filename(user_id, "user")
         if format == "html":
-            html, count = render_all_sessions_html(user_id, messages, titles)
+            html, count = render_all_sessions_html(
+                user_id, messages, titles, sessions=grouped
+            )
             if not count:
                 # 只有旧版无 session_id 的消息时渲染结果是空台账：备份脚本
                 # 会把 200 空文件当作导出成功（CLI 已按渲染条数返回失败）
@@ -7283,9 +7318,12 @@ def create_app(model: Any = None) -> FastAPI:
                 headers={
                     "Content-Disposition": f'attachment; filename="{filename}"',
                     **rate_headers,
+                    **unassigned_headers,
                 },
             )
-        markdown, count = render_all_sessions_markdown(user_id, messages, titles)
+        markdown, count = render_all_sessions_markdown(
+            user_id, messages, titles, sessions=grouped
+        )
         if not count:
             raise HTTPException(status_code=404, detail="没有可导出的会话")
         filename = f"aligo_sessions_{safe_user}.md"
@@ -7296,6 +7334,7 @@ def create_app(model: Any = None) -> FastAPI:
             headers={
                 "Content-Disposition": f'attachment; filename="{filename}"',
                 **rate_headers,
+                **unassigned_headers,
             },
         )
 
@@ -8904,6 +8943,10 @@ def create_app(model: Any = None) -> FastAPI:
                 # 导入后总数越限与实时新增同口径：409（先清理再重试），
                 # 不能混进 400 的「请求内容非法」分类
                 raise _capacity_conflict(exc) from exc
+            except ImportVolumeError as exc:
+                # 导入后导出体积越限（会把账号推过 50MB 备份上限）：
+                # ImportVolumeError 是 ValueError 子类，必须排在 400 之前
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except PartialImportError as exc:
@@ -9616,10 +9659,10 @@ def create_app(model: Any = None) -> FastAPI:
             _store_export_snapshot,
             drop_sessions,
             import_user_data,
+            knowledge_only_limit_hint,
             merged_backup_limit_problem,
             parse_user_export_data,
             preview_user_import,
-            sections_limit_problem,
         )
 
         # 破坏性写入接口只接受 application/json：text/plain / 表单属于
@@ -9748,9 +9791,17 @@ def create_app(model: Any = None) -> FastAPI:
             try:
                 payload = await loop.run_in_executor(
                     state.import_executor,
-                    UserImportPayload.model_validate_json,
+                    _parse_user_import_payload,
                     backup_text,
                 )
+            except _BackupStructureTooLarge as exc:
+                # 结构预算内才进入完整解析：提前拒绝退化载荷，与其它
+                # 早期拒绝同口径关闭连接，让客户端立即停止上传
+                raise HTTPException(
+                    status_code=413,
+                    detail=str(exc),
+                    headers={"Connection": "close"},
+                ) from exc
             except ValidationError as exc:
                 # 与全局 RequestValidationError 处理器同一口径：input 截断为
                 # 200 字符并归一 NaN——手工解析路径直接回显整份 body 会把 64MB
@@ -9882,43 +9933,6 @@ def create_app(model: Any = None) -> FastAPI:
                         user_id, strict=True, allow_quarantined=True
                     )
                     try:
-                        # 上限自检与 CLI user-import 同口径：按【解析并
-                        # 剔除后】的可恢复段复核。解析会丢弃 / 截断非法行、
-                        # 剔除会移除墓碑 / 保留字会话，任一阶段漏对齐都会
-                        # 让同一备份两入口结论相反。自检需要账号现有数据
-                        # 做基线豁免（存量已超限的账号恢复自身体积超限的
-                        # 备份不能被预检 413），因此在打开 store 之后执行；
-                        # 读取快照失败时按原严格口径复核。
-                        # 快照只全量读取一次：预检与合并复核共用，避免
-                        # 每请求两次重读与两次快照不一致
-                        snapshot = _store_export_snapshot(store)
-                        try:
-                            from config import STORAGE_CONFIG as _storage_config
-
-                            limit_problem = sections_limit_problem(
-                                sections,
-                                pg_shape=bool(
-                                    _storage_config.get("postgres_dsn")
-                                ),
-                                existing=snapshot,
-                                # Web 导出的备份是 LF：体积轴同口径
-                                crlf=False,
-                                # 基线按真实账号 ID 估算（占位只用于合并 payload）
-                                user_id=user_id,
-                            )
-                        except Exception:  # noqa: BLE001 - 自检失败不阻断恢复
-                            logger.debug("备份导出口径自检失败", exc_info=True)
-                            limit_problem = None
-                        if limit_problem:
-                            raise HTTPException(
-                                status_code=413,
-                                detail=(
-                                    f"备份超过可导入上限：{limit_problem}。"
-                                    "按导出格式（indent=2）计算已超过 50 MB，"
-                                    "恢复后账号导出的备份将超过上限；请先在"
-                                    "源账号清理后重新导出"
-                                ),
-                            )
                         # 备份自身不超限不代表合并后不超限：与存量偏好取
                         # 并集后越过上限时，恢复虽成功但 /api/export 会
                         # 永久 413（账号再也导不出可恢复的备份）。预览与
@@ -9958,6 +9972,13 @@ def create_app(model: Any = None) -> FastAPI:
                         # 序列化重复一遍，备份不含知识时也一样。
                         knowledge_skip_reason = ""
                         if dry_run:
+                            # 预览需要账号现有数据做基线豁免与合并复核；
+                            # 非 dry_run 不再整表读快照——解析并剔除后的
+                            # sections 已被截断到各条数上限、知识轴与体积轴
+                            # 在该函数里本来就被跳过，预检恒为空操作，真正
+                            # 的权威复核在导入互斥锁内（import_user_data）
+                            # 用更新快照执行
+                            snapshot = _store_export_snapshot(store)
                             # 条数轴与真实执行同一预检：import_user_data 会
                             # 在写锁内调用它并映射 409；预览若只走下面的
                             # merged 体积复核会把同一超限报成 413，预览与
@@ -9972,12 +9993,26 @@ def create_app(model: Any = None) -> FastAPI:
                                 knowledge_unverified=knowledge_unverified,
                             )
                             if merged_problem:
+                                # 与真实写入同口径：仅知识轴越限时给出
+                                # 面板可执行的补救方向（面板没有
+                                # --skip-knowledge 入口）
+                                hint = knowledge_only_limit_hint(
+                                    store,
+                                    sections,
+                                    existing=snapshot,
+                                    channel="web",
+                                )
                                 raise HTTPException(
                                     status_code=413,
                                     detail=(
                                         f"恢复中止：{merged_problem}"
-                                        "（恢复后账号导出的备份将超过导入"
-                                        "上限，请先清理部分数据后重试）"
+                                        + (
+                                            hint
+                                            if hint
+                                            else "（恢复后账号导出的备份将"
+                                            "超过导入上限，请先清理部分数据"
+                                            "后重试）"
+                                        )
                                     ),
                                 )
                             knowledge_skip_reason = knowledge_unverified.get(
@@ -9998,6 +10033,7 @@ def create_app(model: Any = None) -> FastAPI:
                                 sections,
                                 knowledge_unverified=knowledge_skip_reason,
                                 applied_out=applied,
+                                hint_channel="web",
                             )
                         finally:
                             state.end_user_import(user_id)

@@ -1299,6 +1299,17 @@ def test_user_backup_restore_reports_recovery_incomplete():
     assert "回滚失败" in rollback[-1], rollback
     assert "再次删除该会话" in rollback[-1], rollback
 
+    # 部分恢复：服务端 skipped 的处理说明（墓碑会话跳过等）必须进入摘要
+    partial_skip = data["partial_skip_toasts"]
+    assert partial_skip and partial_skip[-1].startswith("已恢复："), partial_skip
+    assert "注意：" in partial_skip[-1], partial_skip
+    assert "最近被删除" in partial_skip[-1], partial_skip
+    # 没有跳过说明时不能凭空出现「注意：」
+    assert all("注意：" not in toast for toast in ok_toasts), ok_toasts
+    # UTF-16LE BOM 备份：面板按 BOM 识别，不落到「不是 UTF-8」拒绝
+    utf16 = data["utf16_toasts"]
+    assert utf16 and utf16[-1].startswith("已恢复："), utf16
+
     # 408 = 请求体读取超时（服务端零写入）：不能提示「服务端可能仍在写入」
     timeouts = data["upload_timeout_toasts"]
     assert timeouts and "备份未写入服务器" in timeouts[-1], timeouts
