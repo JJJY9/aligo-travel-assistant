@@ -1219,6 +1219,50 @@ def test_simple_skill_result_key_without_answer_still_renders():
     print("✓ 六技能 result_key 缺 answer 时仍渲染正文")
 
 
+def test_information_query_non_list_sources_not_crash():
+    """sources 为 dict / 字符串 / 标量时不能让整段答案被兜底成占位。"""
+    for bad in ({"url": "https://x"}, "https://x", 5):
+        data = _wrap(
+            [
+                {
+                    "agent_name": "information_query",
+                    "status": "success",
+                    "data": {"results": {"summary": "北京晴 25C", "sources": bad}},
+                }
+            ]
+        )
+        md = result_to_markdown(data)
+        assert "北京晴 25C" in md, (bad, md)
+        assert md != "已处理您的请求。", (bad, md)
+        assert "1. h" not in md  # 字符串不再按字符生成假来源
+    print("✓ information_query 非列表 sources 不再崩坏整段答案")
+
+
+def test_normalize_missing_items_bare_dict():
+    """missing_info 为裸 dict 时仍取出 field/name/description。"""
+    from utils.result_formatter import normalize_missing_items
+
+    assert normalize_missing_items({"field": "出发日期"}) == ["出发日期"]
+    assert normalize_missing_items({"x": 1}) == []
+    assert normalize_missing_items("出发日期") == ["出发日期"]
+    # 完整渲染路径同样出现「还需要补充」
+    data = _wrap(
+        [
+            {
+                "agent_name": "event_collection",
+                "status": "success",
+                "data": {
+                    "destination": "上海",
+                    "start_date": "2026-12-01",
+                    "missing_info": {"field": "出发日期"},
+                },
+            }
+        ]
+    )
+    assert "出发日期" in result_to_markdown(data)
+    print("✓ normalize_missing_items 兼容裸 dict")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1259,6 +1303,8 @@ if __name__ == "__main__":
     test_preference_over_limit_value_not_rendered()
     test_preference_list_explanatory_not_rendered()
     test_information_query_nested_data_fallback()
+    test_information_query_non_list_sources_not_crash()
+    test_normalize_missing_items_bare_dict()
     test_rag_nested_data_fallback()
     test_rag_duplicate_source_names_not_merged()
     test_unclosed_code_fence_does_not_swallow_next_result()

@@ -65,7 +65,7 @@ def normalize_missing_items(items: Any) -> list[str]:
     ``None`` / ``123`` 当「还需要补充」展示给用户。dict 条目取
     field / name / description，其余非字符串条目丢弃。
     """
-    if isinstance(items, str):
+    if isinstance(items, (str, dict)):
         items = [items]
     if not isinstance(items, (list, tuple)):
         return []
@@ -485,6 +485,11 @@ def _render_agent(agent_name: str, data: dict[str, Any]) -> str:
             return ""
         text = str(summary)
         sources = results.get("sources") or []
+        if not isinstance(sources, list):
+            # 历史 / 导入消息里 sources 可能是 dict 或字符串：直接切片会
+            # 抛 KeyError（整段答案被兜底成占位）或按字符生成假来源。
+            # 与 CLI 同一口径，非列表一律忽略。
+            sources = []
         if sources:
             lines = [text, "", "**参考来源**"]
             for index, source in enumerate(sources[:3], 1):

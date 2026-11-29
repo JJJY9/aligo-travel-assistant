@@ -656,6 +656,18 @@ def test_extra_skill_unwraps_repairable_envelope():
     print("✓ 可修复的小瑕疵信封取正文")
 
 
+def test_extra_skill_unwraps_json5_unquoted_key_envelope():
+    """无引号键（JSON5）信封在 json5 可用时取正文，不把整段 JSON 当答案。"""
+    pytest.importorskip("json5")
+    agent_class = _load("trip-budget", "TripBudgetAgent")
+    agent = agent_class(model=None)
+    unquoted = "{status: 'success', budget_advice: '杭州三日预算约 2500 元'}"
+    assert agent._unwrap_answer(unquoted) == "杭州三日预算约 2500 元"
+    dq = '{status: "success", budget_advice: "行李请带雨具"}'
+    assert agent._unwrap_answer(dq) == "行李请带雨具"
+    print("✓ JSON5 无引号键信封取正文")
+
+
 def test_extra_skill_non_string_rewritten_query_falls_back():
     """rewritten_query 为非字符串时回退 user_query，不再注入 Python repr。"""
     agent_class = _load("trip-budget", "TripBudgetAgent")
@@ -881,6 +893,7 @@ if __name__ == "__main__":
     test_extra_skill_placeholder_only_triggers_retry()
     test_extra_skill_unwraps_multiple_bare_objects()
     test_extra_skill_unwraps_repairable_envelope()
+    test_extra_skill_unwraps_json5_unquoted_key_envelope()
     test_extra_skill_non_string_rewritten_query_falls_back()
     test_extra_skill_context_sanitizes_non_finite_numbers()
     test_extra_skill_unwraps_generic_result_envelope()

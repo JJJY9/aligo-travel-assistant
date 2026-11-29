@@ -5322,6 +5322,24 @@ def test_plan_trip_truncated_top_level_array_rejected():
     print("✓ 行程规划：截断的顶层数组被拒绝")
 
 
+def test_plan_trip_preface_bracket_and_trailing_comma_array():
+    """前言引用标记（参考[1）不当截断数组；带尾逗号的顶层数组仍按数组拒绝。"""
+    plan = '{"itinerary": {"title": "上海一日", "daily_plans": [{"day": 1}]}}'
+    for preface in ("参考[1 的示例：", "以下是[1 个方案："):
+        data = _plan_trip_reply(preface + plan)
+        assert data.get("error") is None, (preface, data)
+        assert data["itinerary"]["title"] == "上海一日", (preface, data)
+    # 带尾逗号的顶层多方案数组：数组守卫生效，不再被截成单个行程接受
+    two = (
+        '[{"itinerary": {"title": "方案A", "daily_plans": [{"day": 1}]}}, '
+        '{"itinerary": {"title": "方案B", "daily_plans": [{"day": 2}]}},]'
+    )
+    data = _plan_trip_reply(two)
+    assert data.get("error"), data
+    assert "方案B" not in json.dumps(data, ensure_ascii=False), data
+    print("✓ 前言引用标记不当截断数组、尾逗号数组按数组拒绝")
+
+
 def test_plan_trip_narrative_tail_does_not_replace_plan():
     """同行叙述尾注里的 plan 形状片段不顶掉真实行程。"""
     full = (

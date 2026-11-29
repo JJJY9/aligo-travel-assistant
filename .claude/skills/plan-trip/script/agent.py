@@ -620,6 +620,10 @@ def _starts_with_unclosed_json_array(text: str) -> bool:
     first_object = text.find("{")
     if first_object != -1 and first_object < first_array:
         return False
+    if first_array > 0 and text[first_array - 1].isalnum():
+        # 前言里的引用标记（``参考[1`` / ``以下是[1 个方案``）：紧贴文字的
+        # ``[`` 不是顶层 JSON 数组的开头，别把其后的合法行程误判成被截断的数组
+        return False
     probe = first_array + 1
     while probe < len(text) and text[probe].isspace():
         probe += 1

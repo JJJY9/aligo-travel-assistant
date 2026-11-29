@@ -362,6 +362,24 @@ def test_preference_blank_items_filtered():
     print("✓ 偏好空值门禁与合并过滤（null / 空白串）")
 
 
+def test_preference_value_depth_guard():
+    """17+ 层嵌套偏好值写入前被拒、16 层放行（与面板 / 导入同口径）。"""
+    from utils.preference_values import preference_value_problem
+
+    def nest(n):
+        v = "x"
+        for _ in range(n):
+            v = [v]
+        return v
+
+    assert preference_value_problem(nest(16)) is None
+    assert preference_value_problem(nest(17)) is not None
+    assert preference_value_problem(nest(40)) is not None
+    assert preference_value_problem("汉庭") is None
+    assert preference_value_problem(["汉庭", "如家"]) is None
+    print("✓ 偏好值嵌套深度守卫（>16 层拒绝）")
+
+
 def test_append_preference_empty_list_not_persisted_as_nested():
     d = tempfile.mkdtemp(prefix="chailv_pref_empty_")
     memory = LongTermMemory(f"pref-empty-{uuid.uuid4().hex[:8]}", d)
@@ -499,6 +517,7 @@ if __name__ == "__main__":
     test_extract_response_text_object_attribute()
     test_merge_preference_value_empty_list()
     test_preference_blank_items_filtered()
+    test_preference_value_depth_guard()
     test_append_preference_empty_list_not_persisted_as_nested()
     test_extract_user_query_handles_structured_inputs()
     test_increment_query_count_fresh_data()
