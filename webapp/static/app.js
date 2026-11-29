@@ -170,6 +170,8 @@ const state = {
   tripsLoadedFilter: "",
   tripsLoadedStatus: "",
   sessionTotal: 0,
+  // 状态快照是否在首次加载中：区分「加载中」与「加载失败」的空态文案
+  statusLoading: false,
   // 会话分页游标：与 kbOffset 同一口径，按「已向服务端取回的条数」前进；
   // 用「已显示条数」在头部并发插入整页时会永远卡在同一个窗口
   sessionsOffset: 0,
@@ -318,6 +320,7 @@ const els = {
   sidebar: byId("sidebar"),
   history: byId("history"),
   historySearch: byId("historySearch"),
+  historyStatus: byId("historyStatus"),
   archivedToggle: byId("archivedToggle"),
   archivedLabel: byId("archivedLabel"),
   upcoming: byId("upcoming"),
@@ -359,6 +362,7 @@ const els = {
   exportSessionsHtml: byId("exportSessionsHtml"),
   importData: byId("importData"),
   importDataFile: byId("importDataFile"),
+  importStatus: byId("importStatus"),
   overview: byId("overview"),
   addPrefBtn: byId("addPrefBtn"),
   prefForm: byId("prefForm"),
@@ -419,6 +423,7 @@ const els = {
   runDoctor: byId("runDoctor"),
   doctorNetwork: byId("doctorNetwork"),
   doctorList: byId("doctorList"),
+  doctorStatus: byId("doctorStatus"),
   toast: byId("toast"),
   shortcutsBtn: byId("shortcutsBtn"),
   shortcutOverlay: byId("shortcutOverlay"),
@@ -571,8 +576,40 @@ function toast(message) {
   }, 2000);
 }
 
-async function copyText(text, message = "已复制") {
-  try {
+// 字段校验错误：toast 只在 2 秒内可见，且读屏聚焦在字段上时不会重读；
+// 给输入框挂 aria-invalid / aria-describedby 并就近插入可读错误文本
+let fieldErrorSeq = 0;
+const fieldErrorNodes = new WeakMap();
+function markFieldError(input, message) {
+  if (!input || typeof input.setAttribute !== "function") return;
+  input.setAttribute("aria-invalid", "true");
+  let err = fieldErrorNodes.get(input);
+  if (!err) {
+    err = document.createElement("div");
+    err.className = "field-error";
+    fieldErrorSeq += 1;
+    err.id = input.id ? `${input.id}-error` : `field-error-${fieldErrorSeq}`;
+    fieldErrorNodes.set(input, err);
+    // 首次输入 / 修改即清除错误标记：修正后不留陈旧状态
+    input.addEventListener("input", () => clearFieldError(input));
+    input.addEventListener("change", () => clearFieldError(input));
+  }
+  err.textContent = message;
+  if (input.parentNode && !err.parentNode) {
+    input.parentNode.insertBefore(err, input.nextSibling);
+  }
+  input.setAttribute("aria-describedby", err.id);
+}
+
+function clearFieldError(input) {
+  if (!input || typeof input.removeAttribute !== "function") return;
+  input.removeAttribute("aria-invalid");
+  input.removeAttribute("aria-describedby");
+  const err = fieldErrorNodes.get(input);
+  if (err && err.parentNode) err.parentNode.removeChild(err);
+}
+
+async function copyText(text, message = "已复制") {  try {
     if (navigator.clipboard && window.isSecureContext) {
       try {
         await navigator.clipboard.writeText(text);
@@ -831,6 +868,7 @@ function renderMarkdown(text) {
   const out = [];
   const paragraph = [];
   let index = 0;
+  let codeBlockNo = 0;
 
   const flushParagraph = () => {
     if (paragraph.length) {
@@ -858,10 +896,15 @@ function renderMarkdown(text) {
         index += 1;
       }
       index += 1;
+      codeBlockNo += 1;
+      const preview = (code.find((text) => text.trim()) || "").trim().slice(0, 24);
+      const copyLabel = preview
+        ? `复制第 ${codeBlockNo} 段代码：${preview}`
+        : `复制第 ${codeBlockNo} 段代码`;
       out.push(
-        `<pre><button type="button" class="code-copy">复制</button><code>${escapeHtml(
-          code.join("\n"),
-        )}</code></pre>`,
+        `<pre><button type="button" class="code-copy" aria-label="${escapeHtml(
+          copyLabel,
+        )}">复制</button><code>${escapeHtml(code.join("\n"))}</code></pre>`,
       );
       continue;
     }
@@ -987,6 +1030,29 @@ function mutate(fn, force = false) {
   }
 }
 
+/* 批量重建消息区（打开 / 静默重载会话、显示更早 / 更新、欢迎页）期间
+   临时关闭 role=log 的 polite 播报：否则整窗历史会被当成新内容从头朗读。
+   流式新回合不走这里，保持实时播报。 */
+let threadLiveTimer = 0;
+function pauseThreadLive() {
+  if (threadLiveTimer) {
+    clearTimeout(threadLiveTimer);
+    threadLiveTimer = 0;
+  }
+  if (els.messages && typeof els.messages.setAttribute === "function") {
+    els.messages.setAttribute("aria-live", "off");
+  }
+}
+
+function resumeThreadLive() {
+  if (!els.messages || typeof els.messages.setAttribute !== "function") return;
+  // 延后一帧恢复：让整批插入先被无障碍树吸收，恢复瞬间不再回放播报
+  threadLiveTimer = setTimeout(() => {
+    threadLiveTimer = 0;
+    els.messages.setAttribute("aria-live", "polite");
+  }, 0);
+}
+
 /* ---------- 消息渲染 ---------- */
 
 function messageHead(timestamp) {
@@ -997,12 +1063,27 @@ function messageHead(timestamp) {
   return head;
 }
 
-function chipButton(iconName, label, onClick) {
+function copyAnswerLabel(markdown) {
+  // 「复制」按钮多轮并存时读屏只听到一列同名按钮：名称带上回答摘要
+  // （可见文本仍以「复制」开头，满足 SC 2.5.3）
+  const context = Array.from(
+    String(markdown || "")
+      .replace(/[`*_#>]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  )
+    .slice(0, 20)
+    .join("");
+  return context ? `复制回答：${context}` : "复制回答";
+}
+
+function chipButton(iconName, label, onClick, ariaLabel = "") {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "chip";
   button.innerHTML = `${icon(iconName)}<span></span>`;
   button.querySelector("span").textContent = label;
+  if (ariaLabel) button.setAttribute("aria-label", ariaLabel);
   button.addEventListener("click", onClick);
   return button;
 }
@@ -1342,7 +1423,9 @@ function renderAssistantNode(markdown, options = {}) {
         foot.appendChild(makeBadge(agent.name, agent.status));
       });
   }
-  foot.appendChild(chipButton("copy", "复制", () => copyText(markdown || "")));
+  foot.appendChild(
+    chipButton("copy", "复制", () => copyText(markdown || ""), copyAnswerLabel(markdown)),
+  );
   if (meta) {
     const usageText = formatUsage(meta.usage, meta.elapsed);
     if (usageText) {
@@ -1574,6 +1657,7 @@ async function regenerate(node, text) {
     }
   }
   node.remove();
+  focusComposerIfLost();
   await sendMessage(text, { echo: false, skipEditConfirm: true });
 }
 
@@ -1663,13 +1747,22 @@ function addFollowUps(node, agents) {
 
 const downloadInFlight = new Set();
 
-async function downloadFromApi(url, fallbackName) {
+async function downloadFromApi(url, fallbackName, trigger) {
   if (downloadInFlight.has(url)) {
     // 重复点击不能叠加发起多次全量导出（导出槽位被占满后只会 503）
     toast("下载仍在进行中，请稍候");
     return false;
   }
   downloadInFlight.add(url);
+  // 触发了真实按钮时才做忙碌态与起始播报：程序化调用（测试 / 内部流程）
+  // 保持原有 toast 计数。用 aria-disabled 而非 disabled，避免点击后丢焦点
+  const busyButton =
+    trigger && typeof trigger.setAttribute === "function" ? trigger : null;
+  if (busyButton) {
+    busyButton.setAttribute("aria-busy", "true");
+    busyButton.setAttribute("aria-disabled", "true");
+    toast("正在生成导出文件，请稍候…");
+  }
   const controller =
     typeof AbortController !== "undefined" ? new AbortController() : null;
   // 端到端预算要覆盖服务端渲染 / 知识库分片规划 + 传输 + blob 缓冲：
@@ -1782,17 +1875,22 @@ async function downloadFromApi(url, fallbackName) {
     return false;
   } finally {
     if (timer) clearTimeout(timer);
+    if (busyButton) {
+      busyButton.removeAttribute("aria-busy");
+      busyButton.removeAttribute("aria-disabled");
+    }
     downloadInFlight.delete(url);
   }
 }
 
-function triggerExport() {
+function triggerExport(trigger) {
   if (!state.sessionId) return;
   downloadFromApi(
     `/api/sessions/${encodeURIComponent(state.sessionId)}/export?user_id=${encodeURIComponent(
       state.userId,
     )}`,
     `aligo_${state.sessionId}.md`,
+    trigger,
   );
 }
 
@@ -1835,6 +1933,7 @@ async function toggleTripsExpanded() {
     toast(error.message);
   } finally {
     els.expandTrips.disabled = false;
+    focusButtonIfBlurred(els.expandTrips);
   }
 }
 
@@ -2061,6 +2160,20 @@ async function importTripsFromFile(file) {
   }
 }
 
+function setPrefFormOpen(open) {
+  els.prefForm.hidden = !open;
+  if (els.addPrefBtn && typeof els.addPrefBtn.setAttribute === "function") {
+    els.addPrefBtn.setAttribute("aria-expanded", String(Boolean(open)));
+  }
+}
+
+function setTripFormOpen(open) {
+  els.tripForm.hidden = !open;
+  if (els.addTripBtn && typeof els.addTripBtn.setAttribute === "function") {
+    els.addTripBtn.setAttribute("aria-expanded", String(Boolean(open)));
+  }
+}
+
 function resetTripForm() {
   state.tripEditingId = null;
   state.tripEditBaseline = null;
@@ -2149,7 +2262,7 @@ function startEditTrip(trip) {
     toast("存在格式异常的日期，请核对后重新填写出发日期并确认返程日期");
   }
   els.tripSubmit.textContent = "保存修改";
-  els.tripForm.hidden = false;
+  setTripFormOpen(true);
   els.tripDestination.focus();
 }
 
@@ -2167,6 +2280,8 @@ async function addTrip(event) {
   const destination = els.tripDestination.value.trim();
   const startDate = els.tripStart.value;
   if (!destination || !startDate) {
+    if (!destination) markFieldError(els.tripDestination, "请填写目的地");
+    if (!startDate) markFieldError(els.tripStart, "请选择出发日期");
     toast("请填写目的地与出发日期");
     return;
   }
@@ -2222,7 +2337,10 @@ async function addTrip(event) {
     endDate: els.tripEnd.value || "",
     purpose: els.tripPurpose.value.trim(),
   };
+  const submitLabel = els.tripSubmit.textContent;
   els.tripSubmit.disabled = true;
+  els.tripSubmit.setAttribute("aria-busy", "true");
+  els.tripSubmit.textContent = "保存中…";
   // 保存请求已发出：允许点「取消」只会清空表单、让在途写入继续落库，
   // 随后又弹出「已添加」——与知识库表单同口径禁用
   els.tripCancel.disabled = true;
@@ -2273,8 +2391,9 @@ async function addTrip(event) {
       (els.tripEnd.value || "") === submitted.endDate &&
       els.tripPurpose.value.trim() === submitted.purpose;
     if (unchanged) {
-      els.tripForm.hidden = true;
+      setTripFormOpen(false);
       resetTripForm();
+      focusAfterFormHidden(els.tripForm, els.addTripBtn);
     }
     // 静默：失败时「刷新数据概览失败」不能覆盖刚显示的保存成功提示
     await refreshStatus({ silentFailure: true });
@@ -2296,6 +2415,12 @@ async function addTrip(event) {
       toast(error.message);
     }
   } finally {
+    els.tripSubmit.removeAttribute("aria-busy");
+    // 只在仍是本次写入的「保存中…」时回退：404 退出编辑 / 迟到的跨用户
+    // 编辑可能已改写文案，不能覆盖
+    if (els.tripSubmit.textContent === "保存中…") {
+      els.tripSubmit.textContent = submitLabel;
+    }
     els.tripSubmit.disabled = false;
     els.tripCancel.disabled = false;
   }
@@ -2308,7 +2433,7 @@ function exportSafeName(text) {
   return Array.from(cleaned).slice(0, 40).join("") || "aligo";
 }
 
-function exportSessionHtml() {
+function exportSessionHtml(trigger) {
   if (!state.sessionId) return;
   if (!cancelPendingEdits()) {
     toast("正在保存修改，请稍候");
@@ -2323,6 +2448,7 @@ function exportSessionHtml() {
       state.userId,
     )}&format=html`,
     `aligo_${state.sessionId}.html`,
+    trigger,
   ).then((ok) => {
     if (ok) toast("HTML 已导出");
   });
@@ -2350,11 +2476,18 @@ async function importUserBackup() {
   // 读取 / 解析期间也占住入口：大备份读取可达数秒，此前按钮要到确认之后
   // 才禁用，期间可再次打开文件选择并发启动第二个恢复（双确认、双 POST）
   els.importData.disabled = true;
+  if (typeof els.importData.setAttribute === "function") {
+    els.importData.setAttribute("aria-busy", "true");
+  }
   els.importData.textContent = "读取中…";
+  if (els.importStatus) els.importStatus.textContent = "正在读取备份文件…";
   try {
     await _runUserBackupImport(file, targetUser);
   } finally {
     els.importData.disabled = false;
+    if (typeof els.importData.removeAttribute === "function") {
+      els.importData.removeAttribute("aria-busy");
+    }
     els.importData.textContent = "恢复备份";
   }
 }
@@ -2417,6 +2550,7 @@ async function _runUserBackupImport(file, targetUser) {
   );
   if (!confirmed) return;
   els.importData.textContent = "恢复中…";
+  if (els.importStatus) els.importStatus.textContent = "正在恢复备份，请稍候…";
   try {
     // 大备份的批量写入可能跑几分钟（单 worker + 用户锁）：默认 120 秒
     // 超时会在服务端仍在写入时前端就报失败并跳过刷新，放宽到 10 分钟
@@ -2753,7 +2887,9 @@ function createAssistantMessage(regenText = "") {
     (data.agents || []).forEach((agent) => {
       foot.appendChild(makeBadge(agent.name, agent.status));
     });
-    foot.appendChild(chipButton("copy", "复制", () => copyText(markdown || "")));
+    foot.appendChild(
+      chipButton("copy", "复制", () => copyText(markdown || ""), copyAnswerLabel(markdown)),
+    );
 
     const usageText = formatUsage(data.usage, data.elapsed);
     if (usageText) {
@@ -2793,10 +2929,12 @@ function hideWelcome() {
 }
 
 function showWelcome() {
+  pauseThreadLive();
   els.messages.innerHTML = "";
   if (welcomeTemplate) {
     els.messages.appendChild(welcomeTemplate.cloneNode(true));
   }
+  resumeThreadLive();
 }
 
 function setConversationTitle(title) {
@@ -2882,8 +3020,6 @@ function renderHistoryItem(session) {
   const item = document.createElement("div");
   item.className = "history-item";
   item.dataset.id = session.session_id;
-  item.setAttribute("role", "button");
-  item.setAttribute("tabindex", "0");
   const isActive = session.session_id === state.sessionId;
   if (isActive) {
     item.classList.add("active");
@@ -2892,8 +3028,11 @@ function renderHistoryItem(session) {
   if (session.pinned && !session.archived) item.classList.add("pinned");
   if (session.archived) item.classList.add("archived");
 
+  // 打开动作落在标题按钮上：容器不再是 role=button，避免按钮套按钮的
+  // nested-interactive；事件冒泡到行上的 click 处理器统一打开会话
   const name = session.title || "新对话";
-  const title = document.createElement("span");
+  const title = document.createElement("button");
+  title.type = "button";
   title.className = "hi-title";
   title.textContent = name;
   item.appendChild(title);
@@ -2972,13 +3111,6 @@ function renderHistoryItem(session) {
   item.addEventListener("click", () =>
     openSession(session.session_id, { matchIndex: session.match_index }),
   );
-  item.addEventListener("keydown", (event) => {
-    if (event.target !== item) return;
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      openSession(session.session_id, { matchIndex: session.match_index });
-    }
-  });
   return item;
 }
 
@@ -3011,6 +3143,12 @@ function renderHistory() {
       }
     : null;
   els.history.innerHTML = "";
+  // 侧栏分组用 h3，补一个视觉隐藏的 h2 作为上级标题（DOM 中侧栏先于
+  // 主区 h1 出现，不能让分组标题悬空）
+  const navHeading = document.createElement("h2");
+  navHeading.className = "sr-only";
+  navHeading.textContent = "对话列表";
+  els.history.appendChild(navHeading);
 
   const appendArchivedHint = () => {
     if (state.showArchived || state.archivedMatches <= 0) return;
@@ -3040,6 +3178,7 @@ function renderHistory() {
     }
     els.history.appendChild(empty);
     appendArchivedHint();
+    announceHistoryListSummary();
     restoreHistoryFocus(focusInfo);
     return;
   }
@@ -3086,7 +3225,42 @@ function renderHistory() {
   }
   appendArchivedHint();
   restoreHistoryFocus(focusInfo);
+  announceHistoryListSummary();
   restoreRenameSnapshot(renameSnapshot);
+}
+
+function announceHistoryListSummary() {
+  // 会话列表本身含可交互按钮，不能当实时区；搜索结果数 / 空态由独立
+  // sr-only status 播报（与 #kbListStatus 同口径）。视图未对齐（搜索 /
+  // 归档切换请求在途）时不播报：否则会播「新查询词 + 旧结果」
+  if (!els.historyStatus) return;
+  const aligned =
+    (state.sessionsLoadedQuery === null ||
+      state.searchQuery === state.sessionsLoadedQuery) &&
+    (state.sessionsLoadedArchived === null ||
+      state.showArchived === state.sessionsLoadedArchived);
+  if (!aligned) return;
+  let text;
+  if (!state.sessions.length) {
+    if (state.showArchived) {
+      text = state.searchQuery ? "没有匹配的归档会话" : "还没有归档的会话";
+    } else {
+      text = state.searchQuery ? "没有匹配的对话" : "还没有历史对话";
+    }
+  } else {
+    const shown = state.sessions.length;
+    const total = Number(state.sessionTotal || shown);
+    if (state.searchQuery) {
+      text = `匹配 ${total} 条，已显示 ${shown} 条`;
+    } else if (state.showArchived) {
+      text = `归档会话共 ${total} 条，已显示 ${shown} 条`;
+    } else {
+      text = `共 ${total} 条会话，已显示 ${shown} 条`;
+    }
+  }
+  if (els.historyStatus.textContent !== text) {
+    els.historyStatus.textContent = text;
+  }
 }
 
 function restoreRenameSnapshot(snapshot) {
@@ -3119,8 +3293,11 @@ function restoreHistoryFocus(info) {
     if (item) {
       const target = info.action
         ? item.querySelector(`[data-action="${info.action}"]`)
-        : item;
-      (target || item).focus();
+        : item.querySelector(".hi-title") || item.querySelector("button");
+      if (target) {
+        target.focus();
+        return;
+      }
       return;
     }
   }
@@ -3133,7 +3310,10 @@ function restoreHistoryFocus(info) {
       Math.max(0, Number.isFinite(info.index) ? info.index : 0),
       items.length - 1,
     );
-    items[index].focus();
+    const target =
+      items[index].querySelector(".hi-title") ||
+      items[index].querySelector("button");
+    if (target) target.focus();
     return;
   }
   if (els.historySearch) els.historySearch.focus();
@@ -3172,6 +3352,39 @@ function focusAfterRowDelete(container, rowSelector, actionSelector, index, fall
   const button = target && target.querySelector(actionSelector);
   if (button) button.focus();
   else if (fallback) fallback.focus();
+}
+
+function focusAfterFormHidden(form, fallback) {
+  // 表单 hidden 后其中的焦点会被浏览器送回 body（保存路径在按钮被
+  // disabled 时就已经丢了）：仅在焦点确实落空时回补触发按钮，用户已把
+  // 焦点移到别处时不抢（与 focusAfterRowDelete 同口径）
+  if (!form || !form.hidden) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && !form.contains(active)) return;
+  if (fallback && !fallback.hidden && typeof fallback.focus === "function") {
+    fallback.focus();
+  }
+}
+
+function focusComposerIfLost() {
+  // 发送时示例 / 追问 / 重新生成按钮随 DOM 移除，焦点退回 body：只在
+  // 焦点确实落空时回补输入框；弹层打开时不抢焦点，preventScroll 保持
+  // 当前阅读位置
+  const active = document.activeElement;
+  if (isModalOpen() || (active && active !== document.body)) return;
+  if (els.input && typeof els.input.focus === "function") {
+    els.input.focus({ preventScroll: true });
+  }
+}
+
+function focusButtonIfBlurred(button) {
+  // 异步动作把触发按钮 disabled 后浏览器会丢焦点：动作结束后仅在焦点
+  // 确实落空时还给按钮，不抢用户已主动移走的焦点
+  if (!button || button.disabled || button.hidden) return;
+  if (typeof button.focus !== "function") return;
+  const active = document.activeElement;
+  if (active && active !== document.body) return;
+  button.focus();
 }
 
 async function togglePin(session) {
@@ -3611,6 +3824,8 @@ async function openSession(sessionId, options = {}) {
         ? state.renderedStart
         : null;
     const previousPartial = Boolean(previousRender && state.partialHistory);
+    // 整窗历史批量重建：关闭 role=log 播报，避免把全部历史当新内容朗读
+    pauseThreadLive();
     els.messages.innerHTML = "";
     state.partialHistory = false;
     // 大历史按窗口渲染：整段同步逐条 renderMarkdown + innerHTML 会冻结主线程
@@ -3714,6 +3929,7 @@ async function openSession(sessionId, options = {}) {
         const older = buildNodes(nextStart, renderStart);
         const anchor = earlierButton ? earlierButton.nextSibling : els.messages.firstChild;
         const before = els.scroll.scrollHeight;
+        pauseThreadLive();
         older.nodes.forEach((node) => els.messages.insertBefore(node, anchor));
         // 补入的内容把已有节点向下推：同步滚动量，保持当前阅读位置
         els.scroll.scrollTop += els.scroll.scrollHeight - before;
@@ -3732,6 +3948,7 @@ async function openSession(sessionId, options = {}) {
         // 补入更早的回答后只保留最后一轮（DOM 末尾）的「重新生成」：
         // 旧回答重新长出按钮，点击会按提问文本匹配删除服务端最新一轮
         trimRegenButtons();
+        resumeThreadLive();
       });
     }
 
@@ -3751,6 +3968,7 @@ async function openSession(sessionId, options = {}) {
         const hadFocus = document.activeElement === laterButton;
         const nextEnd = Math.min(totalMessages, renderEnd + HISTORY_RENDER_WINDOW);
         const newer = buildNodes(renderEnd, nextEnd);
+        pauseThreadLive();
         newer.nodes.forEach((node) => els.messages.insertBefore(node, laterButton));
         renderEnd = nextEnd;
         // 与「显示更早消息」同口径：窗口状态必须跟随 DOM，否则下一次
@@ -3768,6 +3986,7 @@ async function openSession(sessionId, options = {}) {
         }
         refreshEditButtons();
         trimRegenButtons();
+        resumeThreadLive();
       });
     }
 
@@ -3840,6 +4059,9 @@ async function openSession(sessionId, options = {}) {
       state.sessionLoadingId = null;
       // 加载期间 refreshEditButtons 被跳过，这里补回编辑入口
       refreshEditButtons();
+      // 批量重建结束（含异常 / 中止路径）恢复 role=log 播报；过期加载不恢复，
+      // 由接管的新加载在它自己的 finally 里恢复
+      resumeThreadLive();
     }
   }
 }
@@ -3852,6 +4074,10 @@ function startRenameSession(item, session, initialValue) {
   const input = document.createElement("input");
   input.className = "hi-input";
   input.maxLength = 60;
+  input.setAttribute(
+    "aria-label",
+    `重命名会话：${session.title || "新对话"}（回车保存，Esc 取消）`,
+  );
   input.value =
     initialValue === undefined ? session.title || "" : initialValue;
   titleEl.replaceWith(input);
@@ -3867,8 +4093,10 @@ function startRenameSession(item, session, initialValue) {
     if (settled) return;
     settled = true;
     if (input.isConnected) input.replaceWith(titleEl);
-    // 取消移除了当前焦点输入框：把焦点还给会话条目，键盘用户不丢位置
-    if (item.isConnected) item.focus();
+    // 取消移除了当前焦点输入框：把焦点还给会话标题按钮（行容器已不可聚焦），
+    // 键盘用户不丢位置
+    if (titleEl.isConnected) titleEl.focus();
+    else if (item.isConnected) item.querySelector("button")?.focus();
     if (state.historyRefreshPending) {
       state.historyRefreshPending = false;
       loadSessions();
@@ -3899,7 +4127,12 @@ function startRenameSession(item, session, initialValue) {
       const refreshed = els.history.querySelector(
         `.history-item[data-id="${CSS.escape(session.session_id)}"]`,
       );
-      if (refreshed) refreshed.focus();
+      if (refreshed) {
+        const focusTarget =
+          refreshed.querySelector(".hi-title") ||
+          refreshed.querySelector("button");
+        if (focusTarget) focusTarget.focus();
+      }
       if (state.sessionId === session.session_id) {
         const updated = state.sessions.find((s) => s.session_id === session.session_id);
         // PUT 响应里的 title 是权威值（空串 = 恢复自动标题，自动标题由
@@ -4061,7 +4294,12 @@ async function refreshSessionsAfterTurn() {
 
 async function sendMessage(text, options = {}) {
   const message = String(text || "").trim();
-  if (!message || state.busy) return;
+  if (!message) return;
+  if (state.busy) {
+    // 生成中按 Enter / 触发发送：不能静默吞掉，给出可播报的反馈
+    toast("请等待当前回复完成");
+    return;
+  }
   // 程序化合并的草稿（停止 / 中断回填）可绕过 textarea 的 maxlength：
   // 超限时必须在清空输入、渲染、请求之前拦下，否则服务端 422 后原文
   // 只剩在必然失败的「重试」节点里
@@ -4132,6 +4370,8 @@ async function sendMessage(text, options = {}) {
       els.messages.innerHTML = "";
       clearedRetiredThread = true;
     }
+    // 上一轮服务端拒绝（429/422/503）留下的持久错误块：新回合开始即清除
+    els.messages.querySelectorAll(".turn-error").forEach((node) => node.remove());
     hideWelcome();
     // 线程被清空时 DOM 里已没有可复用的用户气泡（重新生成走 echo:false），
     // 必须补渲染，否则新会话只剩一条没有对应提问的回答
@@ -4142,6 +4382,8 @@ async function sendMessage(text, options = {}) {
   }, true);
   // 生成期间不保留上一条消息的编辑入口（结束后由 refreshEditButtons 移动到新提问）
   els.messages.querySelectorAll(".user-edit").forEach((node) => node.remove());
+  // 被点击的示例 / 追问按钮已随 DOM 移除：焦点落空时回补输入框
+  focusComposerIfLost();
   // 按钮触发的发送（重新生成 / 追问 / 欢迎示例）不应丢掉正在输入的草稿
   if (draft.trim() === message) {
     els.input.value = "";
@@ -4221,9 +4463,11 @@ async function sendMessage(text, options = {}) {
     if (els.health.classList.contains("health warn")) {
       refreshHealth();
     } else {
-      els.health.className = terminal === "error" ? "health err" : "health ok";
       // 圆点变色同时更新文案：只改 class 会让顶栏在连接异常后仍显示「在线」
-      els.healthText.textContent = terminal === "error" ? "回答出错" : "在线";
+      setHealthState(
+        terminal === "error" ? "health err" : "health ok",
+        terminal === "error" ? "回答出错" : "在线",
+      );
       // 从「连接异常 / 服务未连接」恢复的连接成功：再让服务端健康校正 title
       if (terminal !== "error") refreshHealth();
     }
@@ -4269,7 +4513,14 @@ async function sendMessage(text, options = {}) {
         turnCleared = true;
         mutate(() => {
           if (turnUserNode) turnUserNode.remove();
-          assistant.root.remove();
+          // 保留持久的错误块：toast 2 秒即消失，限流 / 校验原因需要可回看、
+          // 可被 role=log 播报；下次发送或重建会话时清除
+          assistant.root.classList.add("turn-error");
+          assistant.trace.fail(error.message);
+          assistant.fail(error.message);
+          const foot = assistant.root.querySelector(".msg-foot");
+          // 提问气泡已删除：「重试」chip 走 echo:false 重发会留下有答无问
+          if (foot) foot.remove();
         });
         toast(error.message);
       } else {
@@ -4290,8 +4541,7 @@ async function sendMessage(text, options = {}) {
         assistant.trace.fail(reason);
         assistant.fail(reason);
       });
-      els.health.className = "health err";
-      els.healthText.textContent = "连接异常";
+      setHealthState("health err", "连接异常");
       // 流在 done / error 之前中断（代理超时 / 断网 / 后端重启）：服务端
       // 可能已完成原子落库，同样要与历史对账——否则用户点「重试」会在
       // 历史里留下两条相同问答
@@ -4331,16 +4581,18 @@ async function sendMessage(text, options = {}) {
     // 只保留最新一条回答的「重新生成」：旧按钮对应的已不是最后一轮，
     // 点击只会触发 mismatch，甚至在外层历史中插入重复问答
     trimRegenButtons();
-    // 弹层打开时只不抢焦点，会话列表与状态仍要刷新（新会话需出现在侧栏）
+    // 只有焦点无处可去（body / 输入区自身）时才把焦点还给输入框：焦点
+    // 停在消息里的链接、复制 / 重新生成 chip、侧栏会话行等可聚焦控件上
+    // 时不能抢，否则键盘 / 读屏用户会丢失当前位置（弹层打开时不抢）
     const active = document.activeElement;
-    const editing =
-      active &&
-      active !== els.input &&
-      (active.tagName === "INPUT" ||
-        active.tagName === "TEXTAREA" ||
-        active.tagName === "SELECT" ||
-        active.isContentEditable);
-    if (!isModalOpen() && !editing) els.input.focus();
+    const atComposer =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      active === els.sendBtn ||
+      active === els.stopBtn ||
+      (els.composer && els.composer.contains(active));
+    if (!isModalOpen() && atComposer) els.input.focus();
     await refreshSessionsAfterTurn();
     // refreshStatus 内部会在偏好编辑框存在时跳过渲染（编辑结束后补刷新）
     refreshStatus();
@@ -5024,6 +5276,7 @@ async function refreshStatus(options = {}) {
     // 丢弃过期响应：归档 / 切换用户后，旧请求可能晚到并覆盖新的归档计数
     if (requestId !== statusRequestId || userId !== state.userId) return;
     state.status = data;
+    state.statusLoading = false;
     // 展开视图只在面板可见时重拉：面板关闭期间每条消息都重新请求 200 条
     // 行程并重建两次列表纯属浪费；重新打开面板时 openMemorySheet 会再刷新
     const sheetOpen = els.memorySheet && !els.memorySheet.hidden;
@@ -5048,6 +5301,10 @@ async function refreshStatus(options = {}) {
       return;
     }
     state.status = null;
+    state.statusLoading = false;
+    // 首次加载失败在面板里只有一行静态文案：用 toast（role=status）
+    // 让读屏用户也能感知；静默刷新失败保持无声
+    if (!options.silentFailure) toast("数据概览加载失败");
   }
   updateUserCard();
   // 记忆面板里正在编辑的偏好输入框会随 renderOverview 重建被销毁：
@@ -5081,7 +5338,9 @@ function renderOverviewUnlessEditing() {
 function renderOverview() {
   const status = state.status;
   if (!status) {
-    els.overview.innerHTML = '<div class="empty">无法获取数据概览</div>';
+    els.overview.innerHTML = state.statusLoading
+      ? '<div class="empty">加载中…</div>'
+      : '<div class="empty">无法获取数据概览 <button type="button" class="ghost" data-status-retry>重试</button></div>';
     els.trips.innerHTML = "";
     els.destinations.innerHTML = "";
     els.upcoming.hidden = true;
@@ -5112,6 +5371,10 @@ function renderOverview() {
     updateArchivedToggle(Number(status.archived_count || 0));
     return;
   }
+
+  // 整块重建偏好 / 行程列表会销毁其中获得焦点的按钮：先记录位置，
+  // 重建完成后按同一行 / 同一动作回补（与 renderHistory 的记录恢复对称）
+  const overviewFocus = captureOverviewFocus();
 
   const preferences = Object.entries(status.preferences || {}).filter(([, value]) => {
     if (Array.isArray(value)) return value.length > 0;
@@ -5234,8 +5497,12 @@ function renderOverview() {
       if (tripIdText) state.tripLatest.set(tripIdText, trip);
       const row = document.createElement("div");
       row.className = "trip";
-      const route = document.createElement("div");
+      // 有对应会话时路线本身是「查看对话」按钮：容器保持普通 div，
+      // 避免 div[role=button] 内嵌编辑 / 日历 / 删除按钮的 nested-interactive
+      const tripClickable = Boolean(trip.session_id);
+      const route = document.createElement(tripClickable ? "button" : "div");
       route.className = "trip-route";
+      if (tripClickable) route.type = "button";
       const path = document.createElement("span");
       path.textContent = `${trip.origin || "—"} → ${trip.destination || "—"}`;
       const purpose = document.createElement("span");
@@ -5282,20 +5549,12 @@ function renderOverview() {
       if (trip.session_id) {
         row.classList.add("clickable");
         row.title = "查看对应对话";
-        row.setAttribute("role", "button");
-        row.tabIndex = 0;
         const openTrip = () => {
           closeMemorySheet();
           openSession(trip.session_id);
         };
+        // 路线按钮的原生激活（Enter / 空格 / 点击）冒泡到行上统一打开会话
         row.addEventListener("click", openTrip);
-        row.addEventListener("keydown", (event) => {
-          if (event.target !== row) return;
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            openTrip();
-          }
-        });
       }
 
       const actions = document.createElement("span");
@@ -5314,7 +5573,7 @@ function renderOverview() {
       const calendar = document.createElement("button");
       calendar.type = "button";
       calendar.title = "加入日历（.ics）";
-      calendar.setAttribute("aria-label", "加入日历");
+      calendar.setAttribute("aria-label", `加入日历 ${path.textContent}`);
       calendar.innerHTML = icon("calendar");
       calendar.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -5323,6 +5582,7 @@ function renderOverview() {
             state.userId,
           )}`,
           `aligo_${trip.trip_id}.ics`,
+          calendar,
         );
       });
 
@@ -5396,10 +5656,17 @@ function renderOverview() {
       // 日历、删除都会 404（删除提示成功后行又复活）。禁用按钮而不是
       // 让用户反复失败
       if (!tripIdText) {
+        const reason = "历史数据缺少行程编号，无法编辑 / 删除";
         for (const button of [edit, calendar, remove]) {
           button.disabled = true;
-          button.title = "历史数据缺少行程编号，无法编辑 / 删除";
+          button.title = reason;
         }
+        edit.setAttribute("aria-label", `编辑行程 ${path.textContent}（${reason}）`);
+        calendar.setAttribute(
+          "aria-label",
+          `加入日历 ${path.textContent}（${reason}）`,
+        );
+        remove.setAttribute("aria-label", `删除行程 ${path.textContent}（${reason}）`);
       }
       actions.append(edit, calendar, remove);
       row.appendChild(actions);
@@ -5526,6 +5793,57 @@ function renderOverview() {
   }
 
   renderUsageTrend(usage);
+  restoreOverviewFocus(overviewFocus);
+}
+
+function captureOverviewFocus() {
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  const inOverview = els.overview && els.overview.contains(active);
+  const inTrips = els.trips && els.trips.contains(active);
+  if (!inOverview && !inTrips) return null;
+  const row = active.closest ? active.closest(".pref-row, .trip") : null;
+  const button = active.closest ? active.closest("button") : null;
+  const action = (button && button.title) || active.title || "";
+  if (inOverview) {
+    return {
+      list: "overview",
+      prefType: row && row.dataset ? row.dataset.prefType || "" : "",
+      action,
+    };
+  }
+  const rows = Array.from(els.trips.querySelectorAll(".trip"));
+  return { list: "trips", index: row ? rows.indexOf(row) : -1, action };
+}
+
+function restoreOverviewFocus(info) {
+  if (!info) return;
+  // 只在焦点确实丢失时回补：异步刷新期间用户已把焦点移到别处时不抢
+  const active = document.activeElement;
+  if (active && active !== document.body) return;
+  let target = null;
+  if (info.list === "overview" && info.prefType) {
+    const row = Array.from(els.overview.querySelectorAll(".pref-row")).find(
+      (item) => item.dataset && item.dataset.prefType === info.prefType,
+    );
+    if (row) {
+      const buttons = Array.from(row.querySelectorAll("button"));
+      target = info.action
+        ? buttons.find((button) => button.title === info.action) || null
+        : buttons[0] || null;
+    }
+  } else if (info.list === "trips") {
+    const rows = Array.from(els.trips.querySelectorAll(".trip"));
+    const row = rows[Math.min(Math.max(0, info.index), rows.length - 1)];
+    if (row) {
+      const buttons = Array.from(row.querySelectorAll("button"));
+      target = info.action
+        ? buttons.find((button) => button.title === info.action) || null
+        : buttons[0] || null;
+    }
+  }
+  // 目标行已被删除 / 筛选掉时不做任何事：删除路径有 focusAfterRowDelete 兜底
+  if (target && typeof target.focus === "function") target.focus();
 }
 
 function renderUsageTrend(usage) {
@@ -5792,9 +6110,10 @@ function newPreferenceValue(type, text) {
 
 function resetPreferenceForm() {
   if (!els.prefForm) return;
-  els.prefForm.hidden = true;
+  setPrefFormOpen(false);
   els.prefForm.reset();
   els.prefType.value = "home_location";
+  focusAfterFormHidden(els.prefForm, els.addPrefBtn);
 }
 
 function prefFormDirty() {
@@ -5807,10 +6126,12 @@ async function addPreference(event) {
   const type = els.prefType.value;
   const text = els.prefValue.value.trim();
   if (!text) {
+    markFieldError(els.prefValue, "请输入偏好值");
     toast("请输入偏好值");
     return;
   }
   if (LIST_PREF_TYPES.has(type) && !newPreferenceValue(type, text).length) {
+    markFieldError(els.prefValue, "请输入至少一个偏好项（不能只有分隔符）");
     toast("请输入至少一个偏好项（不能只有分隔符）");
     return;
   }
@@ -5867,7 +6188,10 @@ async function addPreference(event) {
     toast(`偏好值过大（序列化后超过 ${PREFERENCE_VALUE_MAX_CHARS} 字符）`);
     return;
   }
+  const submitLabel = els.prefSubmit.textContent;
   els.prefSubmit.disabled = true;
+  els.prefSubmit.setAttribute("aria-busy", "true");
+  els.prefSubmit.textContent = "保存中…";
   els.prefCancel.disabled = true;
   try {
     const result = await getJSON(
@@ -5919,6 +6243,10 @@ async function addPreference(event) {
       toast(error.message);
     }
   } finally {
+    els.prefSubmit.removeAttribute("aria-busy");
+    if (els.prefSubmit.textContent === "保存中…") {
+      els.prefSubmit.textContent = submitLabel;
+    }
     els.prefSubmit.disabled = false;
     els.prefCancel.disabled = false;
   }
@@ -6105,6 +6433,7 @@ function startEditPreference(row, type, currentValue) {
     }
     const text = input.value.trim();
     if (!text) {
+      markFieldError(input, "偏好内容不能为空");
       toast("偏好内容不能为空");
       input.focus();
       return;
@@ -6113,12 +6442,14 @@ function startEditPreference(row, type, currentValue) {
     const value = preferenceOutputValue(currentValue, text);
     if (value === undefined) {
       settled = false;
+      markFieldError(input, "偏好格式无效：对象请用合法 JSON，数值列表请填写数字");
       toast("偏好格式无效：对象请用合法 JSON，数值列表请填写数字");
       input.focus();
       return;
     }
     if (Array.isArray(value) && !value.length) {
       settled = false;
+      markFieldError(input, "偏好内容不能为空");
       toast("偏好内容不能为空");
       input.focus();
       return;
@@ -6284,6 +6615,14 @@ async function deletePreference(type, label, row) {
   }
 }
 
+function setHealthState(className, text, title) {
+  els.health.className = className;
+  // 只有文案真的变化才写：#healthText 是 role=status，重复写相同文本
+  // 会让读屏在每次轮询时重复播报
+  if (els.healthText.textContent !== text) els.healthText.textContent = text;
+  if (title !== undefined) els.health.title = title;
+}
+
 async function refreshHealth() {
   const requestId = (healthRequestId += 1);
   const userId = state.userId;
@@ -6295,25 +6634,27 @@ async function refreshHealth() {
     if (data.status === "degraded" || breaker === "open" || breaker === "half_open") {
       // 熔断打开 / 半开（或技能缺失）时后端标记 degraded：顶栏不能显示
       // 「在线」把 503 降级状态掩盖过去
-      els.health.className = "health warn";
-      els.healthText.textContent = "降级";
-      els.health.title = `服务降级（熔断器 ${breaker}）· ${data.model || "模型"} · v${
-        data.version || ""
-      }`;
+      setHealthState(
+        "health warn",
+        "降级",
+        `服务降级（熔断器 ${breaker}）· ${data.model || "模型"} · v${
+          data.version || ""
+        }`,
+      );
     } else {
-      els.health.className = "health ok";
-      els.healthText.textContent = "在线";
-      els.health.title = `${data.model || "模型"} · ${
-        data.has_api_key ? "密钥已配置" : "未配置密钥"
-      } · v${data.version || ""}`;
+      setHealthState(
+        "health ok",
+        "在线",
+        `${data.model || "模型"} · ${
+          data.has_api_key ? "密钥已配置" : "未配置密钥"
+        } · v${data.version || ""}`,
+      );
     }
     if (data.model) els.modelChip.textContent = data.model;
   } catch {
     if (requestId !== healthRequestId || userId !== state.userId) return;
     state.health = null;
-    els.health.className = "health err";
-    els.healthText.textContent = "服务未连接";
-    els.health.title = "无法连接后端服务";
+    setHealthState("health err", "服务未连接", "无法连接后端服务");
   }
   updateUserCard();
 }
@@ -6642,6 +6983,8 @@ async function loadMoreKnowledgeDocuments() {
   }
   // 自增序号：翻页与刷新互相作废对方响应，避免第一页被追加两次
   const seq = ++kbListSeq;
+  // 焦点来源在禁用之前捕获：鼠标 Safari 点击不聚焦时自然不抢焦
+  const moreHadFocus = document.activeElement === els.kbMore;
   els.kbMore.disabled = true;
   try {
     const data = await getJSON(
@@ -6659,13 +7002,19 @@ async function loadMoreKnowledgeDocuments() {
     state.kbOffset += (data.items || []).length;
     renderKnowledgeDocuments(data.items || [], true);
     announceKbListSummary();
-    els.kbList.focus();
   } catch (error) {
     if (seq === kbListSeq && !state.kbSemanticMode) toast(error.message);
   } finally {
     els.kbMore.disabled = false;
     // 期间可能已开始语义检索：不要把属于关键词列表的分页按钮重新显示出来
-    if (seq === kbListSeq && !state.kbSemanticMode) updateKnowledgeMore();
+    if (seq === kbListSeq && !state.kbSemanticMode) {
+      updateKnowledgeMore();
+      // 键盘用户按在「加载更多」上：按钮仍可见就还给按钮（disabled 期间
+      // 焦点已丢），最后一页按钮隐藏则交给列表容器
+      if (moreHadFocus) {
+        (els.kbMore.hidden ? els.kbList : els.kbMore).focus();
+      }
+    }
   }
 }
 
@@ -6857,7 +7206,10 @@ function knowledgeRowActions(doc) {
 async function runSemanticSearch({ silent = false, silentFailure = false } = {}) {
   const query = silent ? state.kbSemanticQuery : els.kbSearch.value.trim();
   if (!query) {
-    if (!silent) toast("请输入搜索内容");
+    if (!silent) {
+      markFieldError(els.kbSearch, "请输入搜索内容");
+      toast("请输入搜索内容");
+    }
     return;
   }
   // 取消尚未触发的子串搜索刷新，并让已发出的列表请求作废
@@ -6876,6 +7228,12 @@ async function runSemanticSearch({ silent = false, silentFailure = false } = {})
   // 语义检索期间隐藏「加载更多」：它属于关键词列表，点击结果不应掺入语义视图
   els.kbMore.hidden = true;
   els.kbMore.disabled = true;
+  if (!silent && els.kbListStatus) {
+    // 进行中也进入 live region；静默收尾刷新不重复播报
+    if (els.kbListStatus.textContent !== "语义检索中…") {
+      els.kbListStatus.textContent = "语义检索中…";
+    }
+  }
   // 已渲染的列表先整体搬进 Fragment 暂存：检索失败（429 / 503 / 模型缺失）
   // 时放回，不能把用户正在看的列表换成一行错误文本（与关键词刷新
   // 「失败保留已渲染列表」同口径）
@@ -6920,11 +7278,14 @@ async function runSemanticSearch({ silent = false, silentFailure = false } = {})
       els.kbList.textContent = "";
       els.kbList.appendChild(stashed);
       updateKnowledgeMore();
+      // 错误已由 toast（role=status）播报：清掉「检索中」避免误导读屏
+      if (els.kbListStatus) els.kbListStatus.textContent = "";
       toast(error.message);
     } else {
       // 首次检索失败且没有已渲染内容：撤销预置的语义模式，显示错误文本
       if (!wasSemanticMode) state.kbSemanticMode = false;
       els.kbList.textContent = error.message;
+      if (els.kbListStatus) els.kbListStatus.textContent = "";
     }
   } finally {
     // 并发关键词刷新失败时列表保持「保留旧数据」不写 DOM，本次语义请求
@@ -6941,6 +7302,7 @@ async function runSemanticSearch({ silent = false, silentFailure = false } = {})
       els.kbSemantic.disabled = false;
       els.kbSemantic.textContent = "语义搜索";
       els.kbMore.disabled = false;
+      focusButtonIfBlurred(els.kbSemantic);
     }
   }
 }
@@ -7016,6 +7378,7 @@ async function runKbEval() {
     els.kbEval.disabled = false;
     els.kbEval.removeAttribute("aria-busy");
     els.kbEval.textContent = "检索评测";
+    focusButtonIfBlurred(els.kbEval);
   }
 }
 
@@ -7070,6 +7433,7 @@ async function runKbDuplicates() {
     els.kbDuplicates.disabled = false;
     els.kbDuplicates.removeAttribute("aria-busy");
     els.kbDuplicates.textContent = "查重复";
+    focusButtonIfBlurred(els.kbDuplicates);
   }
 }
 
@@ -7232,6 +7596,7 @@ async function runKbDedupe() {
     els.kbDedupe.disabled = false;
     els.kbDedupe.removeAttribute("aria-busy");
     els.kbDedupe.textContent = "清理重复";
+    focusButtonIfBlurred(els.kbDedupe);
   }
 }
 
@@ -7280,13 +7645,24 @@ function renderSemanticResults(query, results) {
   back.type = "button";
   back.className = "kb-more ghost";
   back.textContent = "返回全部片段";
-  back.addEventListener("click", () => {
+  back.addEventListener("click", async () => {
     exitKbSemanticMode();
     els.kbSearch.value = "";
     state.kbQuery = "";
-    refreshKnowledgeDocuments();
+    await refreshKnowledgeDocuments();
+    // 列表重建移除了本按钮：焦点已落 body，重建后交给列表容器
+    if (!els.memorySheet.hidden) els.kbList.focus();
   });
   els.kbList.appendChild(back);
+  // 语义结果数进入独立 live region（列表本身不是实时区）
+  if (els.kbListStatus) {
+    const summary = results.length
+      ? `语义检索「${query}」：${results.length} 条结果`
+      : `语义检索「${query}」没有相关内容。`;
+    if (els.kbListStatus.textContent !== summary) {
+      els.kbListStatus.textContent = summary;
+    }
+  }
 }
 
 async function removeKnowledgeDocument(doc) {
@@ -7562,6 +7938,7 @@ async function addKnowledgeDocument(event) {
   if (state.kbSaving) return;
   const content = els.kbContent.value.trim();
   if (!content) {
+    markFieldError(els.kbContent, "请输入知识内容");
     toast("请输入知识内容");
     return;
   }
@@ -7571,6 +7948,10 @@ async function addKnowledgeDocument(event) {
   // 保留下来的超长编辑草稿会被 resetKnowledgeForm 恢复成可编辑（>2000），
   // 作为新增提交时只得到服务端英文 422。这里按真实正文再拦一次
   if (!editingId && content.length > KB_ADD_MAX_CHARS) {
+    markFieldError(
+      els.kbContent,
+      `新增片段最多 ${KB_ADD_MAX_CHARS} 字（当前 ${content.length} 字），请拆分为多条后添加`,
+    );
     toast(
       `新增片段最多 ${KB_ADD_MAX_CHARS} 字（当前 ${content.length} 字），请拆分为多条后添加`,
     );
@@ -7674,6 +8055,7 @@ async function addKnowledgeDocument(event) {
       button.disabled = wasDisabled;
     });
     els.kbSubmit.textContent = state.kbEditingId ? "保存修改" : "添加片段";
+    focusButtonIfBlurred(els.kbSubmit);
   }
 }
 
@@ -7770,6 +8152,10 @@ async function importKnowledgeFile() {
   if (state.kbImporting) return;
   state.kbImporting = true;
   els.kbImport.disabled = true;
+  if (typeof els.kbImport.setAttribute === "function") {
+    els.kbImport.setAttribute("aria-busy", "true");
+  }
+  if (els.importStatus) els.importStatus.textContent = "正在导入知识片段…";
   let imported = 0;
   let skipped = 0;
   let invalidSkipped = 0;
@@ -7868,6 +8254,9 @@ async function importKnowledgeFile() {
       conflictSkipped += Number(result.skipped_conflict || 0);
       done += batch.length;
       els.kbImport.textContent = `导入中… ${done}/${documents.length}`;
+      if (els.importStatus) {
+        els.importStatus.textContent = `正在导入知识片段 ${done}/${documents.length}…`;
+      }
     }
     if (
       imported === 0 &&
@@ -7922,25 +8311,33 @@ async function importKnowledgeFile() {
   } finally {
     state.kbImporting = false;
     els.kbImport.disabled = false;
+    if (typeof els.kbImport.removeAttribute === "function") {
+      els.kbImport.removeAttribute("aria-busy");
+    }
     els.kbImport.textContent = "导入 JSON";
   }
 }
 
 const DOCTOR_MARKS = { ok: "✓", warn: "⚠", fail: "✗", skip: "—" };
+const DOCTOR_STATUS_WORDS = { ok: "正常", warn: "警告", fail: "失败", skip: "跳过" };
 
 async function runDoctorCheck() {
   els.runDoctor.disabled = true;
   els.runDoctor.textContent = "检查中…";
   els.doctorList.textContent = "正在检查…";
+  if (els.doctorStatus) els.doctorStatus.textContent = "正在检查…";
   try {
     const query = els.doctorNetwork.checked ? "?network=true" : "";
     const data = await getJSON(`/api/doctor${query}`);
     renderDoctorChecks(data.checks || []);
   } catch (error) {
     els.doctorList.textContent = `自检失败：${error.message}`;
+    // 列表已降级为 role=group：失败反馈必须进独立实时区才会被播报
+    if (els.doctorStatus) els.doctorStatus.textContent = `自检失败：${error.message}`;
   } finally {
     els.runDoctor.disabled = false;
     els.runDoctor.textContent = "运行自检";
+    focusButtonIfBlurred(els.runDoctor);
   }
 }
 
@@ -7952,14 +8349,25 @@ function renderDoctorChecks(checks) {
     const mark = document.createElement("span");
     mark.className = "doctor-status";
     mark.textContent = DOCTOR_MARKS[check.status] || "?";
+    mark.setAttribute("aria-hidden", "true");
+    const statusWord = document.createElement("span");
+    statusWord.className = "sr-only";
+    statusWord.textContent = DOCTOR_STATUS_WORDS[check.status] || check.status;
     const name = document.createElement("span");
     name.className = "doctor-name";
     name.textContent = check.name;
     const detail = document.createElement("span");
     detail.className = "doctor-detail";
     detail.textContent = check.detail;
-    row.append(mark, name, detail);
+    row.append(mark, statusWord, name, detail);
     els.doctorList.appendChild(row);
+  }
+  if (els.doctorStatus) {
+    const fails = checks.filter((check) => check.status === "fail").length;
+    const warns = checks.filter((check) => check.status === "warn").length;
+    let summary = `自检完成，共 ${checks.length} 项`;
+    if (fails || warns) summary += `，失败 ${fails} 项、警告 ${warns} 项`;
+    els.doctorStatus.textContent = summary;
   }
 }
 
@@ -8114,6 +8522,7 @@ async function saveUser() {
   const raw = els.userIdInput.value.trim();
   if (!raw) {
     // 空输入不再隐式落到 web_user：共享默认账号往往已有别人的数据
+    markFieldError(els.userIdInput, "请输入用户 ID（留空不会切换账号）");
     toast("请输入用户 ID（留空不会切换账号）");
     return;
   }
@@ -8121,10 +8530,15 @@ async function saveUser() {
   if (RESERVED_DEVICE_NAMES.has(value.toLowerCase())) {
     // 设备保留名（con / nul / com1…）满足字符规则但不被服务端接受：
     // 固定文案会让用户反复改大小写仍无法成功
+    markFieldError(
+      els.userIdInput,
+      "用户 ID 不能使用系统设备保留名（如 con / nul / com1），请换一个",
+    );
     toast("用户 ID 不能使用系统设备保留名（如 con / nul / com1），请换一个");
     return;
   }
   if (!isValidId(value)) {
+    markFieldError(els.userIdInput, "用户 ID 只能包含中文、字母、数字、下划线和短横线");
     toast("用户 ID 只能包含中文、字母、数字、下划线和短横线");
     return;
   }
@@ -8147,6 +8561,12 @@ async function saveUser() {
         return;
       }
     }
+    // 切换期间禁用按钮并给出可播报的进行中状态：确认框关闭后若用户
+    // 重开面板，仍能看到真实进度而不是再点一次
+    els.saveUser.disabled = true;
+    els.saveUser.setAttribute("aria-busy", "true");
+    els.saveUser.textContent = "切换中…";
+    toast(`正在切换到 ${value}…`);
     sessionLoadToken += 1;
     // 作废进行中的会话加载，并清掉 loading 标志：旧加载的 finally 会因
     // token 不匹配而跳过重置，否则之后一直提示「会话正在加载」
@@ -8184,7 +8604,7 @@ async function saveUser() {
     // 列表型偏好（酒店 / 航司）追加时以该缓存为「既有值」：不清理会把
     // 上一用户的品牌静默合并进新用户的保存请求
     preferenceLatest.clear();
-    els.tripForm.hidden = true;
+    setTripFormOpen(false);
     resetKnowledgeForm();
     resetPreferenceForm();
     state.tripsExpanded = false;
@@ -8209,6 +8629,7 @@ async function saveUser() {
     // 立即清空上一个用户的列表与面板：新用户的 /api/sessions、/api/status
     // 返回前旧行仍可点击，而删除 / 编辑按当前 user_id 执行，会误伤新用户的同名记录
     closeMemorySheet();
+    state.statusLoading = true;
     state.status = null;
     state.sessions = [];
     state.sessionTotal = 0;
@@ -8219,8 +8640,23 @@ async function saveUser() {
     state.sessionsLoadedArchived = null;
     els.history.innerHTML = "";
     renderOverview();
-    await loadSessions(state.searchQuery, { reset: true });
-    refreshStatus();
+    let sessionsLoaded;
+    try {
+      sessionsLoaded = await loadSessions(state.searchQuery, { reset: true });
+      refreshStatus();
+    } finally {
+      els.saveUser.disabled = false;
+      els.saveUser.removeAttribute("aria-busy");
+      els.saveUser.textContent = "保存并切换";
+    }
+    if (sessionsLoaded === false) {
+      // 切号本身已生效（userId 已写存储），但列表加载失败：不能谎称全部成功
+      toast(`已切换到 ${value}，但加载会话列表失败`);
+      return;
+    }
+  } else {
+    toast(`当前已是用户 ${value}，无需切换`);
+    return;
   }
   toast(
     userIdPersisted
@@ -8271,7 +8707,11 @@ function bindEvents() {
   });
 
   els.kbForm.addEventListener("submit", addKnowledgeDocument);
-  els.kbCancel.addEventListener("click", () => resetKnowledgeForm());
+  els.kbCancel.addEventListener("click", () => {
+    resetKnowledgeForm();
+    // 取消按钮随即 hidden，浏览器把焦点送回 body：交给仍可见的正文框
+    els.kbContent.focus();
+  });
   els.kbSemantic.addEventListener("click", () => runSemanticSearch());
   if (els.kbEval) els.kbEval.addEventListener("click", () => runKbEval());
   if (els.kbDuplicates) {
@@ -8427,37 +8867,42 @@ function bindEvents() {
     if (event.target === els.memorySheet && pressedOnMask) closeMemorySheet();
   });
   els.saveUser.addEventListener("click", saveUser);
-  els.exportData.addEventListener("click", () => {
+  els.exportData.addEventListener("click", (event) => {
     downloadFromApi(
       `/api/export?user_id=${encodeURIComponent(state.userId)}`,
       `aligo_${exportSafeName(state.userId)}.json`,
+      event.currentTarget,
     );
   });
-  els.exportDataMd.addEventListener("click", () => {
+  els.exportDataMd.addEventListener("click", (event) => {
     downloadFromApi(
       `/api/export?user_id=${encodeURIComponent(state.userId)}&format=md`,
       `aligo_${exportSafeName(state.userId)}.md`,
+      event.currentTarget,
     );
   });
-  els.exportDataKnowledge.addEventListener("click", () => {
+  els.exportDataKnowledge.addEventListener("click", (event) => {
     // 一体化备份：用户数据 + 全局知识库片段（与 CLI user-export
     // --with-knowledge 同一 JSON 形状，恢复走同一个「恢复备份」按钮）
     downloadFromApi(
       `/api/export?user_id=${encodeURIComponent(state.userId)}&with_knowledge=1`,
       `aligo_${exportSafeName(state.userId)}_with_knowledge.json`,
+      event.currentTarget,
     );
   });
-  els.exportSessions.addEventListener("click", () => {
+  els.exportSessions.addEventListener("click", (event) => {
     downloadFromApi(
       `/api/sessions/export?user_id=${encodeURIComponent(state.userId)}`,
       `aligo_sessions_${exportSafeName(state.userId)}.md`,
+      event.currentTarget,
     );
   });
-  els.exportSessionsHtml.addEventListener("click", () => {
+  els.exportSessionsHtml.addEventListener("click", (event) => {
     // 与 CLI sessions-export --html 同一渲染口径：单文件内嵌样式、可分享 / 打印
     downloadFromApi(
       `/api/sessions/export?user_id=${encodeURIComponent(state.userId)}&format=html`,
       `aligo_sessions_${exportSafeName(state.userId)}.html`,
+      event.currentTarget,
     );
   });
   if (els.importData && els.importDataFile) {
@@ -8511,14 +8956,18 @@ function bindEvents() {
     copyText(shareUrl(), "链接已复制");
   });
 
-  els.exportChat.addEventListener("click", triggerExport);
-  els.exportHtml.addEventListener("click", exportSessionHtml);
-  els.exportTrips.addEventListener("click", () => {
+  els.exportChat.addEventListener("click", (event) =>
+    triggerExport(event.currentTarget),
+  );
+  els.exportHtml.addEventListener("click", (event) =>
+    exportSessionHtml(event.currentTarget),
+  );
+  els.exportTrips.addEventListener("click", (event) => {
     // 与列表同口径：展开视图下的关键词 / 状态筛选随导出一起提交
     // （服务端 format=ics 支持 q / status），与 CSV / HTML 导出一致
-    exportTripsWithQuery("ics", "aligo_trips.ics");
+    exportTripsWithQuery("ics", "aligo_trips.ics", event.currentTarget);
   });
-  const exportTripsWithQuery = (format, filename) => {
+  const exportTripsWithQuery = (format, filename, trigger) => {
     // 与列表同口径：展开视图下的关键词与状态筛选随导出一起提交（服务端
     // 支持 q / status），否则筛选后的导出会包含被筛掉的全部行程
     const query = state.tripsExpanded ? state.tripsFilter.trim() : "";
@@ -8533,14 +8982,15 @@ function bindEvents() {
     downloadFromApi(
       `/api/trips/export?user_id=${encodeURIComponent(state.userId)}${suffix}${formatParam}`,
       filename,
+      trigger,
     );
   };
-  els.exportTripsCsv.addEventListener("click", () => {
-    exportTripsWithQuery("", "aligo_trips.csv");
+  els.exportTripsCsv.addEventListener("click", (event) => {
+    exportTripsWithQuery("", "aligo_trips.csv", event.currentTarget);
   });
-  els.exportTripsHtml.addEventListener("click", () => {
+  els.exportTripsHtml.addEventListener("click", (event) => {
     // 可打印 / 分享的报销台账（与 CLI trips-export --html 同一渲染口径）
-    exportTripsWithQuery("html", "aligo_trips.html");
+    exportTripsWithQuery("html", "aligo_trips.html", event.currentTarget);
   });
   if (els.tripsDedupe) {
     els.tripsDedupe.addEventListener("click", async () => {
@@ -8637,13 +9087,30 @@ function bindEvents() {
   if (els.kbExport) {
     els.kbExport.addEventListener("click", (event) => {
       event.preventDefault();
-      downloadFromApi("/api/knowledge/export", "aligo-knowledge.json");
+      downloadFromApi(
+        "/api/knowledge/export",
+        "aligo-knowledge.json",
+        event.currentTarget,
+      );
     });
   }
   els.addPrefBtn.addEventListener("click", () => {
-    els.prefForm.hidden = !els.prefForm.hidden;
-    if (!els.prefForm.hidden) els.prefValue.focus();
+    const open = els.prefForm.hidden;
+    setPrefFormOpen(open);
+    if (open) els.prefValue.focus();
   });
+  // 概览加载失败时的重试入口：委托在稳定容器上（innerHTML 重建不丢监听）
+  if (els.overview) {
+    els.overview.addEventListener("click", (event) => {
+      const target = event.target;
+      const button =
+        target && target.closest ? target.closest("[data-status-retry]") : null;
+      if (!button) return;
+      state.statusLoading = true;
+      if (!preferenceEditActive()) renderOverview();
+      refreshStatus();
+    });
+  }
   els.prefForm.addEventListener("submit", addPreference);
   els.prefCancel.addEventListener("click", resetPreferenceForm);
 
@@ -8696,7 +9163,7 @@ function bindEvents() {
   els.addTripBtn.addEventListener("click", () => {
     if (els.tripForm.hidden) {
       resetTripForm();
-      els.tripForm.hidden = false;
+      setTripFormOpen(true);
       els.tripDestination.focus();
     } else {
       // 编辑 / 草稿态再次点击「添加行程」等同关闭表单：与 startEditTrip /
@@ -8707,15 +9174,17 @@ function bindEvents() {
       ) {
         return;
       }
-      els.tripForm.hidden = true;
+      setTripFormOpen(false);
       resetTripForm();
+      focusAfterFormHidden(els.tripForm, els.addTripBtn);
     }
   });
   els.tripForm.addEventListener("submit", addTrip);
   if (els.tripCancel) {
     els.tripCancel.addEventListener("click", () => {
-      els.tripForm.hidden = true;
+      setTripFormOpen(false);
       resetTripForm();
+      focusAfterFormHidden(els.tripForm, els.addTripBtn);
     });
   }
 

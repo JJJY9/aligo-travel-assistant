@@ -174,8 +174,10 @@ function buildEnv(source) {
     querySelectorAll() {
       return [];
     },
-    createElement() {
-      return makeNode();
+    createElement(tag) {
+      const node = makeNode();
+      node.tagName = String(tag || "").toUpperCase();
+      return node;
     },
     createTextNode() {
       return makeNode();
@@ -257,6 +259,7 @@ function buildEnv(source) {
     `
     // 覆盖前保留原函数引用：个别场景需要验证真实的渲染 / 编辑入口逻辑
     globalThis.__origRenderUserNode = renderUserNode;
+    globalThis.__origRenderHistory = renderHistory;
     globalThis.__origRefreshEditButtons = refreshEditButtons;
     globalThis.__origMarkActiveHistory = markActiveHistory;
     globalThis.__origGetJSON = getJSON;
@@ -1806,7 +1809,7 @@ async function scenarioReplayError(source) {
       appendChild(node) { this.children.push(node); return node; },
       insertBefore(node) { this.children.push(node); return node; },
       querySelectorAll(sel) {
-        if (sel === ".msg.user") return this.children.filter((n) => n.role === "user" && !n.removed);
+        if (sel === ".msg.user") return this.children.filter((n) => n.role === "user" && n.removed !== true);
         return [];
       },
       querySelector() { return null; },
@@ -3165,12 +3168,29 @@ async function scenarioHttpError(source) {
           return { ok: true, status: 200, json: async () => ({ messages: [] }) };
         };
       `);
+      await run(`
+        els.messages.querySelectorAll = (sel) => {
+          if (sel === ".turn-error") {
+            return els.messages.children.filter(
+              (n) => n && n.classList && n.classList.contains("turn-error"),
+            );
+          }
+          return [];
+        };
+      `);
       await run(`sendMessage("你好")`);
       afterResend = run(`({
         users: els.messages.children.filter(
           (n) => n && n.__removedFlag === false,
         ).length,
         toasts: __toasts.slice(),
+        turnErrors: els.messages.children.filter(
+          (n) =>
+            n &&
+            n.classList &&
+            n.classList.contains("turn-error") &&
+            n.removed !== true,
+        ).length,
       })`);
     }
     return run(`({
@@ -3179,6 +3199,26 @@ async function scenarioHttpError(source) {
       healthClass: els.health.className,
       reconcileCalls: __reconcileCalls.slice(),
       input: els.input.value,
+      turnErrors: els.messages.children
+        .filter(
+          (n) =>
+            n &&
+            n.classList &&
+            n.classList.contains("turn-error") &&
+            n.removed !== true,
+        )
+        .map((n) => ({
+          bubble: (
+            n.children.find(
+              (c) => c && String(c.className || "").includes("bubble"),
+            ) || {}
+          ).innerHTML || "",
+          tracing: Boolean(
+            n.children.find(
+              (c) => c && c.classList && c.classList.contains("running"),
+            ),
+          ),
+        })),
       users: els.messages.children.filter(
         (n) => n && n.__removedFlag === false,
       ).length,
@@ -3190,6 +3230,112 @@ async function scenarioHttpError(source) {
     unavailable: await runScenario(503, "同一用户已有对话正在进行"),
     resendRateLimited: await runScenario(429, "请求过于频繁，请稍后再试", true),
   };
+}
+
+async function scenarioA11yRound(source) {
+  // Web 可访问性轮次回归：生成中回车反馈、空消息静默、表单隐藏后的
+  // 焦点回补、发送移除按钮后的输入框回补、侧栏标题层级与列表摘要
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const results = {};
+
+  results.busy = await run(`(async () => {
+    state.busy = true;
+    state.ready = true;
+    globalThis.__fetchCalls = 0;
+    __toasts.length = 0;
+    fetch = async () => { __fetchCalls += 1; return { ok: true, body: null }; };
+    els.input.value = "草稿";
+    await sendMessage("草稿");
+    return {
+      toasts: __toasts.slice(),
+      fetchCalls: __fetchCalls,
+      inputKept: els.input.value,
+    };
+  })()`);
+
+  results.empty = await run(`(async () => {
+    state.busy = false;
+    __toasts.length = 0;
+    __fetchCalls = 0;
+    await sendMessage("");
+    return { toasts: __toasts.slice(), fetchCalls: __fetchCalls };
+  })()`);
+
+  results.formFocus = run(`(() => {
+    const log = [];
+    const inner = { focus() { log.push("inner"); } };
+    const fallback = { hidden: false, focus() { log.push("fallback"); } };
+    const form = { hidden: true, contains(node) { return node === inner; } };
+    const out = {};
+    document.activeElement = inner;
+    focusAfterFormHidden(form, fallback);
+    out.inside = log.slice();
+    log.length = 0;
+    document.activeElement = document.body;
+    focusAfterFormHidden(form, fallback);
+    out.body = log.slice();
+    log.length = 0;
+    const other = { focus() { log.push("other"); } };
+    document.activeElement = other;
+    focusAfterFormHidden(form, fallback);
+    out.other = log.slice();
+    document.activeElement = null;
+    return out;
+  })()`);
+
+  results.composerFocus = run(`(() => {
+    const log = [];
+    els.input.focus = (opts) => { log.push(opts || {}); };
+    els.shortcutOverlay.hidden = true;
+    els.memorySheet.hidden = true;
+    const out = {};
+    document.activeElement = document.body;
+    focusComposerIfLost();
+    out.body = log.length;
+    log.length = 0;
+    document.activeElement = { tagName: "BUTTON" };
+    focusComposerIfLost();
+    out.button = log.length;
+    log.length = 0;
+    els.shortcutOverlay.hidden = false;
+    document.activeElement = document.body;
+    focusComposerIfLost();
+    out.modal = log.length;
+    els.shortcutOverlay.hidden = true;
+    document.activeElement = null;
+    return out;
+  })()`);
+
+  results.historyHeading = run(`(() => {
+    state.sessions = [
+      { session_id: "s1", updated_at: "", pinned: false },
+      { session_id: "s2", updated_at: "", pinned: true },
+    ];
+    state.showArchived = false;
+    state.searchQuery = "";
+    state.sessionsLoadedQuery = "";
+    state.sessionsLoadedArchived = false;
+    state.sessionTotal = 2;
+    state.archivedMatches = 0;
+    els.history = document.createElement("div");
+    els.historyStatus = { textContent: "" };
+    renderHistory = __origRenderHistory;
+    renderHistory();
+    const first = els.history.children[0];
+    const groups = els.history.children.filter(
+      (n) => n && String(n.className || "").includes("history-group"),
+    );
+    return {
+      tag: first && first.tagName,
+      srOnly: Boolean(first && String(first.className || "").includes("sr-only")),
+      text: first && first.textContent,
+      groupHeadings: groups.map((g) => g.children[0] && g.children[0].tagName),
+      status: els.historyStatus.textContent,
+    };
+  })()`);
+
+  return results;
 }
 
 async function scenarioInitStale(source) {
@@ -4935,10 +5081,17 @@ async function scenarioWebappRound(source) {
   results.focus = run(`
     (() => {
       globalThis.__focusLog = [];
-      const mk = (name) => ({
-        focus() { __focusLog.push(name); },
-        querySelector() { return null; },
-      });
+      const mk = (name) => {
+        const inner = {
+          focus() { __focusLog.push(name); },
+        };
+        return {
+          focus() { __focusLog.push(name); },
+          querySelector(sel) {
+            return sel === ".hi-title" || sel === "button" ? inner : null;
+          },
+        };
+      };
       els.history = {
         querySelector() { return null; },
         querySelectorAll(sel) {
@@ -7170,6 +7323,8 @@ async function main() {
     payload = await scenarioStorageLabels(source);
   } else if (scenario === "healthRefresh") {
     payload = await scenarioHealthRefresh(source);
+  } else if (scenario === "a11yRound") {
+    payload = await scenarioA11yRound(source);
   } else if (scenario === "webappRound") {
     payload = await scenarioWebappRound(source);
   } else if (scenario === "stopReconcileParked") {

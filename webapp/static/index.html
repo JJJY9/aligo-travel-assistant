@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/style.css?v=1.6.0" />
 </head>
 <body>
+  <a class="skip-link" href="#input">跳到输入框</a>
   <svg class="sprite" aria-hidden="true">
     <symbol id="i-route" viewBox="0 0 24 24">
       <path d="M5 18C9 18 8 7 12 7s3 11 7 11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-dasharray="2.5 3"/>
@@ -134,6 +135,7 @@
       </button>
 
       <nav class="history" id="history" aria-label="历史对话"></nav>
+      <div class="sr-only" id="historyStatus" role="status" aria-live="polite"></div>
 
       <button class="archived-toggle" id="archivedToggle" type="button" hidden aria-pressed="false">
         <svg class="icon"><use href="#i-archive"></use></svg>
@@ -174,7 +176,7 @@
           <button class="icon-btn" id="exportHtml" type="button" title="导出对话（HTML）" aria-label="导出对话 HTML" hidden>
             <svg class="icon"><use href="#i-doc"></use></svg>
           </button>
-          <span class="health" id="health" title="服务状态"><i></i><span id="healthText">连接中</span></span>
+          <span class="health" id="health" title="服务状态"><i aria-hidden="true"></i><span id="healthText" role="status">连接中</span></span>
           <button class="icon-btn" id="themeToggle" type="button" title="切换主题" aria-label="切换主题" aria-pressed="false">
             <svg class="icon"><use href="#i-moon"></use></svg>
           </button>
@@ -270,6 +272,8 @@
         />
       </div>
 
+      <div class="sr-only" id="importStatus" role="status" aria-live="polite"></div>
+
       <section class="sheet-section">
         <h3>存储后端</h3>
         <div class="chips" id="storageChips"></div>
@@ -350,10 +354,11 @@
             检查 LLM 连通性
           </label>
         </div>
-        <div class="doctor-list" id="doctorList" role="status" aria-live="polite">尚未运行</div>
+        <div class="doctor-list" id="doctorList" role="group" tabindex="-1" aria-label="自检结果">尚未运行</div>
+        <div class="sr-only" id="doctorStatus" role="status" aria-live="polite"></div>
       </section>
       <section class="sheet-section">
-        <h3 aria-label="偏好">偏好 <button class="trip-export" id="addPrefBtn" type="button">添加偏好</button></h3>
+        <h3 aria-label="偏好">偏好 <button class="trip-export" id="addPrefBtn" type="button" aria-controls="prefForm" aria-expanded="false">添加偏好</button></h3>
         <form class="trip-form" id="prefForm" hidden>
           <div class="trip-form-row">
             <select id="prefType" aria-label="偏好类型">
@@ -373,7 +378,7 @@
         <div class="pref-list" id="overview">加载中…</div>
       </section>
       <section class="sheet-section">
-        <h3 aria-label="最近行程">最近行程 <button class="trip-export" id="expandTrips" type="button" hidden>查看全部</button><button class="trip-export" id="addTripBtn" type="button">添加行程</button><button class="trip-export" id="exportTrips" type="button" hidden>导出全部日历</button><button class="trip-export" id="exportTripsCsv" type="button" hidden>导出 CSV</button><button class="trip-export" id="exportTripsHtml" type="button" hidden>导出台账 HTML</button><button class="trip-export" id="tripsDedupe" type="button" hidden>清理重复</button><button class="trip-export" id="tripImport" type="button">导入行程</button><input id="tripImportFile" type="file" accept=".csv,.ics,text/csv,text/calendar" hidden /></h3>
+        <h3 aria-label="最近行程">最近行程 <button class="trip-export" id="expandTrips" type="button" hidden>查看全部</button><button class="trip-export" id="addTripBtn" type="button" aria-controls="tripForm" aria-expanded="false">添加行程</button><button class="trip-export" id="exportTrips" type="button" hidden>导出全部日历</button><button class="trip-export" id="exportTripsCsv" type="button" hidden>导出 CSV</button><button class="trip-export" id="exportTripsHtml" type="button" hidden>导出台账 HTML</button><button class="trip-export" id="tripsDedupe" type="button" hidden>清理重复</button><button class="trip-export" id="tripImport" type="button">导入行程</button><input id="tripImportFile" type="file" accept=".csv,.ics,text/csv,text/calendar" hidden /></h3>
         <form class="trip-form" id="tripForm" hidden>
           <div class="trip-form-row">
             <input id="tripOrigin" maxlength="100" placeholder="出发地（可选）" aria-label="出发地" />
