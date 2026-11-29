@@ -58,6 +58,21 @@ def _strip_trailing_commas(text: str) -> str:
     return "".join(out)
 
 
+def _starts_json_object(text: str, index: int) -> bool:
+    """``text[index]`` 处的 ``{`` 是否可能是 JSON 对象的开头。
+
+    合法 JSON 对象的第一个非空白 token 只可能是键起始的双引号 ``"``、单引号
+    ``'``（仓库明确容错的单引号 JSON）或空对象的结束符 ``}``。散文里未配平
+    的 ``{``（后面紧跟中文 / 另一个 ``{`` 等）不是对象开头：据此跳过它，避免
+    把其后的真实结果对象一并吞进同一个片段。
+    """
+    i = index + 1
+    length = len(text)
+    while i < length and text[i] in " \t\r\n":
+        i += 1
+    return i < length and text[i] in ('"', "'", "}")
+
+
 def _top_level_object_starts(text: str):
     """产出文本中处于「顶层」的 ``{`` 位置（不在任何未闭合的 {}/[] 内）。
 
@@ -81,6 +96,10 @@ def _top_level_object_starts(text: str):
         if char == '"':
             in_string = True
         elif char == "{":
+            if depth == 0 and not _starts_json_object(text, index):
+                # 散文里未配平的 ``{``（后面不是对象开头）：忽略、不计深度，
+                # 让其后真正的结果对象照常作为顶层候选产出，而不是被它吞掉
+                continue
             if depth == 0:
                 yield index
             depth += 1
@@ -112,7 +131,9 @@ def extract_first_json_object(text: str) -> dict:
     for index in _top_level_object_starts(text):
         try:
             value, _ = decoder.raw_decode(text, index)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # RecursionError：深层嵌套输入（约 3000 层）从 C 扫描器逃出，
+            # 不捕获会绕过「解析失败 → 抛 ValueError」的契约
             continue
         if isinstance(value, dict):
             return value
@@ -136,7 +157,7 @@ def iter_json_objects(text: str):
             return
         try:
             value, end = decoder.raw_decode(text, index)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             index += 1
             continue
         if isinstance(value, dict):
@@ -193,16 +214,24 @@ def _repair_object_fragment(fragment: str) -> "dict | None":
     no_commas = _strip_trailing_commas(fragment)
     escaped = _escape_control_chars_in_strings(fragment)
     combined = _escape_control_chars_in_strings(no_commas)
+    # 单引号串里的 `,]` / `,}` 是**内容**：先把单引号归一成双引号，再做
+    # 尾逗号 / 控制字符修复，避免 _strip_trailing_commas 把单引号值里的
+    # `,]` 当尾逗号删掉、静默篡改内容（数组侧 _repair_array_fragment 已是
+    # 双定界符口径，对象侧此前只有「先删尾逗号、后修单引号」这条失真路径）。
+    single_fixed = _escape_control_chars_in_strings(
+        _strip_trailing_commas(_repair_single_quotes(fragment))
+    )
     candidates = [
         no_commas,
         escaped,
         combined,
+        single_fixed,
         _repair_single_quotes(combined),
     ]
     for candidate in candidates:
         try:
             value, end = decoder.raw_decode(candidate, 0)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
         if isinstance(value, dict) and not candidate[end:].strip():
             return value
@@ -288,7 +317,7 @@ def _iter_object_spans(text: str):
         if end is not None:
             try:
                 parsed, _ = decoder.raw_decode(fragment, 0)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, dict):
                 value = parsed
@@ -298,9 +327,17 @@ def _iter_object_spans(text: str):
             yield index, value, end, False
             index = end if end is not None else index + 1
             continue
-        yield index, None, end, _looks_like_result_object(
-            fragment, unclosed=end is None
-        )
+        looks_like = _looks_like_result_object(fragment, unclosed=end is None)
+        if not _starts_json_object(text, index):
+            # 散文里未配平的 ``{``（后面紧跟中文 / 另一个 ``{`` 等）：不是
+            # 结果对象开头。仍产出这个片段（供下游按位置判断「叙述式尾注」等
+            # 标签），但继续扫描其后的真实结果，而不是把后面一并吞进本片段、
+            # 让完整结果再也产出不了。被截断的真实结果对象首个 token 必是
+            # 键起始的引号（或空对象 ``}``），不会走到这里，截断语义不变。
+            yield index, None, end, looks_like
+            index += 1
+            continue
+        yield index, None, end, looks_like
         index = end if end is not None else len(text)
 
 
@@ -431,11 +468,11 @@ def decode_json_array_at(text: str, index: int):
     技能脚本里的裸数组输出（尾逗号 / 单引号）共用这一实现，避免各写一份
     「全局 replace」把字符串内容改掉。
     """
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
     try:
         value, end = decoder.raw_decode(text, index)
         return value, end
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         pass
     depth = 0
     quote = ""
@@ -464,8 +501,8 @@ def decode_json_array_at(text: str, index: int):
         return None, None
     repaired = _repair_array_fragment(text[index:end])
     try:
-        return json.loads(repaired), end
-    except json.JSONDecodeError:
+        return json.loads(repaired, parse_constant=reject_json_constant), end
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None, None
 
 
@@ -474,17 +511,18 @@ def json_array_start(text: str) -> "int | None":
 
     说明文字里的 ``[注]`` / ``[1]`` 等无法整体解析为 JSON 的方括号会被跳过，
     调用方必须用本函数返回的下标定位载荷（用 ``text.find("[")`` 会指到前言
-    里的方括号，让合法数组被误判解析失败）。
+    里的方括号，让合法数组被误判解析失败）。解析复用
+    :func:`decode_json_array_at`：尾逗号 / 单引号定界这类小瑕疵也会被修复，
+    避免「带尾逗号的合法顶层数组」被漏判、绕过 plan-trip 的数组守卫。
     """
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
     first_object = text.find("{")
     index = text.find("[")
     while index != -1:
         if first_object != -1 and first_object < index:
             return None
-        try:
-            value, end = decoder.raw_decode(text, index)
-        except json.JSONDecodeError:
+        value, end = decode_json_array_at(text, index)
+        if value is None or end is None:
             index = text.find("[", index + 1)
             continue
         if not isinstance(value, list):
@@ -497,7 +535,7 @@ def json_array_start(text: str) -> "int | None":
         while probe != -1:
             try:
                 nested, _ = decoder.raw_decode(rest, probe)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 probe = rest.find("{", probe + 1)
                 continue
             if isinstance(nested, dict):
@@ -521,7 +559,7 @@ def first_json_array_with_keys(
     :func:`starts_with_json_array` 会因前言小数组返回 False，对象扫描也
     找不到 ``preferences`` 键，合法载荷会被整段丢弃。
     """
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
     index = 0
     while True:
         index = text.find("[", index)
@@ -531,7 +569,7 @@ def first_json_array_with_keys(
         if end is not None:
             try:
                 value, _ = decoder.raw_decode(text[index:end], 0)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 value = None
             if isinstance(value, list) and any(
                 isinstance(item, dict) and any(key in item for key in keys)
@@ -756,7 +794,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
     # 尝试1: 直接解析
     try:
         return json.loads(json_str, parse_constant=reject_json_constant)
-    except (json.JSONDecodeError, ValueError) as e:
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
         # ValueError：NaN / Infinity 被 reject_json_constant 拒绝。不能逃出
         # 函数——否则后面的修复策略与 fallback 全部不可达
         last_error = e
@@ -779,7 +817,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         )
         logger.info("JSON parsed successfully after removing control characters")
         return result
-    except (json.JSONDecodeError, ValueError) as e:
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
         last_error = e
         logger.warning(f"JSON parse failed after cleaning: {e}")
 
@@ -794,7 +832,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         )
         logger.info("JSON parsed successfully after fixing quotes")
         return result
-    except (json.JSONDecodeError, ValueError) as e:
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
         last_error = e
         logger.warning(f"JSON parse failed after fixing quotes: {e}")
 
@@ -807,7 +845,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         )
         logger.info("JSON parsed successfully after removing trailing commas")
         return result
-    except (json.JSONDecodeError, ValueError) as e:
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
         last_error = e
         logger.warning(f"JSON parse failed after removing trailing commas: {e}")
 
@@ -855,7 +893,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         )
         logger.info("JSON parsed successfully after smart escaping")
         return result
-    except (json.JSONDecodeError, ValueError) as e:
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
         last_error = e
         logger.warning(f"JSON parse failed after smart escaping: {e}")
 
@@ -883,6 +921,26 @@ def robust_json_parse(text: str, fallback=None) -> dict:
     except ValueError as e:
         last_error = e
         logger.warning(f"First-object extraction failed: {e}")
+
+    # 尝试8: 首个对象带尾逗号 / 裸控制字符，且其后还跟着含花括号的尾注
+    # 时，尝试1-7 都对「首个 { 到末个 }」整段（连尾注一起）做单一修复而
+    # 失败。这里只对从首个 ``{`` 起、按括号配平截出的首个完整对象做**组合**
+    # 修复（_repair_object_fragment 叠加尾逗号 / 控制字符 / 单引号修复）。
+    # 仅在前 7 步全部失败时触发，不改变任何已成功的输入；对象被截断时
+    # span_end 为 None，保持原有截断语义、不兜底。
+    try:
+        if start_idx != -1:
+            span_end = _object_span_end(text, start_idx, "{", "}")
+            if span_end is not None:
+                repaired = _repair_object_fragment(text[start_idx:span_end])
+                if isinstance(repaired, dict):
+                    logger.info(
+                        "JSON parsed successfully after repairing the first "
+                        "object span"
+                    )
+                    return repaired
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
+        last_error = e
 
     # 所有尝试都失败
     logger.error(

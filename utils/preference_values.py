@@ -8,6 +8,13 @@ from typing import Any
 # 该偏好在面板 / CLI 永远无法编辑，还会持续撑大每轮意图 prompt。
 PREFERENCE_VALUE_MAX_CHARS = 10000
 
+# 偏好值允许的最大嵌套深度：与 Web PUT /api/preferences 的 _text_write_problem、
+# CLI 偏好编辑 _pref_value_problem、备份恢复 _bad_text_in_value 同为 16 层。
+# 写入侧漏配深度守卫会让 17~49 层嵌套的偏好变成一个「对话可写、导出后导入被
+# 整条跳过、面板 / CLI 也无法编辑」的僵尸值（导出 sanitize_json 上限 50 层
+# 会原样保留，恢复端却按 16 层拒绝）。
+PREFERENCE_MAX_DEPTH = 16
+
 # 旧版字典格式偏好里的说明性键：模型附带 note/message 等时不能被当成
 # 偏好类型落库 / 回显 / 进入后续批次上下文（三处消费口径必须一致）
 EXPLANATORY_PREF_KEYS = frozenset(
@@ -258,13 +265,33 @@ def preference_prompt_lines(
     return lines
 
 
+def _preference_depth_problem(value: Any, depth: int = 0) -> str | None:
+    """偏好值嵌套超深时返回问题描述（与面板 / CLI / 导入同口径的 16 层）。"""
+    if depth > PREFERENCE_MAX_DEPTH:
+        return f"偏好值嵌套过深（超过 {PREFERENCE_MAX_DEPTH} 层）"
+    if isinstance(value, list):
+        for item in value:
+            problem = _preference_depth_problem(item, depth + 1)
+            if problem is not None:
+                return problem
+    elif isinstance(value, dict):
+        for item in value.values():
+            problem = _preference_depth_problem(item, depth + 1)
+            if problem is not None:
+                return problem
+    return None
+
+
 def preference_value_problem(value: Any) -> str | None:
-    """偏好值能否落库：必须可 JSON 序列化且序列化后不超过上限。
+    """偏好值能否落库：必须可 JSON 序列化、不超深度上限且序列化后不超长度。
 
     返回问题描述（给日志 / 错误用），可落库时返回 None。上限与 Web PUT、
     CLI 偏好编辑、备份恢复同一口径——模型写入绕过上限后，该偏好会变成
     面板 / CLI 永远无法编辑的「僵尸值」，还会持续撑大每轮意图 prompt。
     """
+    depth_problem = _preference_depth_problem(value)
+    if depth_problem is not None:
+        return depth_problem
     try:
         # 与前端 JSON.stringify 同一紧凑分隔符口径：默认的 ", " / ": "
         # 会让前端按 10000 放行的边界值在服务端被多算空格而 422

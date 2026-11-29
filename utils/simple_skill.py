@@ -24,6 +24,7 @@ from utils.json_parser import (
     extract_json_from_async_response,
     iter_json_object_spans_with_repair,
     repair_json_object_fragment,
+    robust_json_parse,
 )
 from utils.json_safe import sanitize_json
 from utils.llm_resilience import (
@@ -263,7 +264,16 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
         # 尾逗号 / 字符串内裸换行 / 单引号的正式信封不能漏给用户，也不能
         # 因为前面恰好回显了模板占位就把随后的正式结果吞掉
         for start, candidate in dirty:
-            _record(start, candidate, repair_json_object_fragment(candidate))
+            data = repair_json_object_fragment(candidate)
+            if data is None:
+                # 尾逗号 / 单引号修复覆盖不到无引号键（JSON5）信封：退回
+                # robust_json_parse 的 json5 分支（能解无引号键，仍拒绝
+                # NaN/Infinity）。json5 不可用或仍失败时抛 ValueError，行为不变。
+                try:
+                    data = robust_json_parse(candidate, fallback=None)
+                except (ValueError, RecursionError):
+                    data = None
+            _record(start, candidate, data)
         matched.sort(key=lambda item: item[0])
 
     if not matched:

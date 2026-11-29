@@ -393,6 +393,94 @@ def test_robust_json_parse_nan_uses_fallback_and_recovers():
     print("✓ NaN 走 fallback 且可恢复后续对象")
 
 
+def test_repairable_first_object_with_tail_brace():
+    """首个对象带尾逗号/裸换行且其后有含花括号的说明时仍能组合修复。"""
+    assert robust_json_parse('{"a": 1,}\n说明 {备注}') == {"a": 1}
+    assert robust_json_parse('{"summary": "l1\nl2",}') == {"summary": "l1\nl2"}
+    assert robust_first_json_object('前缀 {"a": 1,} 后缀 {备注}') == {"a": 1}
+    # 对象被截断时仍抛错、不兜底
+    with pytest.raises(ValueError):
+        robust_json_parse('{"a": 1, "b": {"c": 2}')
+    print("✓ 可组合修复：尾逗号/裸换行 + 尾注花括号")
+
+
+def test_single_quote_repair_preserves_value_contents():
+    """单引号值里的 `,]` / `,}` 是内容，不能被当作尾逗号删掉。"""
+    from utils.json_parser import repair_json_object_fragment
+
+    assert repair_json_object_fragment("{'items': 'see [a,] b'}") == {
+        "items": "see [a,] b"
+    }
+    assert repair_json_object_fragment("{'summary': 'quote {a,} end'}") == {
+        "summary": "quote {a,} end"
+    }
+    # 单引号值里的裸换行能修复而非丢弃
+    assert repair_json_object_fragment("{'a': 'l1\nl2'}") == {"a": "l1\nl2"}
+    # 双引号值不受影响
+    assert repair_json_object_fragment('{"note": "use [1,] here"}') == {
+        "note": "use [1,] here"
+    }
+    print("✓ 单引号修复保真：`,]`/`,}` 不被当作尾逗号")
+
+
+def test_unclosed_prose_brace_does_not_swallow_result():
+    """散文里未配平的 `{` 不吞掉其后的完整结果对象；截断语义不变。"""
+    from utils.json_parser import (
+        iter_json_object_spans_with_repair,
+        iter_json_objects_with_repair,
+    )
+
+    text = '说明：请提供 {出发地\n{"destination": "北京", "start_date": "2026-02-27"}'
+    expected = {"destination": "北京", "start_date": "2026-02-27"}
+    assert extract_first_json_object(text) == expected
+    assert any(v == expected for _s, v, _e, _l in iter_json_object_spans_with_repair(text))
+    # 被截断的外层真实对象（首个 token 是双引号键）仍判截断、不提拔内层片段
+    truncated = '{"preferences": [{"type": "x", "value": "y"}], "has_pref'
+    assert list(iter_json_objects_with_repair(truncated)) == []
+    spans = list(iter_json_object_spans_with_repair(truncated))
+    assert spans and spans[0][1] is None and spans[0][3] is True
+    print("✓ 散文未闭合 `{` 不吞掉后续结果、截断守卫不变")
+
+
+def test_json_array_start_repairs_trailing_comma():
+    """带尾逗号的合法顶层数组也要被识别（否则数组守卫被绕过）。"""
+    from utils.json_parser import json_array_start, starts_with_json_array
+
+    assert starts_with_json_array('[{"a": 1},]') is True
+    assert json_array_start('[{"a": 1}, {"a": 2},]') == 0
+    # 既有负例不回归
+    assert starts_with_json_array('[注] 不是 JSON') is False
+    assert starts_with_json_array('示例 {"a": 1} 然后 [1, 2]') is False
+    print("✓ 带尾逗号的顶层数组被识别、既有负例不回归")
+
+
+def test_deep_nesting_does_not_escape_as_recursion_error():
+    """约 3000 层嵌套走 fallback/ValueError，而不是 RecursionError 逃逸。"""
+    from utils.json_parser import (
+        decode_json_array_at,
+        iter_json_objects_with_repair,
+        json_array_start,
+    )
+
+    deep = '{"a":' + "[" * 3000 + "]" * 3000 + "}"
+    assert robust_json_parse(deep, fallback={"ok": 1}) == {"ok": 1}
+    with pytest.raises(ValueError):
+        extract_first_json_object(deep)
+    assert list(iter_json_objects_with_repair(deep)) == []
+    assert decode_json_array_at("[" * 3000, 0) == (None, None)
+    assert json_array_start("[" * 3000) is None
+    print("✓ 深层嵌套不逃逸 RecursionError")
+
+
+def test_array_decode_rejects_nan_like_object_path():
+    """decode_json_array_at 与对象扫描同口径拒绝 NaN/Infinity。"""
+    from utils.json_parser import decode_json_array_at
+
+    assert decode_json_array_at('[{"value": NaN}]', 0) == (None, None)
+    assert decode_json_array_at('[{"value": Infinity}]', 0) == (None, None)
+    print("✓ 数组解码拒绝 NaN/Infinity，与对象扫描同口径")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
 }
 
@@ -426,6 +514,12 @@ if __name__ == "__main__":
         test_decode_json_array_at_preserves_string_contents()
         test_balanced_bare_value_explanation_is_not_truncation()
         test_robust_json_parse_nan_uses_fallback_and_recovers()
+        test_repairable_first_object_with_tail_brace()
+        test_single_quote_repair_preserves_value_contents()
+        test_unclosed_prose_brace_does_not_swallow_result()
+        test_json_array_start_repairs_trailing_comma()
+        test_deep_nesting_does_not_escape_as_recursion_error()
+        test_array_decode_rejects_nan_like_object_path()
     finally:
         mp.undo()
     # json5 相关用例单独用各自的补丁实例：without_json5 会把
