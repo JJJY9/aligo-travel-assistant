@@ -195,6 +195,12 @@ def _json_nesting_too_deep(text: str, limit: int = _MAX_JSON_DEPTH) -> bool:
     3.12 构建上直接解析成功）——按文本深度预检，与解释器无关。
     合法历史消息的嵌套只有个位数层，256 层上限没有误伤面。
     """
+    # 快路径：每次深度自增都对应一个不同的开括号字符，字符串内的括号只会
+    # 让计数偏大——开括号总数是深度的上界，未超限时逐字符扫描必然不会
+    # 越界。大备份（每条助手消息一遍逐字符扫描约 33 倍 json.loads 成本）
+    # 因此只需两次 C 层 count；超限时仍回退原扫描，逐项判定不变
+    if text.count("{") + text.count("[") <= limit:
+        return False
     depth = 0
     in_string = False
     escape = False
@@ -889,7 +895,12 @@ def merged_backup_limit_problem(
             crlf=crlf,
         )
     }
-    problems = _limit_problems(payload, crlf=crlf)
+    # 体积此前已由 backup_limit_problem 用同一份未变更的 payload 算出
+    # （size_out 必回填）：直接复用字节数，省掉再一次 sanitize 深拷贝 +
+    # indent=2 序列化（临近 50MB 的超限导入可省约 0.3s 与数十 MB 峰值）
+    problems = _limit_problems(
+        payload, crlf=crlf, precomputed_size=merged_size.get("size")
+    )
     for axis, message in problems:
         if axis not in baseline_axes:
             return message
@@ -1655,10 +1666,17 @@ def sections_limit_problem(
         # 额外付出数百 MB 峰值）。条数轴仍完整判定。
         problems = _limit_problems(payload, crlf=crlf, precomputed_size=0)
     else:
-        problem = backup_limit_problem(payload, crlf=crlf)
+        # 一次体积计算：backup_limit_problem 里的 size 经 size_out 回填，
+        # 随后 _limit_problems 用 precomputed_size 复用，不再对同一份
+        # payload 做第二遍 sanitize 深拷贝 + indent=2 序列化（临近 50MB
+        # 的备份多付约 0.3s 与数十 MB 峰值内存）
+        size_out: dict[str, int] = {}
+        problem = backup_limit_problem(payload, crlf=crlf, size_out=size_out)
         if problem is None:
             return None
-        problems = _limit_problems(payload, crlf=crlf)
+        problems = _limit_problems(
+            payload, crlf=crlf, precomputed_size=size_out.get("size")
+        )
     if not problems:
         return None
     if existing is None:
@@ -3024,35 +3042,62 @@ def _import_user_data_locked(
             result["messages_skipped"] = len(messages) - added
 
         titles = sections.get("titles", {})
-        if titles:
-            if applied_out is not None:
-                result["titles"] = int(
-                    store.set_session_titles(titles, applied_out=applied_titles)
-                )
-            else:
-                result["titles"] = int(store.set_session_titles(titles))
         pinned = sections.get("pinned", [])
-        if pinned:
-            if applied_out is not None:
-                result["pinned"] = int(
-                    store.set_sessions_pinned(
-                        pinned, True, applied_out=applied_pinned
-                    )
-                )
-            else:
-                result["pinned"] = int(store.set_sessions_pinned(pinned, True))
         archived = sections.get("archived", [])
-        if archived:
-            if applied_out is not None:
-                result["archived"] = int(
-                    store.set_sessions_archived(
-                        archived, True, applied_out=applied_archived
-                    )
-                )
-            else:
-                result["archived"] = int(
-                    store.set_sessions_archived(archived, True)
-                )
+        if titles or pinned or archived:
+            # 三段各自 @_locked_mutation：逐次写会在 JSON 后端各重载 + 整份
+            # 原子写回一次（45k 消息账号三段合计约 0.5s，幂等重导也照写）。
+            # 合成一个 write_batch 只落盘一次；批内失败整体回滚，三段计数
+            # 统一清零后再交给外层部分提交口径——不能把回滚掉的数据报成
+            # 已提交。PG 与测试替身没有该接口，维持逐次写与原有计数语义
+            metadata_factory = getattr(store, "write_batch", None)
+            metadata_ctx = (
+                metadata_factory()
+                if callable(metadata_factory)
+                else contextlib.nullcontext()
+            )
+            try:
+                with metadata_ctx:
+                    if titles:
+                        if applied_out is not None:
+                            result["titles"] = int(
+                                store.set_session_titles(
+                                    titles, applied_out=applied_titles
+                                )
+                            )
+                        else:
+                            result["titles"] = int(
+                                store.set_session_titles(titles)
+                            )
+                    if pinned:
+                        if applied_out is not None:
+                            result["pinned"] = int(
+                                store.set_sessions_pinned(
+                                    pinned, True, applied_out=applied_pinned
+                                )
+                            )
+                        else:
+                            result["pinned"] = int(
+                                store.set_sessions_pinned(pinned, True)
+                            )
+                    if archived:
+                        if applied_out is not None:
+                            result["archived"] = int(
+                                store.set_sessions_archived(
+                                    archived, True, applied_out=applied_archived
+                                )
+                            )
+                        else:
+                            result["archived"] = int(
+                                store.set_sessions_archived(archived, True)
+                            )
+            except Exception:
+                if callable(metadata_factory):
+                    # 批内异常整体回滚到批前磁盘状态：三段一条都没有落库
+                    result["titles"] = 0
+                    result["pinned"] = 0
+                    result["archived"] = 0
+                raise
     except PartialImportError as exc:
         # 行程批本来就是逐行提交：它抛出的条数只含本批。偏好段（以及
         # 先于行程写入的其它段）此前已提交，必须合并进 created/updated，

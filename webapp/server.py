@@ -4560,6 +4560,32 @@ def _load_user_data(user_id: str, strict: bool = False) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="读取用户数据失败，请稍后重试") from exc
 
 
+# 会话 ID 校验去重的单请求键上限：正常账号的会话数远低于此；导入的空
+# 会话 ID 空间（每条消息一个唯一 ID）也不让一次请求复制整份键集
+_SESSION_ID_VALIDATION_CACHE_LIMIT = 1 << 16
+
+
+def _addressable_session_id_cached(
+    value: object, cache: dict[str, str | None]
+) -> str | None:
+    """``_addressable_session_id`` 的请求内去重。
+
+    聚合循环对每条消息都整串逐字符校验会话 ID（``is_valid_web_session_id``
+    的 ``all(...)`` 逐字符缓存查找）：12 万条 / 2000 个会话实测 515ms 里
+    433ms 是同一 ID 被重复校验数十次。按 ``str()`` 归一作键（None 与
+    dict / list 等不可哈希的脏值先行安全跳过），命中路径不再进 pydantic。
+    """
+    if value is None:
+        return None
+    key = str(value)
+    if key in cache:
+        return cache[key]
+    result = _addressable_session_id(value)
+    if len(cache) < _SESSION_ID_VALIDATION_CACHE_LIMIT:
+        cache[key] = result
+    return result
+
+
 def _addressable_session_id(value: object) -> str | None:
     """会话列表 / 统计可见的会话 ID；不可寻址（面板打不开也删不掉）返回 None。
 
@@ -4591,8 +4617,11 @@ def _visible_session_ids(history: list[dict[str, Any]]) -> set[str]:
     置顶标记同口径。
     """
     result: set[str] = set()
+    addressable_by_id: dict[str, str | None] = {}
     for message in history:
-        session_id = _addressable_session_id(message.get("session_id"))
+        session_id = _addressable_session_id_cached(
+            message.get("session_id"), addressable_by_id
+        )
         if session_id is not None:
             result.add(session_id)
     return result
@@ -4852,12 +4881,15 @@ def _group_sessions(
     # 历史，原实现对同一个最新时间戳反复 fromisoformat，几十万条消息时 CPU
     # 直接翻倍
     updated_keys: dict[str, Any] = {}
+    # 同一会话 ID 在成千上万条消息上重复出现：请求内去重校验，聚合
+    # 输出逐项不变（session_id 空间由 _SESSION_ID_VALIDATION_CACHE_LIMIT 封顶）
+    addressable_by_id: dict[str, str | None] = {}
     for message in history:
         session_id = message.get("session_id")
         # 旧数据里会话 ID 可能是整数（0 也是合法值）：只跳过 None / 空白串；
         # 保留字会话被静态导出路由遮蔽、永远打不开，与端点不可寻址的 ID
         # （含空格 / 超长 / 上标类字符）一起从列表里过滤
-        addressable = _addressable_session_id(session_id)
+        addressable = _addressable_session_id_cached(session_id, addressable_by_id)
         if addressable is None:
             continue
         entry = grouped.setdefault(
@@ -5030,6 +5062,35 @@ def _display_elapsed(value: Any) -> Any:
     return value
 
 
+@functools.lru_cache(maxsize=1 << 18)
+def _cached_usage_day(
+    tz_epoch: tuple[int, int, int, tuple[str, str]], zone_key: str, timestamp: str
+) -> str:
+    """时间戳 → 浏览器时区日期（用量按天分桶）。
+
+    ``/api/status`` 每轮对话结束都要全量重放历史：12 万条实测 732ms 里
+    约 286ms 是同批时间戳的 ``to_aware`` + ``astimezone`` 换算。纯函数
+    按 (进程时区世代, 浏览器时区, 时间戳) 记忆化，与内联口径逐字段一致
+    （解析失败返回空串，同样被缓存）。键沿用 ``_cached_chronological_key``
+    的时区世代的先例：进程 tzset 切换后旧结果整体不命中。
+    """
+    zone: ZoneInfo | None = None
+    if zone_key:
+        try:
+            zone = ZoneInfo(zone_key)
+        except (ValueError, KeyError, OSError):
+            zone = None
+    try:
+        aware = to_aware(timestamp)
+        if aware is None:
+            return ""
+        localized = aware.astimezone(zone) if zone is not None else aware.astimezone()
+        return localized.date().isoformat()
+    except (ValueError, OSError, OverflowError):
+        # Windows 上 astimezone() 对越界年份还会抛 OSError/OverflowError
+        return ""
+
+
 def _usage_summary(
     history: list[dict[str, Any]], tz: str | None = None
 ) -> dict[str, Any]:
@@ -5040,6 +5101,7 @@ def _usage_summary(
     窗口整体偏移。缺省（CLI / 导出 / 旧客户端）仍是服务器本地日期。
     """
     zone = _usage_zone(tz)
+    zone_key = zone.key if zone is not None else ""
     calls = input_tokens = output_tokens = total_tokens = 0
     elapsed_total = 0.0
     elapsed_count = 0
@@ -5062,24 +5124,11 @@ def _usage_summary(
             total_tokens += message_tokens
 
             timestamp = str(message.get("timestamp") or "")
-            try:
-                # JSON 后端写的是 naive 服务器本地墙钟、PostgreSQL 回读的是
-                # aware 时间戳：统一先按本机时区本地化（同时兼容 3.10 的 Z
-                # 后缀），再转到浏览器（缺省本地）时区取日期。只对 aware
-                # 值转换会让容器 UTC + 东八区浏览器的 0–8 点调用记到前一天
-                aware = to_aware(timestamp)
-                if aware is None:
-                    message_day = ""
-                else:
-                    localized = (
-                        aware.astimezone(zone)
-                        if zone is not None
-                        else aware.astimezone()
-                    )
-                    message_day = localized.date().isoformat()
-            except (ValueError, OSError, OverflowError):
-                # Windows 上 astimezone() 对越界年份还会抛 OSError/OverflowError
-                message_day = ""
+            # JSON 后端写的是 naive 服务器本地墙钟、PostgreSQL 回读的是
+            # aware 时间戳：_cached_usage_day 统一先按本机时区本地化（同时
+            # 兼容 3.10 的 Z 后缀），再转到浏览器（缺省本地）时区取日期。
+            # 只对 aware 值转换会让容器 UTC + 东八区浏览器的 0–8 点调用记到前一天
+            message_day = _cached_usage_day(_tz_epoch(), zone_key, timestamp)
             if message_day:
                 bucket = by_day.setdefault(message_day, {"calls": 0, "tokens": 0})
                 bucket["calls"] += message_calls

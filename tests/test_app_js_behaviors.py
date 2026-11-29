@@ -1366,6 +1366,28 @@ def test_upcoming_weather_normalizes_unpadded_start_date():
     assert "今日 10°C~20°C" in out_of_window, out_of_window
     print("✓ 出发日天气：未补零日期归一后命中，窗口外退回今日")
 
+
+def test_upcoming_weather_inflight_dedup():
+    """同一城市的并发天气渲染只发一个 GET，序号守卫仍只渲染最后一次。"""
+    results = _run_harness("upcomingWeather")
+    dedup = results["weather_dedup"]
+    assert dedup["queued"] == 1, dedup
+    assert dedup["remaining"] == 0, dedup
+    assert dedup["hidden"] is False, dedup
+    assert "出发日 -2°C~6°C" in dedup["text"], dedup["text"]
+    print("✓ 同一城市并发天气请求复用在途 GET")
+
+
+def test_archived_probe_skips_unchanged_render():
+    """归档命中数未变时探针不重建会话列表，变化时正常重建。"""
+    results = _run_harness("perfRoundR62")
+    probe = results["archived_probe"]
+    assert probe["after_main"] == 1, probe
+    assert probe["after_same_probe"] == 1, "命中数未变不应重建列表"
+    assert probe["after_changed_probe"] == probe["before_changed_probe"] + 1
+    assert "archived=1" in probe["probe_url"], probe["probe_url"]
+    print("✓ 归档命中数未变时跳过列表重建")
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
 }
 
@@ -2199,6 +2221,8 @@ if __name__ == "__main__":
     test_silent_reload_restores_expanded_window()
     test_search_failure_restores_previous_query()
     test_upcoming_weather_normalizes_unpadded_start_date()
+    test_upcoming_weather_inflight_dedup()
+    test_archived_probe_skips_unchanged_render()
     test_archived_toggle_rolls_back_on_failure()
     test_copy_fallback_cleans_up_and_restores_focus()
     test_delete_last_turn_sends_turn_id()

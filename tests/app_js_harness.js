@@ -3124,6 +3124,86 @@ async function scenarioUpcomingWeather(source) {
       text: runIn(env, "els.upcomingWeather.textContent"),
     };
   }
+  // 第 62 轮：同一城市的并发请求复用在途 GET（只发一个请求），
+  // 序号守卫仍只让最后一次调用渲染
+  {
+    const env = buildEnv(source);
+    const first = runIn(env, 'loadUpcomingWeather("北京", "2026-12-01")');
+    const second = runIn(env, 'loadUpcomingWeather("北京", "2026-12-02")');
+    await tick();
+    const queued = env.__requests.length;
+    if (queued !== 1) {
+      throw new Error(`expected 1 in-flight weather request, queued=${queued}`);
+    }
+    env.__requests.shift().resolve({
+      current: { description: "晴", temperature: 3 },
+      daily: [{ date: "2026-12-02", description: "晴", min: -2, max: 6 }],
+    });
+    await Promise.all([first, second]);
+    results.weather_dedup = {
+      queued,
+      remaining: env.__requests.length,
+      text: runIn(env, "els.upcomingWeather.textContent"),
+      hidden: runIn(env, "els.upcomingWeather.hidden"),
+    };
+  }
+  return results;
+}
+
+async function scenarioPerfRoundR62(source) {
+  // 第 62 轮性能复审回归：归档命中数未变时不再整表重建会话列表
+  const results = {};
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.userId = "u1";
+    state.sessions = [];
+    state.sessionsOffset = 0;
+    state.sessionTotal = 0;
+    state.searchQuery = "";
+    state.showArchived = false;
+    state.sessionsLoadedQuery = null;
+    state.sessionsLoadedArchived = null;
+    state.sessionsLoading = false;
+    state.archivedMatches = 3;
+    globalThis.__renders = 0;
+    renderHistory = () => { __renders += 1; };
+    updateArchivedToggle = () => {};
+  `);
+  const first = run('loadSessions("北京", { reset: true })');
+  const mainRequest = await waitRequest(env);
+  mainRequest.resolve({
+    sessions: [{ session_id: "s1", title: "会话" }],
+    total: 1,
+    archived_count: 2,
+  });
+  await first;
+  const afterMain = run("__renders");
+  // 无归档命中（total=0）：主刷新已把 archivedMatches 复位为 0，探针返回
+  // 0 时不应再整表重建
+  const probeRequest = await waitRequest(env);
+  probeRequest.resolve({ sessions: [], total: 0 });
+  await tick();
+  await tick();
+  const afterSameProbe = run("__renders");
+
+  // 命中数变化：正常重建一次
+  const second = run('loadSessions("上海", { reset: true })');
+  const mainRequest2 = await waitRequest(env);
+  mainRequest2.resolve({ sessions: [], total: 0, archived_count: 2 });
+  await second;
+  const beforeChangedProbe = run("__renders");
+  const probeRequest2 = await waitRequest(env);
+  probeRequest2.resolve({ sessions: [], total: 5 });
+  await tick();
+  await tick();
+  results.archived_probe = {
+    after_main: afterMain,
+    after_same_probe: afterSameProbe,
+    before_changed_probe: beforeChangedProbe,
+    after_changed_probe: run("__renders"),
+    probe_url: String(probeRequest.args[0]),
+  };
   return results;
 }
 
@@ -7698,6 +7778,8 @@ async function main() {
     payload = await scenarioArchivedLeaveOnFirstSend(source);
   } else if (scenario === "knowledgeRefreshRace") {
     payload = await scenarioKnowledgeRefreshRace(source);
+  } else if (scenario === "perfRoundR62") {
+    payload = await scenarioPerfRoundR62(source);
   } else {
     throw new Error(`unknown scenario: ${scenario}`);
   }

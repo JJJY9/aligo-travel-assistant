@@ -36,6 +36,10 @@ def ci_find(haystack: str, needle: str) -> int:
 # 空白折叠的分块大小（测试会临时调小以覆盖块边界）：只在空白边界切块，
 # token 不会被切开，输出与整条 split-join 逐字符一致
 _WHITESPACE_CHUNK = 1 << 20
+# 分块边界查找：``\s`` 与 ``str.isspace`` 全码点等价（含 \x1c-\x1f / \x85 /
+# 全角空格），但 Python 逐字符扫描多 MB 的无空白消息要数百毫秒，正则的
+# C 层搜索快一个数量级以上；查找区间不重叠，总体仍是 O(n)
+_WHITESPACE_RE = re.compile(r"\s")
 
 
 def collapsed_whitespace(text: str) -> str:
@@ -53,8 +57,8 @@ def collapsed_whitespace(text: str) -> str:
     while start < n:
         end = min(start + _WHITESPACE_CHUNK, n)
         # 块边界右移到空白之后：token 不会被切成两半
-        while end < n and not text[end].isspace():
-            end += 1
+        match = _WHITESPACE_RE.search(text, end)
+        end = n if match is None else match.start()
         tokens = text[start:end].split()
         if tokens:
             pieces.append(" ".join(tokens))
