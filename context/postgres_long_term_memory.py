@@ -36,7 +36,7 @@ from utils.preference_values import (
     merge_preference_value,
     preference_value_problem,
 )
-from utils.timestamps import localize_naive, parse_iso_datetime
+from utils.timestamps import chronological_key, localize_naive, parse_iso_datetime
 from utils.trip_export import normalized_uid_token
 from utils.trip_sort import trip_sort_key
 from utils.turn_meta import extract_turn_meta
@@ -311,6 +311,16 @@ class PostgresLongTermMemory:
             if errors_module is not None
             and (cls := getattr(errors_module, name, None)) is not None
         )
+        # 表结构漂移（表 / 列不存在）单独识别：数据库被重建为同 DSN 的空
+        # 实例（docker compose down -v、故障转移到空库、表被误删）后，
+        # 进程级 _SCHEMA_READY 仍短路建表，全部读写持续失败到重启。这里
+        # 失效本 DSN 的“已建表”标记，让下一次 store 构造 / 重连重跑幂等 DDL
+        self._schema_drift_errors = tuple(
+            cls
+            for name in ("UndefinedTable", "UndefinedColumn")
+            if errors_module is not None
+            and (cls := getattr(errors_module, name, None)) is not None
+        )
         # 当前连接持有的会话级 advisory lock（锁名 -> 重入计数）。advisory lock
         # 随连接失效由服务端释放，重连后必须重新获取，否则读改写失去互斥。
         self._held_locks: dict[str, int] = {}
@@ -369,13 +379,13 @@ class PostgresLongTermMemory:
                 _SCHEMA_SKIP_UNTIL[key] = time.monotonic() + _SCHEMA_SKIP_SEC
 
     def _ensure_trip_uid_column(self) -> None:
-        """懒迁移：uid_token 列缺失时补建（DDL 整批被跳过 / 升级窗口）。
+        """懒迁移：DDL 被跳过时补建行程表的历史兼容列（每 DSN 进程内一次）。
 
-        首次连接时整批 ``_SCHEMA_SQL``（含 ``ADD COLUMN uid_token``）可能
-        因表结构 advisory 锁等待超时被跳过，而本进程照常启用；若旧表尚无
-        该列，所有行程读写都会 UndefinedColumn（列表 / 导出 / 恢复 503）。
-        这里按 DSN 在进程内补建一次；``_execute`` 会先重跑一次整批建表
-        （幂等），成功后 ``_SCHEMA_READY`` 即覆盖本标记。
+        首次连接时整批 ``_SCHEMA_SQL`` 可能因表结构 advisory 锁等待超时被
+        跳过，而本进程照常启用；旧表若缺 ``uid_token`` 或 ``session_id``，
+        行程读写全部 UndefinedColumn（列表 / 导出 / 恢复 503）。这里按
+        DSN 在进程内补建一次（两条语句并入同一次执行）；整批 DDL 仍由
+        下一次 ``_ensure_schema`` 重试。
         """
         key = getattr(self, "dsn", "")
         if not key:
@@ -387,6 +397,7 @@ class PostgresLongTermMemory:
             if key in _SCHEMA_READY or key in _TRIP_UID_COLUMN_READY:
                 return
             self._execute(
+                "ALTER TABLE aligo_trips ADD COLUMN IF NOT EXISTS session_id TEXT; "
                 "ALTER TABLE aligo_trips ADD COLUMN IF NOT EXISTS uid_token TEXT"
             )
             _TRIP_UID_COLUMN_READY.add(key)
@@ -629,6 +640,19 @@ class PostgresLongTermMemory:
         with lock:
             return self._run_with_retry_locked(operation, replay_safe)
 
+    def _invalidate_schema_state(self) -> None:
+        """表结构丢失：失效本 DSN 的进程级建表标记，交给下次构造/重连重试。
+
+        只操作模块级标记（set.discard/pop 在 CPython 下原子），不在已持
+        实例锁时反向获取 schema / 行程列锁，避免死锁。
+        """
+        key = getattr(self, "dsn", "")
+        if not key:
+            return
+        _SCHEMA_READY.discard(key)
+        _TRIP_UID_COLUMN_READY.discard(key)
+        _SCHEMA_SKIP_UNTIL.pop(key, None)
+
     def _run_with_retry_locked(self, operation, replay_safe: bool) -> Any:
         import psycopg
 
@@ -640,6 +664,12 @@ class PostgresLongTermMemory:
                     f"PostgreSQL 操作失败：{redact_secret(exc)}"
                 ) from exc
             raise exc
+
+        def _drift(exc: Exception) -> None:
+            self._invalidate_schema_state()
+            raise MemoryPersistenceError(
+                f"PostgreSQL 操作失败：{redact_secret(exc)}"
+            ) from exc
 
         try:
             return operation()
@@ -660,8 +690,12 @@ class PostgresLongTermMemory:
                 raise MemoryPersistenceError(
                     f"PostgreSQL 操作失败：{redact_secret(retry_exc)}"
                 ) from retry_exc
+            except getattr(self, "_schema_drift_errors", ()) as drift_exc:
+                _drift(drift_exc)
             except Exception as exc:  # noqa: BLE001 - 数据错误按持久化失败上报
                 _wrap(exc)
+        except getattr(self, "_schema_drift_errors", ()) as drift_exc:
+            _drift(drift_exc)
         except Exception as exc:  # noqa: BLE001 - 数据错误按持久化失败上报
             _wrap(exc)
         raise AssertionError("unreachable")
@@ -880,6 +914,7 @@ class PostgresLongTermMemory:
         if problem:
             raise ValueError(problem)
         with self._preference_lock(pref_type):
+            snapshot_generation = self._conn_generation_now()
             if expected_value is not None:
                 # 直接查值而不是 get_preference()：后者会触发旧版包裹行
                 # 迁移，而在类型锁 / 用户级锁内重入迁移没有好处；这里只
@@ -896,6 +931,12 @@ class PostgresLongTermMemory:
                 self._enforce_preference_cap(pref_type)
                 if expected_generation is not None:
                     self._abort_if_generation_changed(expected_generation)
+                elif expected_value is not None:
+                    # 比对读之后的连接重建（空档里 advisory lock 被释放并
+                    # 重取）意味着其它实例可能已改动同一类型：此时再写会
+                    # 静默覆盖并发修改并返回 200，违背 expect 的 409 契约
+                    # （append_preference 的读-合并-写同为此模式）
+                    self._abort_if_generation_changed(snapshot_generation)
                 self._execute(
                     """
                     INSERT INTO aligo_preferences (user_id, pref_type, value)
@@ -978,6 +1019,13 @@ class PostgresLongTermMemory:
         与 JSON 后端加载期迁移同口径（``expand_legacy_preference_wrapper``）。
         只在真实实例（有 DSN）上执行一次；迁移写失败（只读副本 / 锁超时）
         由读路径的展开兜底，下个请求重试，绝不影响读取本身。
+
+        跳过已被显式事务包裹的连接（如 export_snapshot 的 REPEATABLE READ
+        快照）：迁移写会加入外层事务，而进程级 READY 标记不受回滚影响——
+        事务回滚后包裹行恢复原状、独立类型行不存在，但 READY 已置位，
+        精确读路径此后直接返回 None（面板编辑持续 409、append 以空基线
+        覆盖旧列表）。读路径本来就有包裹行展开兜底，等下一次自动提交的
+        读取再迁移，READY 就只对应确已提交的写入。
         """
         dsn = getattr(self, "dsn", "") or ""
         if not dsn:
@@ -988,10 +1036,21 @@ class PostgresLongTermMemory:
             return
         if _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
             return
-        with _LEGACY_PREF_WRAPPER_LOCK:
+        conn_lock = getattr(self, "_conn_lock", None)
+        if conn_lock is None:
+            # 部分构造的实例（测试替身）没有初始化锁：惰性补齐
+            conn_lock = threading.RLock()
+            self._conn_lock = conn_lock
+        # 锁序固定为「实例 _conn_lock → 模块 _LEGACY_PREF_WRAPPER_LOCK」：
+        # append_preference / export_snapshot 会先持实例锁再经 get_preference
+        # 进入本方法，反向（先取全局锁再经 _run_with_retry 取实例锁）会在
+        # 同一实例的两线程间构成 ABBA 永久死锁
+        with conn_lock, _LEGACY_PREF_WRAPPER_LOCK:
             if key in _LEGACY_PREF_WRAPPER_READY:
                 return
             if _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
+                return
+            if self._connection_in_explicit_transaction():
                 return
             try:
                 wrapper = self._fetchone(
@@ -1007,16 +1066,41 @@ class PostgresLongTermMemory:
                     " WHERE user_id = %s",
                     (self.user_id,),
                 )
-                existing = {str(row[0]): row[1] for row in rows}
+                raw_existing = {str(row[0]): row[1] for row in rows}
+                # 与 JSON 加载期清洗同口径：不可寻址 / 空值的显式行会被
+                # 读入时丢弃，不能算「显式顶层行优先」，否则包裹行里的
+                # 有效值在迁移时被丢掉
+                existing = {
+                    name: value
+                    for name, value in raw_existing.items()
+                    if is_manageable_pref_type(name)
+                    and has_preference_value(value)
+                }
+                shadowed_empty = {
+                    name
+                    for name, value in raw_existing.items()
+                    if name != "preferences"
+                    and is_manageable_pref_type(name)
+                    and not has_preference_value(value)
+                }
                 expanded = expand_legacy_preference_wrapper(existing)
                 for name, value in expanded.items():
                     if name == "preferences" or name in existing:
                         # 显式顶层行优先；包裹行最后统一删除
                         continue
+                    if name in shadowed_empty:
+                        # 同键的显式空值行在 JSON 口径下等于「未设置」，
+                        # 迁移时被嵌套值替换（否则空行影子覆盖有效值）
+                        update = (
+                            " ON CONFLICT (user_id, pref_type)"
+                            " DO UPDATE SET value = EXCLUDED.value,"
+                            " updated_at = now()"
+                        )
+                    else:
+                        update = " ON CONFLICT (user_id, pref_type) DO NOTHING"
                     self._execute(
                         "INSERT INTO aligo_preferences (user_id, pref_type, value)"
-                        " VALUES (%s, %s, %s)"
-                        " ON CONFLICT (user_id, pref_type) DO NOTHING",
+                        " VALUES (%s, %s, %s)" + update,
                         (self.user_id, name, self._json(value)),
                     )
                 self._execute(
@@ -1037,6 +1121,23 @@ class PostgresLongTermMemory:
             _LEGACY_PREF_WRAPPER_READY.add(key)
         # 其它实例的快照缓存需要立刻看到展开后的类型
         self._bump_shared_preference_version()
+
+    def _connection_in_explicit_transaction(self) -> bool:
+        """连接是否处于显式事务块内（读连接信息，不建立新事务）。
+
+        替身 / 关闭的连接拿不到 ``info`` 时按「不在事务中」处理，保持
+        原有行为。
+        """
+        info = getattr(getattr(self, "_conn", None), "info", None)
+        status = getattr(info, "transaction_status", None)
+        if status is None:
+            return False
+        try:
+            import psycopg
+
+            return status != psycopg.pq.TransactionStatus.IDLE
+        except Exception:  # noqa: BLE001 - 无法判定时按不在事务中
+            return False
 
     def get_preference(self, pref_type: str | None = None) -> Any:
         self._migrate_legacy_preference_wrapper()
@@ -1321,8 +1422,21 @@ class PostgresLongTermMemory:
                         f"聊天消息总数已达上限 {_MAX_MESSAGES}，"
                         "请先清理历史消息"
                     )
-                # 与短期记忆共享同一消息时间戳（内容指纹跨来源对齐）：
-                # 未提供时仍由数据库 now() 兜底
+                # 与 JSON 后端 add_chat_turn 同口径处理时间戳：用户时间戳
+                # 缺失时回退为助手时间戳，用户晚于助手（时钟回拨 / 参数
+                # 颠倒）时把助手钳到用户。否则用户行 created_at 落到数据库
+                # now()，必然晚于调用方生成的助手时间戳：读出的历史变成
+                # 「答案在前、提问在后」，delete_last_turn 的 DESC LIMIT 2
+                # 只删掉提问、留下孤儿回答。两值都缺失时才继续由 now() 兜底
+                user_ts = user_timestamp or assistant_timestamp
+                assistant_ts = assistant_timestamp
+                if (
+                    user_ts
+                    and assistant_ts
+                    and chronological_key(user_ts)
+                    > chronological_key(assistant_ts)
+                ):
+                    assistant_ts = user_ts
                 cursor.executemany(
                     "INSERT INTO aligo_chat_messages "
                     "(user_id, role, content, session_id, created_at) "
@@ -1333,18 +1447,14 @@ class PostgresLongTermMemory:
                             "user",
                             user_content,
                             session_id,
-                            _pg_timestamp(user_timestamp)
-                            if user_timestamp
-                            else None,
+                            _pg_timestamp(user_ts) if user_ts else None,
                         ),
                         (
                             self.user_id,
                             "assistant",
                             assistant_content,
                             session_id,
-                            _pg_timestamp(assistant_timestamp)
-                            if assistant_timestamp
-                            else None,
+                            _pg_timestamp(assistant_ts) if assistant_ts else None,
                         ),
                     ],
                 )
@@ -2853,10 +2963,11 @@ class PostgresLongTermMemory:
         """按出发日期取最近 ``limit`` 条行程。
 
         存储按插入序保存（``ORDER BY id``），备份恢复会把旧行程追加到表
-        尾：先按插入序截取再排序，恢复超过取数池容量的旧行程后近期行程
-        会被挤出。先按 ISO 出发日期取头部候选（覆盖常规数据），不足时补
-        插入序尾部候选，再在 Python 侧用与 JSON 后端同一的归一排序键
-        （兼容 ``2026/03/12`` 等旧格式日期）复排取最近窗口。
+        尾：直接按插入序取尾部会漏掉/挤掉真实近期行程。先按 ISO 出发日期
+        取头部候选（覆盖常规数据），再**无条件**补取一段有界的非 ISO /
+        空日期行（备份保真保留的 ``2026/3/12`` / ``2026年3月12日`` 不在
+        ISO 正则候选里，候选充足时也必须合并，否则它们永远不会进入窗口），
+        最后在 Python 侧用与 JSON 后端同一的归一排序键复排取最近窗口。
         """
         if not limit or limit <= 0:
             return self.get_trip_history(limit=None)
@@ -2869,18 +2980,24 @@ class PostgresLongTermMemory:
         rows = self._fetchall(
             base
             + " AND start_date ~ '^\\d{4}-\\d{2}-\\d{2}'"
-            + " ORDER BY start_date DESC, id DESC LIMIT %s",
+            # 同日行程超过 limit 时按 (created_at, trip_id) 选取，与
+            # trip_sort_key 的第二、三键同口径，避免按 id 选人造成
+            # 两后端「最近行程」集合分叉
+            + " ORDER BY start_date DESC, created_at DESC, trip_id DESC LIMIT %s",
             (self.user_id, limit),
         )
-        if len(rows) < limit:
-            # 无 ISO 日期 / 候选不足（旧格式日期、恢复前数据）：补一段
-            # 插入序尾部，受 limit 的有界倍数约束
-            extra = self._fetchall(
-                base + " ORDER BY id DESC LIMIT %s",
-                (self.user_id, max(limit * 10, 200)),
-            )
-            seen = {row[0] for row in rows}
-            rows.extend(row for row in extra if row[0] not in seen)
+        # 非 ISO / 空日期行无条件补取（有界）：只补「候选不足」时会让
+        # 已有 >= limit 条 ISO 行程的账号永远看不到斜杠 / 中文日期的近期
+        # 行程，而 JSON 后端能排序纳入
+        extra = self._fetchall(
+            base
+            + " AND (start_date IS NULL"
+            + " OR start_date !~ '^\\d{4}-\\d{2}-\\d{2}')"
+            + " ORDER BY id DESC LIMIT %s",
+            (self.user_id, max(limit * 10, 200)),
+        )
+        seen = {row[0] for row in rows}
+        rows.extend(row for row in extra if row[0] not in seen)
 
         records: list[dict[str, Any]] = []
         for (
@@ -3012,28 +3129,37 @@ class PostgresLongTermMemory:
         各取快照——备份变成旧新混合。这里记录连接身份并在每个查询后校验，
         检测到重建就整体重试；两次仍失败才退回逐项读取。
         """
-        start_conn = self._conn
         for attempt in (1, 2):
             try:
-                with self._conn_lock, self._conn.transaction():
-                    # 事务内第一条语句：固定快照后再执行各查询
-                    self._execute(
-                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-                    )
-                    snapshot = self._export_snapshot_queries(start_conn)
-                    self._abort_if_reconnected(start_conn)
-                    return snapshot
+                with self._conn_lock:
+                    # 连接身份必须在实例锁内采样：锁外采样时另一线程在等锁
+                    # 期间的任何一次重连都会让本次快照在读完（含全量历史）
+                    # 之后被误判「连接已重建」而整段重来
+                    start_conn = self._conn
+                    with self._conn.transaction():
+                        # 事务内第一条语句：固定快照后再执行各查询
+                        self._execute(
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                        )
+                        snapshot = self._export_snapshot_queries(start_conn)
+                        self._abort_if_reconnected(start_conn)
+                        return snapshot
             except MemoryPersistenceError as exc:
                 logger.warning(
                     "导出一致性快照连接中断（第 %d 次），整体重试：%s",
                     attempt,
                     _safe_log_text(redact_secret(exc)),
                 )
-                try:
-                    self._reconnect()
-                except Exception:  # noqa: BLE001 - 重连失败交给下一轮判定
-                    pass
-                start_conn = self._conn
+                # _reconnect 会 close/替换共享连接并按持有计数重取 advisory
+                # lock，必须在实例锁内执行：锁外调用可能与另一线程正在使用
+                # 的连接并发（psycopg 连接非线程安全）。连接已被重试路径
+                # 重连过时跳过，healthy 连接不再无谓重建一次
+                with self._conn_lock:
+                    if self._conn is start_conn:
+                        try:
+                            self._reconnect()
+                        except Exception:  # noqa: BLE001 - 重连失败交给下一轮判定
+                            pass
                 continue
             except self._retry_errors as exc:
                 # 事务上下文进入 / COMMIT 阶段的连接错误是未包装的
@@ -3044,11 +3170,12 @@ class PostgresLongTermMemory:
                     attempt,
                     _safe_log_text(redact_secret(exc)),
                 )
-                try:
-                    self._reconnect()
-                except Exception:  # noqa: BLE001 - 重连失败交给下一轮判定
-                    pass
-                start_conn = self._conn
+                with self._conn_lock:
+                    if self._conn is start_conn:
+                        try:
+                            self._reconnect()
+                        except Exception:  # noqa: BLE001 - 重连失败交给下一轮判定
+                            pass
                 continue
             except Exception as exc:  # noqa: BLE001 - 快照失败退回逐项读取
                 logger.warning(

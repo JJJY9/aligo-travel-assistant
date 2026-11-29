@@ -3604,6 +3604,9 @@ def test_pg_lazy_uid_column_migration():
     try:
         store._ensure_trip_uid_column()
         assert len(executed) == 1 and "ADD COLUMN IF NOT EXISTS uid_token" in executed[0]
+        assert "ADD COLUMN IF NOT EXISTS session_id" in executed[0], (
+            "缺 session_id 的旧表同样会被行程读写命中，懒迁移要一起补"
+        )
         store._ensure_trip_uid_column()
         assert len(executed) == 1, "同一 DSN 只需补建一次"
         # 整批 schema 成功后无需再触碰 DDL
@@ -8997,3 +9000,389 @@ def test_pg_session_meta_setter_takes_chat_messages_lock():
         "aligo:chat_messages:u-meta-lock",
     ], locks
     print("✓ PG 元数据写入按 session_meta → chat_messages 顺序取锁")
+
+
+def test_pg_add_chat_turn_fills_and_clamps_timestamps():
+    """单轮写入的时间戳缺省 / 钳位与 JSON 后端同口径。
+
+    user_timestamp 缺失时用户行回退为助手时间戳（而不是数据库 now()，
+    否则用户行必晚于助手行、历史倒序、delete_last_turn 只删掉提问）；
+    用户晚于助手时把助手钳到用户；两者都缺失才由 now() 兜底。
+    """
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    class _Cursor:
+        def __init__(self, sink):
+            self.sink = sink
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sink.append(("execute", sql, params))
+
+        def executemany(self, sql, seq):
+            self.sink.append(("executemany", sql, [tuple(row) for row in seq]))
+
+        def fetchone(self):
+            return (0,)
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Conn:
+        def __init__(self):
+            self.sink = []
+
+        def transaction(self):
+            return _Ctx()
+
+        def cursor(self):
+            return _Cursor(self.sink)
+
+    def _store():
+        store = object.__new__(PostgresLongTermMemory)
+        store.user_id = "u-turn-ts"
+        store._conn = _Conn()
+        store._run_with_retry = lambda op, replay_safe=True: op()
+        return store
+
+    def _rows(store):
+        return [
+            record[2]
+            for record in store._conn.sink
+            if record[0] == "executemany"
+        ][0]
+
+    assistant_ts = "2026-01-01T10:00:00"
+    store = _store()
+    store.add_chat_turn(
+        "Q", "A", "s", user_timestamp=None, assistant_timestamp=assistant_ts
+    )
+    rows = _rows(store)
+    assert rows[0][4] is not None, "用户时间戳缺失时不能落到数据库 now()"
+    assert rows[0][4] == rows[1][4], "用户时间戳应回退为助手时间戳"
+
+    store = _store()
+    store.add_chat_turn(
+        "Q2",
+        "A2",
+        "s",
+        user_timestamp="2026-01-01T11:00:00",
+        assistant_timestamp=assistant_ts,
+    )
+    rows = _rows(store)
+    assert rows[0][4] == rows[1][4], "用户晚于助手时助手钳到用户（时钟回拨）"
+
+    store = _store()
+    store.add_chat_turn("Q3", "A3", "s")
+    rows = _rows(store)
+    assert rows[0][4] is None and rows[1][4] is None, "两者都缺失时仍由 now() 兜底"
+    print("✓ PG 单轮写入时间戳缺省 / 钳位")
+
+
+def test_pg_recent_trips_by_date_includes_legacy_dates_when_iso_pool_full():
+    """ISO 候选已满 limit 时仍要纳入斜杠 / 中文日期行程（与 JSON 同口径）。"""
+    from datetime import datetime
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-trip-legacy"
+    memory._ensure_trip_uid_column = lambda: None  # type: ignore[method-assign]
+
+    iso_rows = [
+        (
+            index + 1,
+            f"iso-{index}",
+            "上海",
+            "北京",
+            f"2025-{index % 12 + 1:02d}-{index % 28 + 1:02d}",
+            None,
+            None,
+            None,
+            None,
+            datetime(2025, 1, 1, 8, 0, 0),
+        )
+        for index in range(20)
+    ]
+    legacy_row = (
+        99,
+        "legacy",
+        "上海",
+        "杭州",
+        "2026/12/20",
+        None,
+        None,
+        None,
+        None,
+        datetime(2026, 12, 1, 8, 0, 0),
+    )
+
+    def _fetchall(sql, params=None):
+        if "start_date !~" in sql:
+            return [legacy_row]
+        if "start_date ~" in sql:
+            return iso_rows
+        return []
+
+    memory._fetchall = _fetchall  # type: ignore[method-assign]
+    trips = memory.get_recent_trips_by_date(20)
+    assert [trip["trip_id"] for trip in trips][-1] == "legacy", (
+        "归一日期更新的旧格式行程必须进入最近窗口"
+    )
+    print("✓ PG 最近行程在 ISO 候选充足时仍纳入旧格式日期")
+
+
+def test_pg_export_snapshot_reconnects_under_conn_lock():
+    """export_snapshot 的重连必须持实例锁（连接非线程安全），并在锁内采样连接。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Conn:
+        def transaction(self):
+            return _Ctx()
+
+    store = object.__new__(PostgresLongTermMemory)
+    store._conn = _Conn()
+    store._conn_lock = threading.RLock()
+    store._conn_generation = 0
+    store._held_locks = {}
+    store._retry_errors = ()
+    store._execute = lambda *args, **kwargs: None
+    owned: list[bool] = []
+
+    def _reconnect():
+        owned.append(store._conn_lock._is_owned())
+
+    store._reconnect = _reconnect  # type: ignore[method-assign]
+
+    def _queries(start_conn=None):
+        if start_conn is not None:
+            raise MemoryPersistenceError("连接已重建")
+        return {"fallback": True}
+
+    store._export_snapshot_queries = _queries  # type: ignore[method-assign]
+    assert store.export_snapshot() == {"fallback": True}
+    assert owned and all(owned), "重连必须在实例锁内执行"
+    print("✓ PG 导出快照在实例锁内重连")
+
+
+def test_pg_legacy_preference_migration_skips_explicit_transaction():
+    """外层事务内不做包裹行迁移：READY 不能越过事务回滚。"""
+    from types import SimpleNamespace
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.dsn = "postgresql://migrate-tx"
+    store.user_id = "u-migrate-tx"
+    store._conn = SimpleNamespace(
+        info=SimpleNamespace(transaction_status="INTRANS")
+    )
+    executed: list[str] = []
+    store._execute = lambda sql, params=None, **kwargs: executed.append(sql)
+    store._fetchone = lambda *args, **kwargs: None
+    store._fetchall = lambda *args, **kwargs: []
+    key = (store.dsn, store.user_id)
+    pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+    pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    try:
+        store._migrate_legacy_preference_wrapper()
+        assert executed == [], "事务内不能执行迁移写"
+        assert key not in pg_module._LEGACY_PREF_WRAPPER_READY
+    finally:
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    print("✓ PG 包裹行迁移跳过显式事务（回滚不置 READY）")
+
+
+def test_pg_legacy_preference_migration_replaces_empty_explicit_row():
+    """同键显式空值行（JSON 口径 = 未设置）迁移时被嵌套值替换。"""
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.dsn = "postgresql://migrate-empty"
+    store.user_id = "u-migrate-empty"
+    executed: list[tuple[str, tuple]] = []
+    store._execute = (
+        lambda sql, params=None, **kwargs: executed.append((sql, params))
+    )
+
+    def _fetchone(sql, params=None):
+        return (["汉庭"],)
+
+    store._fetchone = _fetchone  # type: ignore[method-assign]
+    store._fetchall = lambda *args, **kwargs: [
+        ("preferences", [{"type": "hotel_brands", "value": ["汉庭"]}]),
+        ("hotel_brands", ""),
+    ]
+    key = (store.dsn, store.user_id)
+    pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+    pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    try:
+        store._migrate_legacy_preference_wrapper()
+        inserts = [
+            (sql, params)
+            for sql, params in executed
+            if len(params or ()) >= 2 and params[1] == "hotel_brands"
+        ]
+        assert inserts, executed
+        assert "DO UPDATE SET value = EXCLUDED.value" in inserts[0][0]
+    finally:
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    print("✓ PG 包裹行迁移用嵌套值替换显式空值行")
+
+
+def test_pg_legacy_preference_migration_lock_order_is_deadlock_free():
+    """包裹行迁移统一「实例锁 → 全局锁」：与已持实例锁的写路径不构成 ABBA。"""
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.dsn = "postgresql://migrate-lock-order"
+    store.user_id = "u-migrate-lock-order"
+    store._conn_lock = threading.RLock()
+
+    def _retry(op, replay_safe=True):
+        with store._conn_lock:
+            return op()
+
+    store._run_with_retry = _retry  # type: ignore[method-assign]
+    store._fetchone = lambda *args, **kwargs: _retry(lambda: (None,))[0]
+    store._fetchall = lambda *args, **kwargs: _retry(lambda: [])[0]
+    store._execute = lambda *args, **kwargs: None
+    key = (store.dsn, store.user_id)
+    pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+    pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    finished: list[bool] = []
+    try:
+        done = threading.Event()
+
+        def worker():
+            store._migrate_legacy_preference_wrapper()
+            finished.append(True)
+            done.set()
+
+        with store._conn_lock:
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            time.sleep(0.05)
+            # 持实例锁再触发迁移（append / export 的真实路径）：旧锁序会
+            # 与上面的 worker（先全局锁、再实例锁）ABBA 死锁
+            store._migrate_legacy_preference_wrapper()
+        assert done.wait(2), "迁移锁序不同一会 ABBA 死锁"
+        assert finished == [True]
+    finally:
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    print("✓ PG 包裹行迁移锁序无 ABBA 死锁")
+
+
+def test_pg_save_preference_expected_value_aborts_after_reconnect():
+    """expect 比对之后连接重建：按可重试失败上报，不能静默覆盖并发修改。"""
+    import contextlib
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-pref-expect-gen"
+    store._conn_generation = 0
+    store._json = lambda value: value
+    store._preference_lock = lambda pref_type: contextlib.nullcontext()
+    store._preference_cap_lock = lambda: contextlib.nullcontext()
+    store._fetchone = lambda sql, params=None: (["汉庭"],)
+    executed: list[tuple] = []
+    store._execute = lambda sql, params=None, **kwargs: executed.append((sql, params))
+    store._bump_shared_preference_version = lambda: None
+
+    def _reconnect_between_compare_and_write(pref_type):
+        store._conn_generation += 1
+
+    store._enforce_preference_cap = _reconnect_between_compare_and_write
+    with pytest.raises(MemoryPersistenceError):
+        store.save_preference(
+            "hotel_brands", ["如家"], expected_value=["汉庭"]
+        )
+    assert not executed, "连接重建后不能静默执行 UPSERT"
+
+    # 对照：无重连时代次一致，正常写入
+    store._conn_generation = 0
+    store._enforce_preference_cap = lambda pref_type: None
+    store.save_preference("hotel_brands", ["如家"], expected_value=["汉庭"])
+    assert len(executed) == 1
+    print("✓ PG expect 写入连接代次守卫")
+
+
+def test_pg_schema_drift_invalidates_schema_ready_flags():
+    """表结构丢失（UndefinedTable/Column）失效进程级建表标记，允许自愈。"""
+    import psycopg
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-schema-drift"
+    store.dsn = "postgresql://schema-drift"
+    store._retry_errors = (psycopg.OperationalError,)
+    store._non_retry_db_errors = ()
+    store._schema_drift_errors = (psycopg.errors.UndefinedTable,)
+    pg_module._SCHEMA_READY.add(store.dsn)
+    pg_module._TRIP_UID_COLUMN_READY.add(store.dsn)
+    pg_module._SCHEMA_SKIP_UNTIL[store.dsn] = time.monotonic() + 30
+    try:
+        def operation():
+            raise psycopg.errors.UndefinedTable("relation does not exist")
+
+        with pytest.raises(MemoryPersistenceError):
+            store._run_with_retry(operation)
+        assert store.dsn not in pg_module._SCHEMA_READY
+        assert store.dsn not in pg_module._TRIP_UID_COLUMN_READY
+        assert store.dsn not in pg_module._SCHEMA_SKIP_UNTIL
+    finally:
+        pg_module._SCHEMA_READY.discard(store.dsn)
+        pg_module._TRIP_UID_COLUMN_READY.discard(store.dsn)
+        pg_module._SCHEMA_SKIP_UNTIL.pop(store.dsn, None)
+    print("✓ PG 表结构漂移失效建表标记")
+
+
+def test_describe_recovers_cached_json_after_probe_success(monkeypatch):
+    """回退缓存（json）同样按冷却复验：PG 恢复后健康轮询切回 postgres。"""
+    _set("redis_url", "")
+    dsn = "postgresql://user:pass@127.0.0.1:1/recover"
+    _set("postgres_dsn", dsn)
+    try:
+        storage._ACTUAL_BACKEND["long_term"] = "json"
+        probed: list[str] = []
+
+        def _probe(candidate):
+            probed.append(candidate)
+            storage._ACTUAL_BACKEND["long_term"] = "postgres"
+            storage._pg_last_verify[candidate] = time.monotonic()
+            return True
+
+        monkeypatch.setattr(storage, "_probe_postgres_backend", _probe)
+        info = storage.describe_backends(wait_for_create=False)
+        assert info["long_term"] == "postgres"
+        assert info["long_term_degraded"] is False
+        assert probed == [dsn], "缓存为 json 时必须复验一次"
+    finally:
+        _restore_local()
+        storage.reset_failure_cache()
+    print("✓ describe_backends 从 json 缓存恢复为 postgres")

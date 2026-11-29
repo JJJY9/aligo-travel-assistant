@@ -431,9 +431,12 @@ class _FlakyRedis:
         keys = list(keys_and_args[:numkeys])
         args = list(keys_and_args[numkeys:]) or [""]
         if "local tomb = KEYS[1]" in script:
-            # 墓碑原子写入：SADD 指纹 + EXPIRE + SREM seen（与真实 Lua 同序）
+            # 墓碑原子写入：SADD 指纹 + EXPIRE + SREM seen + 按原文 LREM
+            # 间隙复活副本（ARGV: TTL, 条数, 指纹…, 删除明细原文…）
             tomb = self.tomb.setdefault(keys[0], set())
-            ids = list(args[1:])
+            count = int(args[1]) if len(args) > 1 and args[1] else 0
+            ids = list(args[2 : 2 + count])
+            raws = list(args[2 + count :])
             tomb.update(ids)
             self.tomb_ttls.append(int(args[0]) if args and args[0] else 0)
             seen = self.seen.get(keys[1])
@@ -450,6 +453,8 @@ class _FlakyRedis:
                     ]
                     if not self.seenq[keys[2]]:
                         self.seenq.pop(keys[2], None)
+            if raws:
+                self.data = [item for item in self.data if item not in set(raws)]
             return 1
         if "ipairs(stale)" in script:
             # 条件清空：只删除 cutoff 之前写入的消息；时间戳两侧按
@@ -1429,6 +1434,68 @@ def test_online_truncate_tombstone_failure_replays_write(monkeypatch):
     print("✓ 在线截断墓碑写失败登记重放，恢复后补写、不复活")
 
 
+def test_tombstone_replay_clears_copy_readded_in_gap(monkeypatch):
+    """删除与墓碑写入之间被重放写回的副本，补写墓碑时必须一并清掉。
+
+    两次 EVAL 非原子：删空分支已清 seen、墓碑尚未写入；间隙里另一实例
+    排队的同内容 add 重放（新 op_id，内容指纹与时间戳一致）会把刚删除的
+    问答写回窗口。墓碑事后补写只挡未来写入，不清理已溜进来的副本——已
+    删除内容会持续进入模型上下文。
+    """
+    from context import short_term_memory as module
+
+    class _TombFailRedis(_FlakyRedis):
+        fail_tomb = False
+
+        def eval(self, script, numkeys, *keys_and_args):
+            if self.fail_tomb and "local tomb = KEYS[1]" in script:
+                raise ConnectionError("tomb write failed")
+            return super().eval(script, numkeys, *keys_and_args)
+
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    client = _TombFailRedis()
+    user = _message("user", "要删除的问题", "2000-01-01T10:00:00")
+    answer = _message("assistant", "要删除的回答", "2000-01-01T10:00:01")
+    client.data = [user, answer]
+    memory = module.RedisShortTermMemory(
+        client, "s-tomb-gap", max_turns=5, user_id="u1"
+    )
+    client.fail_tomb = True
+    assert memory.truncate_last_turn("要删除的问题") == 2
+    assert client.data == []
+    assert [kind for kind, _ in memory._pending_ops] == ["tombstone"]
+
+    # 间隙内：另一实例的同内容 add 重放（新 op_id）把删除的问答写回
+    for index, raw in enumerate((user, answer)):
+        pushed = client.eval(
+            module._ADD_MESSAGES_LUA,
+            5,
+            memory.key,
+            module.applied_key(memory.key),
+            module.seen_key(memory.key),
+            module.tomb_key(memory.key),
+            module.seen_queue_key(memory.key),
+            "10",
+            "3600",
+            "3600",
+            f"op-gap-{index}",
+            module.message_content_id(json.loads(raw)),
+            "append",
+            raw,
+        )
+        assert pushed == 1, "间隙内墓碑未写入，重放会写回（用例前提）"
+    assert len(client.data) == 2
+
+    # 恢复：补写墓碑的同一脚本按删除明细原文清掉间隙副本
+    client.fail_tomb = False
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    assert memory.get_recent_context() == []
+    assert memory._pending_ops == []
+    assert client.data == [], "补写墓碑时必须清掉间隙里被写回的副本"
+    assert len(client.tomb.get(module.tomb_key(memory.key), set())) == 2
+    print("✓ 补写墓碑原子清理间隙里被重放写回的副本")
+
+
 def test_clear_then_add_replays_in_order(monkeypatch):
     """故障期先清空再新增：重放顺序为删除后写入，旧对话不会复活。"""
     from context import short_term_memory as module
@@ -2282,7 +2349,7 @@ def _server_state_error(name: str, message: str):
 
 
 def test_server_state_errors_are_transient():
-    """READONLY / OOM / 集群下线等服务端状态错误按暂时故障处理。"""
+    """READONLY / OOM / 集群下线 / MISCONF / BUSY 等服务端状态错误按暂时故障处理。"""
     from context import short_term_memory as module
 
     for name, message in (
@@ -2291,10 +2358,18 @@ def test_server_state_errors_are_transient():
         ("ClusterDownError", "CLUSTERDOWN The cluster is down"),
         ("MasterDownError", "MASTERDOWN Link with MASTER is down"),
         ("TryAgainError", "TRYAGAIN Multiple keys request during rehashing"),
+        # 无专用异常类：redis-py 落成通用 ResponseError，只能按错误码前缀识别
+        (
+            "ResponseError",
+            "MISCONF Redis is configured to save RDB snapshots, but it is "
+            "currently not able to persist on disk.",
+        ),
+        ("ResponseError", "BUSY Redis is busy running a script."),
+        ("ResponseError", "LOADING Redis is loading the dataset in memory"),
     ):
         assert module._is_transient_redis_error(
             _server_state_error(name, message)
-        ), name
+        ), name + ": " + message
 
     # 载荷 / 命令错误仍是永久毒操作（重放不会成功）
     assert (
@@ -2303,7 +2378,7 @@ def test_server_state_errors_are_transient():
         )
         is False
     )
-    print("✓ READONLY / OOM / CLUSTERDOWN 等按暂时故障处理")
+    print("✓ READONLY / OOM / CLUSTERDOWN / MISCONF / BUSY 等按暂时故障处理")
 
 
 def test_server_state_error_during_replay_keeps_queue(monkeypatch):
@@ -2347,6 +2422,55 @@ def test_server_state_error_during_replay_keeps_queue(monkeypatch):
     assert memory._pending_ops == []
     assert client.data == []
     print("✓ 重放中的 READONLY 错误保留队列且恢复后按序生效")
+
+
+def test_misconf_error_during_replay_keeps_delete_ops(monkeypatch):
+    """重放遇到 MISCONF（RDB 持久化失败 / 磁盘满）：删除类操作不能被丢弃。
+
+    磁盘写故障期间读仍可用，若按永久毒操作处理，同一队首连续 3 次失败后
+    会被静默丢弃——恢复后已删除的轮次重新进入模型上下文。
+    """
+    from context import short_term_memory as module
+
+    error = _server_state_error(
+        "ResponseError",
+        "MISCONF Redis is configured to save RDB snapshots, but it is "
+        "currently not able to persist on disk.",
+    )
+
+    class _MisconfRedis(_FlakyRedis):
+        def _check(self):
+            if self.fail:
+                raise error
+
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    client = _MisconfRedis()
+    memory = module.RedisShortTermMemory(
+        client, "s-misconf-replay", max_turns=5, user_id="u1"
+    )
+    client.fail = True
+    memory.add_message("user", "Q1")
+    memory.add_message("assistant", "A1")
+    assert memory.truncate_last_turn("Q1") == 2
+    snapshot = memory._pending_ops
+    assert [kind for kind, _ in snapshot] == ["add", "add", "remove"]
+
+    for _ in range(6):
+        monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+        memory.get_recent_context()
+        assert memory._pending_ops == snapshot, (
+            "MISCONF 服务端写故障不能丢弃排队操作（含删除）"
+        )
+        with module._PENDING_JOURNALS_LOCK:
+            journal = module._PENDING_JOURNALS[memory.key]
+        assert journal.stuck == ("", 0), "服务端状态错误不能计入毒操作"
+
+    client.fail = False
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    assert memory.get_recent_context() == [], "恢复后按序：补写后再删除"
+    assert memory._pending_ops == []
+    assert client.data == []
+    print("✓ 重放中的 MISCONF 错误保留删除类队列")
 
 
 def test_truncate_replay_marker_uses_long_ttl(monkeypatch):
