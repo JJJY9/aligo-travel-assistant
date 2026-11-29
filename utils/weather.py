@@ -593,6 +593,24 @@ def _refund_upstream(token: float) -> None:
             pass
 
 
+class WeatherResult(dict):
+    """天气结果（与 dict 完全兼容）；``zero_upstream`` 表示本次未发出上游请求。
+
+    /api/weather 在调用前按 IP 记账；本地降级返回的 stale（降级窗口复用、
+    全局额度用尽、单飞等待耗尽、并发闸门拒绝）与缓存命中同属零上游，
+    端点据此归还本次额度。用属性而不是 JSON 键：不污染 CLI --json、
+    技能结果与共享缓存载荷。
+    """
+
+    zero_upstream: bool = False
+
+
+def _zero_upstream_result(data: dict[str, Any]) -> WeatherResult:
+    result = WeatherResult(data)
+    result.zero_upstream = True
+    return result
+
+
 def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
     """查询城市的实时天气与未来 3 天预报。
 
@@ -618,7 +636,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
     # 刚降级返回过（60 秒内）：直接复用旧数据，不重打已故障的上游
     degraded = _degraded_hit(key)
     if degraded is not None:
-        return degraded
+        return _zero_upstream_result(degraded)
 
     # 单飞：同一城市只让一个线程打上游，其余等待并复用结果。等待者每轮
     # event.wait(timeout*2+1) 后重新登记；轮次用尽仍无结果时按「服务繁忙」
@@ -640,7 +658,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
             degraded = _degraded_hit(key)
             if degraded is not None:
                 _finish_fetch(key, event)
-                return degraded
+                return _zero_upstream_result(degraded)
             try:
                 admitted_token = _admit_upstream()
             except WeatherError:
@@ -653,7 +671,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
                     _stored_at, stale = entry
                     logger.warning("天气上游额度用尽，沿用最近一次成功数据")
                     _store_degraded(key, stale)
-                    return stale
+                    return _zero_upstream_result(stale)
                 raise
             break
         # 等待领先线程：成功时缓存已写入，直接复用；失败或降级同理
@@ -666,7 +684,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
             raise WeatherError(failed)
         degraded = _degraded_hit(key)
         if degraded is not None:
-            return degraded
+            return _zero_upstream_result(degraded)
     else:
         # 本地单飞等待耗尽同属「本地繁忙」：与闸门繁忙同口径，有旧数据先沿用；
         # 仍不写失败缓存（不是上游故障）
@@ -675,7 +693,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
             _stored_at, stale = entry
             logger.warning("天气服务繁忙，沿用最近一次成功数据")
             _store_degraded(key, stale)
-            return stale
+            return _zero_upstream_result(stale)
         raise WeatherBusyError("天气服务繁忙，请稍后再试")
     try:
         return _fetch_weather_uncached(name, key, timeout)
@@ -693,7 +711,10 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
             _stored_at, stale = entry
             logger.warning("天气服务繁忙，沿用最近一次成功数据")
             _store_degraded(key, stale)
-            return stale
+            if getattr(exc, "upstream_request_sent", False):
+                # 上游 429 是真实发出的请求（已计费），不属于零上游
+                return stale
+            return _zero_upstream_result(stale)
         raise
     except WeatherError as exc:
         message = str(exc)

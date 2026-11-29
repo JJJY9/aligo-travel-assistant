@@ -699,6 +699,9 @@ def test_stale_cache_served_when_upstream_fails(monkeypatch):
     stale = weather.fetch_weather("北京")
     assert stale["stale"] is True
     assert stale["city"] == "北京"
+    assert getattr(stale, "zero_upstream", False) is False, (
+        "真实上游失败后沿用的旧数据发出过上游请求，不能标记零上游"
+    )
     assert weather._failures == {}, "沿用旧数据时不应记录失败缓存"
     print("✓ 上游故障时沿用 stale 窗口内的成功数据")
 
@@ -768,6 +771,9 @@ def test_degraded_reuse_window_and_expiry(monkeypatch):
     times["now"] += 30
     again = weather.fetch_weather("北京")
     assert again["stale"] is True
+    assert getattr(again, "zero_upstream", False) is True, (
+        "降级复用窗口内不再请求上游，属零上游返回"
+    )
     assert calls["n"] == failures, "复用窗口内不应重打已故障的上游"
 
     # 窗口过期：重新尝试上游（仍失败 → 再次降级，失败计数 +1）
@@ -1063,7 +1069,11 @@ def test_second_reclaim_follower_reuses_degraded(monkeypatch):
         failure_values=[None],
         degraded_values=[None, None, degraded],
     )
-    assert weather.fetch_weather("广州", timeout=0.01) is degraded
+    result = weather.fetch_weather("广州", timeout=0.01)
+    assert result == degraded, "复用降级旧数据的同一份内容"
+    assert getattr(result, "zero_upstream", False) is True, (
+        "等待者未发出上游请求，复用降级结果属零上游"
+    )
     print("✓ 二次等待：复用降级旧数据")
 
 
@@ -1234,6 +1244,9 @@ def test_quota_rejection_serves_stale_without_failure_cache(monkeypatch):
     )
     data = weather.fetch_weather("杭州")
     assert data["stale"] is True
+    assert getattr(data, "zero_upstream", False) is True, (
+        "全局额度用尽未发上游请求，stale 结果须标记零上游"
+    )
     assert calls == [], "额度用尽不能请求上游"
     assert "杭州" not in weather._failures, "全局额度错误不能按城市落失败缓存"
     print("✓ 额度用尽沿用旧数据且不钉死城市")
@@ -1299,8 +1312,34 @@ def test_follower_wait_exhaustion_serves_stale(monkeypatch):
     monkeypatch.setattr(weather, "_claim_fetch", lambda name: (False, _FakeEvent()))
     data = weather.fetch_weather("北京")
     assert data.get("stale") is True
+    assert getattr(data, "zero_upstream", False) is True, (
+        "单飞等待耗尽未发上游请求，stale 结果须标记零上游"
+    )
     assert weather._failure_hit(key) is None
     print("✓ 单飞等待耗尽时沿用旧数据而不是报繁忙")
+
+
+def test_busy_gate_stale_is_zero_upstream(monkeypatch):
+    """并发闸门繁忙但有旧数据：零上游 stale，标记 zero_upstream 并退上游额度。"""
+    key = weather._cache_key("闸门降级测试城")
+    with weather._cache_lock:
+        weather._cache[key] = (
+            time.monotonic() - weather.CACHE_TTL_SEC - 10,
+            {"city": "闸门降级测试城", "current": {}, "daily": []},
+        )
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(weather, "_upstream_slots", slots)
+    try:
+        data = weather.fetch_weather("闸门降级测试城", timeout=0.01)
+    finally:
+        slots.release()
+    assert data["stale"] is True
+    assert getattr(data, "zero_upstream", False) is True
+    assert len(weather._upstream_calls) == 0, (
+        "闸门繁忙未发上游请求：窗口额度必须退还"
+    )
+    print("✓ 闸门繁忙 stale 标记零上游并退上游额度")
 
 
 def test_busy_gate_refunds_upstream_window(monkeypatch):
@@ -1708,6 +1747,7 @@ if __name__ == "__main__":
         test_shared_fill_respects_cache_limits,
         test_shared_cache_success_resets_redis_availability,
         test_follower_wait_exhaustion_serves_stale,
+        test_busy_gate_stale_is_zero_upstream,
         test_busy_gate_refunds_upstream_window,
         test_upstream_429_is_busy_without_failure_cache,
         test_shared_cache_rejects_future_fetched_at,
