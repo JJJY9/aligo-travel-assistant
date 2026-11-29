@@ -385,6 +385,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # wheel 安装后 PROJECT_ROOT 是 site-packages：数据目录按运行形态选择
 # （ALIGO_DATA_DIR / 用户数据目录），重建 venv 不会丢用户记忆
 MEMORY_DIR = default_data_root() / "memory"
+_DEFAULT_MEMORY_DIR = MEMORY_DIR
+
+
+def memory_dir() -> Path:
+    """调用时解析记忆目录（与 ConversationRuntime / CLI 同口径）。
+
+    MEMORY_DIR 在 import 时求值；测试 / 嵌入方 monkeypatch 该常量重定向
+    目录时沿用替换值，否则跟随 default_data_root()——避免同进程重新
+    create_app、chdir 或运行期改 ALIGO_DATA_DIR 后，面板读旧目录而聊天
+    写新目录，用户在面板与导出里「丢数据」。
+    """
+    if MEMORY_DIR != _DEFAULT_MEMORY_DIR:
+        return Path(MEMORY_DIR)
+    return default_data_root() / "memory"
 # 未匹配路由（404）的指标路径统一取值，避免任意路径撑爆指标基数；
 # 方法不符（405）是 partial match，按注册路由模板计标签（端点未执行，
 # 只计请求数、不进耗时窗口）
@@ -579,6 +593,43 @@ def _test_client_host_allowed() -> bool:
     return _env_bool("ALIGO_TEST_CLIENT", False)
 
 
+@functools.lru_cache(maxsize=8)
+def _allowed_host_patterns(configured: str) -> tuple[str, ...]:
+    """解析 ALIGO_ALLOWED_HOSTS（按原始串缓存；无效条目告警一次）。
+
+    逐项剥离成对引号后与请求 Host 同一归一化：操作员按地址栏写
+    ``域名:端口`` 时必须能匹配。协议 / 路径 / 裸 ``*`` / 前导点等写法
+    归一化后为空或永不命中：此前静默丢弃，运维看到全站 400 却不知道
+    白名单条目被判无效。缓存键是原始环境变量串——测试 monkeypatch 改
+    env 后仍生效，且不会每个被拒请求都刷一遍告警。
+    """
+    patterns: list[str] = []
+    for item in str(configured or "").split(","):
+        item = item.strip().strip("\"'").strip()
+        if not item:
+            continue
+        pattern = _normalized_allowed_host(item)
+        if not pattern:
+            # 非 ASCII 的 IDN 转换失败已在 _idna_ascii_host 告警，避免重复
+            if item.isascii():
+                logger.warning(
+                    "ALIGO_ALLOWED_HOSTS 条目无效，已忽略：%r（只接受 "
+                    "域名[:端口] 或 *.后缀；不要写协议、路径）",
+                    item[:100],
+                )
+            continue
+        if pattern.startswith("."):
+            # 前导点（cookie 域习惯）保留后只匹配字面 Host，等于永不命中
+            logger.warning(
+                "ALIGO_ALLOWED_HOSTS 条目无效，已忽略：%r（前导点形式永不"
+                "匹配浏览器 Host；请写裸域名或 *.后缀）",
+                item[:100],
+            )
+            continue
+        patterns.append(pattern)
+    return tuple(patterns)
+
+
 def _is_allowed_host(host: str) -> bool:
     """判定已归一化的 Host 是否允许（IP 字面量 / localhost / 白名单）。"""
     if not host:
@@ -600,13 +651,7 @@ def _is_allowed_host(host: str) -> bool:
         .replace("\ufeff", "")
         .strip()
     )
-    for item in configured.split(","):
-        item = item.strip().strip("\"'").strip()
-        # 配置项与请求 Host 同一归一化：操作员按地址栏写 ``域名:端口``
-        # 时必须能匹配（此前只对请求侧剥端口，配置侧永不命中、全站 400）
-        pattern = _normalized_allowed_host(item)
-        if not pattern:
-            continue
+    for pattern in _allowed_host_patterns(configured):
         if pattern.startswith("*.") and host.endswith(pattern[1:]):
             return True
         if host == pattern:
@@ -3977,7 +4022,7 @@ def _quarantined_memory_backup(
     数据」，/api/export 返回 200 空备份、会话导出返回 404。
     主文件存在（用户已用备份恢复）时不拦截。
     """
-    directory = base_dir if base_dir is not None else MEMORY_DIR
+    directory = base_dir if base_dir is not None else memory_dir()
     base = directory / f"{user_id}.json"
     if base.exists():
         return None
@@ -4041,7 +4086,7 @@ def _open_long_term(
     try:
         store = create_long_term_memory(
             user_id,
-            str(MEMORY_DIR),
+            str(memory_dir()),
             strict=strict,
             allow_quarantined=allow_quarantined,
         )
@@ -4440,7 +4485,7 @@ def _reject_oversized_json_export(user_id: str) -> None:
 
     if STORAGE_CONFIG.get("postgres_dsn"):
         return
-    path = Path(MEMORY_DIR) / f"{user_id}.json"
+    path = memory_dir() / f"{user_id}.json"
     try:
         size = path.stat().st_size
     except OSError:

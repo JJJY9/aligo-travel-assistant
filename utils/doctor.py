@@ -817,6 +817,37 @@ async def check_llm_connectivity() -> CheckResult:
     return CheckResult("LLM 连通性", STATUS_FAIL, _redact_secret(message)[:150])
 
 
+def check_data_dir() -> CheckResult:
+    """检查运行期数据根可写（长期记忆 / 检查点 / wheel 知识库都在这里）。
+
+    ALIGO_DATA_DIR 指向普通文件 / 无权限目录 / 错误盘符时，所有读写长期
+    记忆的 Web 接口统一 503，而 doctor 与 /api/health 此前全绿。mkdir
+    成功不代表可写（只读挂载 / ACL），用临时文件做一次真实写探测并自动
+    删除。
+    """
+    import os
+    import tempfile
+
+    from utils.paths import default_data_root
+
+    target = default_data_root() / "memory"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=target, prefix=".doctor-", delete=True
+        ):
+            pass
+    except Exception as exc:  # noqa: BLE001 - 可写性检查失败属于检查结果
+        configured = os.environ.get("ALIGO_DATA_DIR") or "未设置"
+        return CheckResult(
+            "数据目录",
+            STATUS_FAIL,
+            f"不可写：{target}（ALIGO_DATA_DIR={configured}）："
+            f"{_redact_secret(exc)[:120]}",
+        )
+    return CheckResult("数据目录", STATUS_OK, str(target))
+
+
 def run_doctor_offline() -> list[CheckResult]:
     """执行同步检查项（供线程池调用，避免阻塞事件循环）。
 
@@ -829,6 +860,7 @@ def run_doctor_offline() -> list[CheckResult]:
     results.append(check_config())
     results.append(check_version_consistency())
     results.append(check_skills())
+    results.append(check_data_dir())
     results.append(check_storage())
     results.append(check_model_files())
     results.append(check_knowledge_base())

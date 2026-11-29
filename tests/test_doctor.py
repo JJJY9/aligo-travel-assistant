@@ -169,6 +169,35 @@ def test_model_dir_fallback_outside_checkout_uses_runtime_root(monkeypatch, tmp_
     print("✓ wheel / ALIGO_DATA_DIR 下回退路径为数据根口径")
 
 
+def test_model_dir_fallback_accepts_any_relative_outside_checkout(
+    monkeypatch, tmp_path
+):
+    """任意相对路径（如 ./models/x）在 wheel / 数据根部署下也回退到数据根。"""
+    from config import RAG_CONFIG
+    from utils import paths as paths_module
+    from utils.doctor import _default_model_dir
+    from utils.skill_paths import resolve_skills_root
+
+    monkeypatch.setattr(paths_module, "default_data_root", lambda: tmp_path)
+    monkeypatch.setattr(paths_module, "is_source_checkout", lambda *a, **k: False)
+    monkeypatch.setitem(
+        RAG_CONFIG, "embedding_model", "./models/custom-test-embed"
+    )
+    assert _default_model_dir() == tmp_path / "models" / "custom-test-embed"
+
+    # 源码 checkout 下保持历史回退（技能安装根），不受本改动影响
+    monkeypatch.setattr(paths_module, "is_source_checkout", lambda *a, **k: True)
+    monkeypatch.setitem(
+        RAG_CONFIG, "embedding_model", "data/models/custom-test-embed"
+    )
+    expected = (
+        Path(resolve_skills_root()).parent.parent
+        / "data/models/custom-test-embed"
+    )
+    assert _default_model_dir() == expected
+    print("✓ 非 data/ 前缀相对路径同样回退数据根")
+
+
 def test_version_consistency(monkeypatch):
     from utils import version as version_module
 
@@ -725,6 +754,31 @@ def test_report_table_escapes_markup_and_controls():
     print("✓ doctor 表格转义标记并剥离终端控制序列")
 
 
+def test_data_dir_unwritable_fails(monkeypatch, tmp_path):
+    """ALIGO_DATA_DIR 指向不可用路径时 doctor 必须 FAIL（此前全绿）。"""
+    from utils import doctor as doctor_module
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr("utils.paths.default_data_root", lambda: blocker)
+    result = doctor_module.check_data_dir()
+    assert result.status == STATUS_FAIL, result
+    assert "ALIGO_DATA_DIR" in result.detail, result.detail
+    print("✓ doctor 数据目录不可用 FAIL")
+
+
+def test_data_dir_writable_ok(monkeypatch, tmp_path):
+    """可写数据根：创建 memory 目录并清理写探测临时文件。"""
+    from utils import doctor as doctor_module
+
+    monkeypatch.setattr("utils.paths.default_data_root", lambda: tmp_path)
+    result = doctor_module.check_data_dir()
+    assert result.status == STATUS_OK, result
+    assert (tmp_path / "memory").is_dir()
+    assert not list((tmp_path / "memory").glob(".doctor-*"))
+    print("✓ doctor 数据目录可写 OK")
+
+
 def test_run_doctor_without_network():
     results = asyncio.run(run_doctor(include_network=False))
     names = [r.name for r in results]
@@ -733,6 +787,7 @@ def test_run_doctor_without_network():
     assert "大模型配置" in names
     assert "版本一致性" in names
     assert "技能目录" in names
+    assert "数据目录" in names
     assert "记忆存储" in names
     assert "嵌入模型文件" in names
     assert "RAG 知识库" in names
@@ -1316,6 +1371,9 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_model_dir_follows_runtime_data_root": "需要 tmp_path 夹具",
     "test_model_dir_accepts_models_without_data_prefix": "需要 tmp_path 夹具",
     "test_model_dir_fallback_outside_checkout_uses_runtime_root": "需要 tmp_path 夹具",
+    "test_model_dir_fallback_accepts_any_relative_outside_checkout": "需要 tmp_path 夹具",
+    "test_data_dir_unwritable_fails": "需要 tmp_path 夹具",
+    "test_data_dir_writable_ok": "需要 tmp_path 夹具",
     "test_doctor_rejects_unknown_flag": "需要 capsys 夹具",
 }
 

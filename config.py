@@ -3,10 +3,12 @@ Configuration for the Aligo Multi-Agent System
 """
 import logging
 import importlib.util
+import ipaddress
 import math
 import os
+import re
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypeVar, TypedDict, cast
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,11 @@ def _env_int(name: str, default: int) -> int:
     raw = _strip_injected_quotes(
         os.environ.get(name, str(default)).replace("\ufeff", "").strip()
     )
+    if not raw:
+        # Docker ``-e VAR=`` / K8s 模板渲染出的空串按未设置处理：与
+        # _env_str / _env_bool 同口径。此前空串会走 int("") 失败分支，
+        # 打出「不是整数」的误导性告警，让运维去排查一个等于未设置的变量
+        return default
     try:
         return int(raw)
     except ValueError:
@@ -75,6 +82,9 @@ def _env_float(name: str, default: float) -> float:
     raw = _strip_injected_quotes(
         os.environ.get(name, str(default)).replace("\ufeff", "").strip()
     )
+    if not raw:
+        # 空注入按未设置处理（与 _env_int / _env_str / _env_bool 同口径）
+        return default
     try:
         value = float(raw)
     except ValueError:
@@ -121,6 +131,58 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
+_NumT = TypeVar("_NumT", int, float)
+
+
+def _clamp_warn(
+    name: str,
+    value: _NumT,
+    low: _NumT,
+    high: _NumT | None = None,
+    hint: str = "",
+) -> _NumT:
+    """数值越界钳制并告警（与文件内其它钳制项同口径）。
+
+    静默钳制会把一次笔误（``RAG_MIN_SCORE=50``）变成看不见的行为：阈值
+    被钳到 1.0 后所有证据都低于门槛、知识问答全部回答「未找到相关信息」，
+    排障会被误判成知识库为空。
+    """
+    clamped = max(low, value) if high is None else max(low, min(high, value))
+    if clamped != value:
+        bound = f">= {low:g}" if high is None else f"{low:g}..{high:g}"
+        logger.warning(
+            "环境变量 %s=%r 超出范围（需 %s%s），按 %s 处理",
+            name,
+            value,
+            bound,
+            hint,
+            f"{clamped:g}",
+        )
+    return clamped
+
+
+_SECRETISH_RE = re.compile(r"(?i)\b(?:sk|rk|ak)-[A-Za-z0-9_-]{6,}")
+
+
+def _config_local_problem(exc: BaseException) -> str:
+    """把 config_local.py 的加载失败转成一行提示（不回显源码行）。
+
+    语法错误 / 运行期异常的 traceback 会原样打印出错源码行——密钥通常就
+    写在该行，引号未闭合时完整密钥随启动日志进入 journald / docker logs。
+    NameError 的异常文本也会带出标识符本身（缺引号时就是裸密钥），一并
+    按 ``sk-`` 前缀脱敏。
+    """
+    where = ""
+    if isinstance(exc, SyntaxError) and exc.lineno:
+        where = f"，第 {exc.lineno} 行"
+    detail = exc.msg if isinstance(exc, SyntaxError) else str(exc)[:160]
+    detail = _SECRETISH_RE.sub("sk-***", detail)
+    return (
+        f"config_local.py{where} 无法加载（{type(exc).__name__}: {detail}），"
+        "请修正或删除该文件后重试"
+    )
+
+
 # 密钥必须 strip：复制粘贴带尾随空格 / 换行时，httpx 会拒绝非法 header
 # 值（Bearer sk-xxx␠），所有请求变成「Connection error」且异常链带完整
 # 密钥进日志；纯空白值按未设置处理（否则会阻止回退 config_local.py）
@@ -152,12 +214,17 @@ if not _api_key:
             )
             if spec is not None and spec.loader is not None:
                 module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
+                try:
+                    spec.loader.exec_module(module)
+                except Exception as inner:  # noqa: BLE001 - 转一行提示
+                    raise RuntimeError(_config_local_problem(inner)) from None
                 _api_key = _strip_injected_quotes(
                     str(getattr(module, "API_KEY", "") or "")
                     .replace("\ufeff", "")
                     .strip()
                 )
+    except Exception as exc:  # noqa: BLE001 - 语法错误等不得回显源码行
+        raise RuntimeError(_config_local_problem(exc)) from None
 
 
 class LLMConfig(TypedDict):
@@ -286,26 +353,38 @@ RAG_CONFIG: RAGConfig = {
     "embedding_model": _env_str(
         "RAG_EMBEDDING_MODEL", "data/models/bge-small-zh-v1.5"
     ),
-    # 问答检索阈值可用 RAG_MIN_SCORE 覆盖（钳制到 0–1）
-    "min_score": min(1.0, max(0.0, _env_float("RAG_MIN_SCORE", 0.5))),
+    # 问答检索阈值可用 RAG_MIN_SCORE 覆盖（钳制到 0–1；越界告警——
+    # >1 会让全部证据低于门槛、知识问答全部拒答，<0 等于完全不过滤）
+    "min_score": _clamp_warn(
+        "RAG_MIN_SCORE",
+        _env_float("RAG_MIN_SCORE", 0.5),
+        0.0,
+        1.0,
+        "（>1 会让全部证据低于阈值、知识问答全部拒答；<0 等于不过滤）",
+    ),
     # 混合检索（v2.0）：默认开启；BM25 索引构建失败时自动退回纯向量。
     # 重排模型（如 BAAI/bge-reranker-base）留空表示不加载，避免默认
     # 拉取额外模型；启用后对候选做 cross-encoder 精排（混合检索与纯
     # 向量回退路径同序执行）。
     "hybrid_enabled": _env_bool("RAG_HYBRID_ENABLED", True),
-    "hybrid_candidates": max(
-        1, min(200, _env_int("RAG_HYBRID_CANDIDATES", 20))
+    "hybrid_candidates": _clamp_warn(
+        "RAG_HYBRID_CANDIDATES", _env_int("RAG_HYBRID_CANDIDATES", 20), 1, 200
     ),
-    "rrf_k": max(1, _env_int("RAG_RRF_K", 60)),
+    "rrf_k": _clamp_warn("RAG_RRF_K", _env_int("RAG_RRF_K", 60), 1),
     "rerank_model": _env_str("RAG_RERANK_MODEL", ""),
-    "rerank_candidates": max(
-        1, min(200, _env_int("RAG_RERANK_CANDIDATES", 20))
+    "rerank_candidates": _clamp_warn(
+        "RAG_RERANK_CANDIDATES", _env_int("RAG_RERANK_CANDIDATES", 20), 1, 200
     ),
-    "bm25_max_docs": max(1, _env_int("RAG_BM25_MAX_DOCS", 20000)),
+    "bm25_max_docs": _clamp_warn(
+        "RAG_BM25_MAX_DOCS", _env_int("RAG_BM25_MAX_DOCS", 20000), 1
+    ),
     # 片段数超过 bm25_max_docs 是确定性失败：短 TTL 重试只会每分钟重扫
     # 上限，单独使用更长退避（写操作 bump 版本号仍会立即重试）
-    "bm25_over_limit_ttl_sec": max(
-        1, min(3600, _env_int("RAG_BM25_OVER_LIMIT_TTL_SEC", 600))
+    "bm25_over_limit_ttl_sec": _clamp_warn(
+        "RAG_BM25_OVER_LIMIT_TTL_SEC",
+        _env_int("RAG_BM25_OVER_LIMIT_TTL_SEC", 600),
+        1,
+        3600,
     ),
     # 0 / 负数留到下面统一钳制：消费方按 (now - cached) <= ttl 判定，
     # 0 会让缓存永不命中、每次问答都在请求线程重建索引（数万片段）
@@ -328,7 +407,9 @@ if RAG_CONFIG["bm25_ttl_sec"] < 1:
 # attempts 上限 3，默认 1（一次重生成；仍失败则保留问题列表返回）。
 PLAN_CONFIG: PlanConfig = {
     "repair_enabled": _env_bool("PLAN_REPAIR_ENABLED", True),
-    "max_repair_attempts": max(0, min(3, _env_int("PLAN_REPAIR_ATTEMPTS", 1))),
+    "max_repair_attempts": _clamp_warn(
+        "PLAN_REPAIR_ATTEMPTS", _env_int("PLAN_REPAIR_ATTEMPTS", 1), 0, 3
+    ),
 }
 
 # 存储后端（生产模式可选；未配置或连接失败时自动回退本地实现）：
@@ -372,6 +453,12 @@ RESILIENCE_CONFIG: ResilienceConfig = {
     "circuit_half_open_successes": 2,      # 半开状态下连续成功多少次后关闭
     "health_check_timeout_sec": 10.0,      # 健康检查请求超时（秒）
 }
+
+# 单个子智能体 reply 的执行上限（秒，含懒加载与内部重试 / 修复轮）：
+# 编排层用 asyncio.wait_for 包裹每次 reply。plan-trip 这类单次 reply 内
+# 串行多轮模型调用的技能必须在同一上限内提前停止「注定来不及」的修复
+# 轮，否则已生成（且已计费）的行程会被整体取消丢弃。
+AGENT_EXEC_TIMEOUT_SEC = 300.0
 
 # 对话接口限流（进程内滑动窗口；用于本地演示 / 简单防滥用）
 #   CHAT_RATE_LIMIT      单个用户（客户端 + 用户 ID）窗口内允许的对话请求数（默认 30）
@@ -519,3 +606,25 @@ if not 1 <= _hops_value <= 8:
         "TRUST_PROXY_HOPS=%s 非法（需 1..8），按 1 处理", _hops_value
     )
     RATE_LIMIT_CONFIG["trust_proxy_hops"] = 1
+
+# TRUSTED_PROXY_CIDRS 是唯一延迟到首个请求才解析的限流配置
+# （webapp.server._trusted_proxy_networks 的 lru_cache）：启动期无提示，
+# 部署笔误只能从运行日志倒推。这里按同一清洗口径（strip、逐项去成对
+# 引号、跳过空项）做一次只读校验并告警，不改配置值本身。
+_trusted_cidr_valid = 0
+for _cidr_item in str(RATE_LIMIT_CONFIG["trusted_proxy_cidrs"]).split(","):
+    _cidr_item = _cidr_item.strip().strip("\"'").strip()
+    if not _cidr_item:
+        continue
+    try:
+        ipaddress.ip_network(_cidr_item, strict=False)
+    except ValueError:
+        logger.warning("TRUSTED_PROXY_CIDRS 项 %r 非法，已忽略", _cidr_item)
+    else:
+        _trusted_cidr_valid += 1
+if RATE_LIMIT_CONFIG["trust_proxy_headers"] and _trusted_cidr_valid == 0:
+    logger.warning(
+        "TRUST_PROXY_HEADERS 已开启但 TRUSTED_PROXY_CIDRS 没有有效网段："
+        "X-Forwarded-For 将被整体忽略，所有客户端共用 TCP 对端（代理）"
+        "地址的限流桶，少量请求即可让整批用户 429；请配置代理来源网段"
+    )

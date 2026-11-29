@@ -387,6 +387,57 @@ def test_repair_retries_use_latest_version():
     print("✓ 多次修复基于最近版本收敛")
 
 
+def test_repair_skipped_when_deadline_exceeded():
+    """剩余预算不够一轮模型调用时不再发起修复轮，保留原行程与问题列表。"""
+    import config
+
+    module = _load_plan_module()
+
+    def _activity(title, cost):
+        return {"time": "09:00-12:00", "title": title, "cost": cost}
+
+    first = json.loads(
+        _plan([{"day": 1, "activities": [_activity("西湖", 400)]}], 400)
+    )
+    model = _ScriptedModel([json.dumps(first, ensure_ascii=False)])
+    agent = module.ItineraryPlanningAgent(
+        name="ItineraryPlanningAgent", model=model
+    )
+    previous = dict(config.PLAN_CONFIG)
+    config.PLAN_CONFIG["repair_enabled"] = True
+    config.PLAN_CONFIG["max_repair_attempts"] = 2
+
+    class _Clock:
+        def __init__(self):
+            self.now = 0.0
+
+        def monotonic(self):
+            self.now += 10_000.0
+            return self.now
+
+    original_time = module.time
+    module.time = _Clock()
+    try:
+        out = asyncio.run(
+            agent.reply(
+                Msg(
+                    name="orchestrator",
+                    content=_payload("去杭州玩2天，预算1000元，一定要去灵隐寺"),
+                    role="user",
+                )
+            )
+        )
+    finally:
+        module.time = original_time
+        config.PLAN_CONFIG.clear()
+        config.PLAN_CONFIG.update(previous)
+    result = json.loads(out.content)
+    assert len(model.prompts) == 1, "预算不足时不得发起修复轮"
+    assert result["validation"]["passed"] is False
+    assert result["validation"]["issues"], "问题列表必须随原行程返回"
+    print("✓ 修复轮剩余预算不足时提前停止")
+
+
 def test_repair_prompt_keeps_valid_json_for_long_plan():
     """长行程的「上一版」必须结构感知裁剪，不能截成半截 JSON。"""
     module = _load_plan_module()
@@ -554,6 +605,7 @@ if __name__ == "__main__":
     test_plan_constraints_use_original_user_query()
     test_plan_prompt_neutralizes_user_query_and_preferences()
     test_repair_retries_use_latest_version()
+    test_repair_skipped_when_deadline_exceeded()
     test_repair_prompt_keeps_valid_json_for_long_plan()
     test_unscheduled_schedule_does_not_demand_full_coverage()
     test_unscheduled_must_see_not_demanded_by_validation()

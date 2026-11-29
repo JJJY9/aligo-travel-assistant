@@ -3135,6 +3135,41 @@ def test_rerank_real_failure_still_latches_instance(monkeypatch):
     print("✓ 真实加载失败仍闩死本实例")
 
 
+def test_rerank_resolves_relative_local_path(monkeypatch, tmp_path):
+    """相对本地重排路径按嵌入模型同一锚点解析（不依赖进程 CWD）。"""
+    import utils.reranker_model as reranker_model
+    from config import RAG_CONFIG
+    from utils import paths as paths_module
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent._reranker = None
+    agent._reranker_failed = False
+    calls: list[str] = []
+    monkeypatch.setattr(
+        reranker_model,
+        "get_shared_cross_encoder",
+        lambda name: calls.append(name),
+    )
+    monkeypatch.setattr(paths_module, "default_data_root", lambda: tmp_path)
+    model_dir = tmp_path / "models" / "bge-reranker-base"
+    model_dir.mkdir(parents=True)
+    monkeypatch.setitem(RAG_CONFIG, "rerank_model", "./models/bge-reranker-base")
+    docs = [{"id": 1, "content": "住宿标准", "distance": 0.8}]
+    agent._rerank_documents("住宿标准", [dict(doc) for doc in docs])
+    assert len(calls) == 1
+    assert Path(calls[0]) == model_dir.resolve(), calls
+
+    # HuggingFace ID 原样透传，不做本地路径解析
+    calls.clear()
+    agent._reranker = None
+    agent._reranker_failed = False
+    monkeypatch.setitem(RAG_CONFIG, "rerank_model", "BAAI/bge-reranker-base")
+    agent._rerank_documents("住宿标准", [dict(doc) for doc in docs])
+    assert calls == ["BAAI/bge-reranker-base"], calls
+    print("✓ 重排模型相对路径按锚点解析，HF ID 原样透传")
+
+
 def test_add_documents_batches_embedding(monkeypatch):
     """add_documents 一次批量 encode：逐条前向 pass 在写锁内放大导入耗时。"""
     module = _load_skill_module("ask-question")

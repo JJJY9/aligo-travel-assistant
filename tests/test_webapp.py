@@ -9324,6 +9324,71 @@ def test_allowed_hosts_env_strips_injected_quotes(monkeypatch):
     print("✓ ALIGO_ALLOWED_HOSTS 去成对引号（整段 / 逐项）")
 
 
+def test_allowed_hosts_invalid_entries_warn(monkeypatch, caplog):
+    """协议 / 路径 / 裸 * / 前导点条目应告警且只告警一次（此前静默丢弃）。"""
+    import logging
+
+    from webapp import server as server_module
+
+    monkeypatch.setenv(
+        "ALIGO_ALLOWED_HOSTS",
+        "https://aligo.example.com,aligo.example.com/path,*,.example.com",
+    )
+    with caplog.at_level(logging.WARNING, logger=server_module.logger.name):
+        assert server_module._host_allowed("aligo.example.com") is False
+        assert server_module._host_allowed("aligo.example.com") is False
+    invalid = [r for r in caplog.records if "条目无效" in r.getMessage()]
+    # 4 个非法条目各告警一次；同值重复调用不应刷屏（按原始串缓存）
+    assert len(invalid) == 4, [r.getMessage() for r in caplog.records]
+    print("✓ ALIGO_ALLOWED_HOSTS 非法条目告警一次")
+
+
+def test_allowed_hosts_mixed_valid_invalid(monkeypatch, caplog):
+    """非法条目告警不影响合法条目命中（精确 / 通配 / 端口）。"""
+    import logging
+
+    from webapp import server as server_module
+
+    monkeypatch.setenv(
+        "ALIGO_ALLOWED_HOSTS",
+        "https://bad.example.com,*.example.com,aligo.lan:8000",
+    )
+    with caplog.at_level(logging.WARNING, logger=server_module.logger.name):
+        assert server_module._host_allowed("box.example.com")
+        assert server_module._host_allowed("aligo.lan:8000")
+    invalid = [r for r in caplog.records if "条目无效" in r.getMessage()]
+    assert len(invalid) == 1, [r.getMessage() for r in caplog.records]
+    print("✓ ALIGO_ALLOWED_HOSTS 合法条目不受非法条目影响")
+
+
+def test_memory_dir_follows_data_root_and_override(monkeypatch, tmp_path):
+    """memory_dir() 调用时解析数据根，并兼容 MEMORY_DIR monkeypatch 钩子。"""
+    from webapp import server as server_module
+
+    monkeypatch.setattr(
+        server_module, "MEMORY_DIR", server_module._DEFAULT_MEMORY_DIR
+    )
+    monkeypatch.setattr(server_module, "default_data_root", lambda: tmp_path)
+    assert server_module.memory_dir() == tmp_path / "memory"
+
+    captured = {}
+
+    def fake_create(user_id, storage_path, **kwargs):
+        captured["path"] = storage_path
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(server_module, "create_long_term_memory", fake_create)
+    with pytest.raises(Exception):
+        server_module._open_long_term("user_ok")
+    assert Path(captured["path"]) == tmp_path / "memory", captured
+
+    # 既有测试按 MEMORY_DIR 重定向目录：替换值必须优先于环境解析
+    override = tmp_path / "override"
+    monkeypatch.setattr(server_module, "MEMORY_DIR", override)
+    assert server_module.memory_dir() == override
+    print("✓ memory_dir() 跟随数据根 / 兼容 MEMORY_DIR 覆盖")
+
+
 def test_trusted_proxy_cidrs_env_strips_injected_quotes():
     """逐项引号注入的 TRUSTED_PROXY_CIDRS 仍能命中（与 ALLOWED_HOSTS 同口径）。"""
     from webapp import server as server_module

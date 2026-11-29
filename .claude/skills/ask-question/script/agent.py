@@ -1012,6 +1012,23 @@ class RAGKnowledgeAgent(AgentBase):
             return documents
         if not model_name or self._reranker_failed:
             return documents
+        if self._looks_like_filesystem_path(model_name):
+            # 与嵌入模型同一解析口径：CrossEncoder 只按进程 CWD 解析
+            # 相对名，systemd / 容器 / console script 下 CWD 不是仓库根
+            # 时本地模型永远找不到、精排静默退回 RRF。解析不到时保持
+            # 原值——HuggingFace 模型 ID 与不存在名字的既有行为不变。
+            path_obj = Path(model_name).expanduser()
+            if not path_obj.is_absolute():
+                resolved = next(
+                    (
+                        candidate
+                        for candidate in self._model_path_candidates(path_obj)
+                        if candidate.exists()
+                    ),
+                    None,
+                )
+                if resolved is not None:
+                    model_name = str(resolved.resolve())
         if self._reranker is None:
             try:
                 # 进程级共享：Web 每个会话各有一个 RAGKnowledgeAgent 实例，

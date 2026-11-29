@@ -138,6 +138,6 @@ def knowledge_path_encoding_hint(
         )
     return (
         "知识库路径含非 ASCII 字符，Windows 下 Milvus Lite 无法把索引写入磁盘"
-        "（重启后集合加载失败）；请把 ALIGO_DATA_DIR（或 ALIGO_SKILLS_DIR）"
-        "指向纯英文路径后重建知识库"
+        "（重启后集合加载失败）；请把 ALIGO_DATA_DIR 指向纯英文路径后重建知识库"
+        "（wheel 安装下知识库跟随 ALIGO_DATA_DIR，ALIGO_SKILLS_DIR 不移动它）"
     )

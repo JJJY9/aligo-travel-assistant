@@ -529,7 +529,7 @@ python cli.py
 | `help` | 显示帮助信息 |
 | `status` | 查看当前状态和记忆 |
 | `health` | 检查 LLM 服务是否可用并显示熔断器状态 |
-| `doctor` | 环境自检：依赖 / API Key / 记忆存储后端 / 嵌入模型文件 / 知识库 / LLM 连通性 |
+| `doctor` | 环境自检：依赖 / API Key / 数据目录可写性 / 记忆存储后端 / 嵌入模型文件 / 知识库 / LLM 连通性 |
 | `clear` | 清空当前任务（保留长期记忆） |
 | `history` | 查看历史行程 |
 | `preferences` | 查看用户偏好 |
@@ -590,7 +590,7 @@ python cli.py eval --json | jq -e '.skipped or (.ok and .hit5 >= 0.8)'
 
 > **排障提示**：启动时若出现 `No sentence-transformers model found ... mean pooling` 警告，说明本地模型目录缺少 `modules.json` / `1_Pooling/config.json` 等元数据文件（通常只复制了权重文件）。从 HuggingFace 下载完整模型仓库文件即可消除；`doctor` 会检查并提示。
 >
-> Milvus Lite 3.x 在**非 ASCII 路径**（例如用户名含中文的 `C:\Users\张三\...`）下可能无法写 Faiss 索引（`FileIOWriter ... No such file or directory`）。请把项目放在纯英文路径（如 `D:\Code\chailv`）后重新初始化知识库。wheel 安装时知识库默认在 `%LOCALAPPDATA%\aligo\data\rag_knowledge`，中文 Windows 用户名下同样命中该限制——唯一规避是把 `ALIGO_DATA_DIR`（或 `ALIGO_SKILLS_DIR`）指向纯英文目录；初始化脚本会提前失败并给出该提示，而不是「成功」后重启即不可用。
+> Milvus Lite 3.x 在**非 ASCII 路径**（例如用户名含中文的 `C:\Users\张三\...`）下可能无法写 Faiss 索引（`FileIOWriter ... No such file or directory`）。请把项目放在纯英文路径（如 `D:\Code\chailv`）后重新初始化知识库。wheel 安装时知识库默认在 `%LOCALAPPDATA%\aligo\data\rag_knowledge`，中文 Windows 用户名下同样命中该限制——wheel 安装下请把 `ALIGO_DATA_DIR` 指向纯英文目录（`ALIGO_SKILLS_DIR` 不移动 wheel 知识库目录）；源码 checkout 下知识库固定在 `.claude/skills/ask-question/data/rag_knowledge`，可把技能目录复制到纯英文目录并用 `ALIGO_SKILLS_DIR` 指向。初始化脚本会提前失败并给出该提示，而不是「成功」后重启即不可用。
 
 ---
 
@@ -628,7 +628,7 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 - 所有 `/api/` 响应带 `X-Request-ID` 头（透传请求头中的值：只删除控制字符与空格等不可打印字符，保留 `:`、`/`、`+`、`=` 等可见 ASCII（trace parent / base64 形态可原样关联），超 64 字符截断；请求头缺失或清洗后为空时自动生成 12 位十六进制）；错误详情也会附带请求 ID，便于排查。
 - 访问日志默认输出单行文本（方法 / 路径 / 状态 / 耗时 / 请求 ID）；设置 `LOG_FORMAT=json` 后，应用日志（含访问日志）每行输出为**合法 JSON**（`time` / `level` / `logger` + `event=http_request` 等字段），便于日志采集与检索；uvicorn 自身的启动 / access 日志保持原格式。
 - 静态资源与 JSON 响应启用 gzip（≥1KB）；`/api/chat/stream` 的 SSE 事件流保持不压缩，避免缓冲破坏实时进度。
-- 系统自检：记忆面板「运行自检」调用 `/api/doctor`，展示 Python 版本、核心 / RAG 依赖、大模型配置、版本一致性（`pyproject.toml` / wheel 元数据 / `index.html` 静态资源 `?v=` / `utils/version.py`）、技能目录（发现数量）、记忆存储后端（配置 Redis / PostgreSQL 时检查连通性）、嵌入模型文件、知识库状态；勾选「检查 LLM 连通性」时额外发起一次真实健康检查（默认不请求网络）。
+- 系统自检：记忆面板「运行自检」调用 `/api/doctor`，展示 Python 版本、核心 / RAG 依赖、大模型配置、版本一致性（`pyproject.toml` / wheel 元数据 / `index.html` 静态资源 `?v=` / `utils/version.py`）、技能目录（发现数量）、数据目录可写性（`ALIGO_DATA_DIR` 指向不可用路径时长期记忆接口会全部 503，此项按真实写探测判定）、记忆存储后端（配置 Redis / PostgreSQL 时检查连通性）、嵌入模型文件、知识库状态；勾选「检查 LLM 连通性」时额外发起一次真实健康检查（默认不请求网络）。
 - 请求指标：`GET /api/metrics` 返回进程内 `/api` 请求计数（仅统计 `/api` 路由与 Host 白名单拒绝的探测；首页、`/static` 资源与 `/metrics` 抓取本身不计）、状态 / 方法分布、Top 路径（按路由模板聚合，如 `/api/sessions/{session_id}`；未匹配路径记为 `__unmatched__`，Host 白名单拒绝记为 `__host_rejected__`，路由前 413 与尾斜杠重定向按已知接口归一）、平均 / 最大 / P50 / P95 耗时（平均与最大为进程启动以来全部计时请求的累计口径，百分位基于最近 1000 个请求样本，两者窗口不同；流式与取消 / 客户端断开的 499 不计耗时；Host 拒绝探测、未匹配路径的 404、方法不符的 405 与尾斜杠 307/308 不受限流、可被扫描无限次触发，只计请求数、不进延迟分位；无计时样本时面板显示「—」）、熔断器状态（`opened_at` / `last_failure_time` 为本地墙钟秒，字段同锁读取）、缓存会话数，以及当前限流后端（Redis 共享 / 进程内）、是否降级与用户 / IP / 知识库 / 天气额度配置（请求指标多进程各自统计）；同时提供 Prometheus 文本端点 `GET /metrics`（含技能可用性与数量 `aligo_skills_ok` / `aligo_skills_count` / `aligo_skills_loadable`：`ok` 要求至少一个技能同时通过 SKILL.md 与 agent.py 的静态校验，`loadable` 给出可调度技能数，与 `/api/health` 的 `skills.ok` / `skills.loadable` 同口径），便于接入 Prometheus / Grafana，多实例需分别采集。
 
   Prometheus 抓取示例：
@@ -938,7 +938,7 @@ python -m webapp.server --port 8002   # 另一个进程 / 机器
 - **知识库目录在进程内固定**：`default_knowledge_dir()` 首次解析成功后固定在进程内（Skill 数据目录与项目根兼容目录二选一）——面板管理接口与 RAG 智能体始终使用同一个库，服务运行期间新建 / 迁移出另一个库目录不会出现「面板看似被清空、新增写进旧库」的分裂；切换库（重建 / 迁移）后请重启 Web 进程（或调用 `reset_default_knowledge_dir()`）。半初始化状态（库文件存在但集合缺失）下，管理接口与 `GET /api/knowledge`、`python cli.py doctor` 一致提示「集合不存在，请重新运行初始化脚本」。
 - **技能模块在进程内缓存**：`LazyAgentRegistry` 按技能脚本路径缓存已加载模块（同一技能的多个会话注册器共享模块与模块级状态）；运行中修改技能脚本 / SKILL.md 不会热更新，需重启进程生效（`ALIGO_SKILLS_DIR` 指向不同目录的技能互不串用）。
 - **技能元数据预算与重名**：SKILL.md 的 frontmatter `name` 会去首尾空白；同名技能按排序保留首个（目录名与 name 相同的目录优先）并向 stderr 告警（`doctor` 的「技能目录」检查同时报出重名）；description 单条 500 / 合计 4000 字符、技能名 80 字符、技能正文注入上限 20000 字符（超出截断并注明）——外部技能包写出超长元数据不会再撑爆每轮意图 prompt 或技能 prompt。
-- **非 ASCII 路径**：Milvus Lite 3.x 在含中文等非 ASCII 字符的目录下无法写入 Faiss 索引（同进程自检走内存索引仍会「通过」，重启后集合不可加载）；建议把项目放在纯英文路径（如 `D:\Code\chailv`）。wheel 安装的知识库固定在 `%LOCALAPPDATA%\aligo\data\rag_knowledge`，中文用户名下同样命中——请把 `ALIGO_DATA_DIR`（或 `ALIGO_SKILLS_DIR`）指向纯英文目录后重建。初始化脚本会提前失败并给出提示；状态接口在加载失败时也会直接给出该原因。
+- **非 ASCII 路径**：Milvus Lite 3.x 在含中文等非 ASCII 字符的目录下无法写入 Faiss 索引（同进程自检走内存索引仍会「通过」，重启后集合不可加载）；建议把项目放在纯英文路径（如 `D:\Code\chailv`）。wheel 安装的知识库固定在 `%LOCALAPPDATA%\aligo\data\rag_knowledge`，中文用户名下同样命中——请把 `ALIGO_DATA_DIR` 指向纯英文目录后重建（wheel 安装下 `ALIGO_SKILLS_DIR` 不移动知识库）。初始化脚本会提前失败并给出提示；状态接口在加载失败时也会直接给出该原因。
 - **请求指标是进程内统计**：多实例部署时 `/api/metrics` 只反映当前进程；限流在配置 `REDIS_URL` 后由 Redis 共享计数，未配置时为进程内实现。
 - **天气缓存**：`/api/weather` 的成功结果 10 分钟新鲜缓存默认在进程内；配置 `REDIS_URL` 时同时写入共享缓存（`aligo:weather:<城市>`，10 分钟 TTL），多实例直接复用、不再各自请求上游，Redis 故障进入 60 秒本地冷却后退回进程内。共享负载带抓取时刻并做结构与有限数值校验，回填进程内缓存按真实年龄计（10 分钟窗口不会因回填翻倍、stale 兜底窗口不被拉长）；同城并发合并（单飞）与失败 / 降级缓存仍在各进程内：多实例同时未命中的首个请求仍可能各自访问上游一次；失败缓存不共享，避免一个实例的上游故障把其它实例钉死。
 - **天气地理编码的英文别名**：中文城市名走 Open-Meteo 的 `language=zh` 索引；该索引对境外城市覆盖与排序不可靠（同名小城 / 村庄会排在前面，如「罗马」只命中澳大利亚 Roma）。常用境外城市（61 个，如东京、伦敦、纽约、罗马、巴黎、首尔、悉尼）通过内置别名表改查英文索引；未收录的境外中文小地名仍可能解析不准，查不到或结果明显不符时请改用英文城市名（如 `London`）。
