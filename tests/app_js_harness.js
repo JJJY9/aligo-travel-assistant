@@ -259,6 +259,7 @@ function buildEnv(source) {
     `
     // 覆盖前保留原函数引用：个别场景需要验证真实的渲染 / 编辑入口逻辑
     globalThis.__origRenderUserNode = renderUserNode;
+    globalThis.__origRenderAssistantNode = renderAssistantNode;
     globalThis.__origRenderHistory = renderHistory;
     globalThis.__origRefreshEditButtons = refreshEditButtons;
     globalThis.__origMarkActiveHistory = markActiveHistory;
@@ -7173,6 +7174,281 @@ async function scenarioKnowledgeRefreshRace(source) {
   };
 }
 
+async function scenarioWebappjsLogicR60(source) {
+  // 第 60 轮 Web 前端逻辑复审的回归场景：
+  // 1) copyAnswerLabel 只处理前缀（超长输入不再整段正则 / 码点展开）；
+  // 2) 重新生成对超长提问做 O(1) 拒绝，且不为超长提问渲染入口；
+  // 3) echo:false 收到 HttpError 时移除上一轮孤立提问气泡；
+  // 4) refreshMetrics 迟到响应 / 失败不覆盖已渲染的新指标；
+  // 5) refreshHealth 切换用户后仍应用全局健康响应；
+  // 6) refreshStatus 首次打开面板失败时用缓存渲染而不是停在加载中；
+  // 7) 删除知识片段结果未知时刷新对账；
+  // 8) 非 reset 的会话刷新失败按快照回滚查询词（且不撤销本地清除）；
+  // 9) 行程表单重置清除字段错误。
+  const results = {};
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  // 1) copyAnswerLabel 前缀截断
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    results.copy = run(`(() => {
+      const normal = copyAnswerLabel("**北京**出差计划");
+      const started = Date.now();
+      const label = copyAnswerLabel("a".repeat(10000000));
+      const elapsed = Date.now() - started;
+      const whitespace = copyAnswerLabel(" ".repeat(5000) + "后面的正文");
+      return { normal, label, elapsed, whitespace };
+    })()`);
+  }
+
+  // 2) 重新生成超长提问：O(1) 拒绝 + 超长提问不渲染入口
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.ready = true;
+      state.userId = "u1";
+      state.sessionId = "s1";
+      document.querySelector = () => null;
+    `);
+    const started = Date.now();
+    await run(`regenerate({ dataset: {} }, "a".repeat(10000000))`);
+    const elapsed = Date.now() - started;
+    const chip = run(`(() => {
+      const long = __origRenderAssistantNode("回答", {
+        regenText: "a".repeat(300000),
+      });
+      const longFoot = long.children[long.children.length - 1];
+      const short = __origRenderAssistantNode("回答", { regenText: "短问题" });
+      const shortFoot = short.children[short.children.length - 1];
+      const hasRegen = (foot) =>
+        foot.children.some(
+          (child) => child && child.dataset && child.dataset.action === "regen",
+        );
+      return { long: hasRegen(longFoot), short: hasRegen(shortFoot) };
+    })()`);
+    results.regenerate = {
+      toasts: run("__toasts.slice()"),
+      elapsed,
+      chip,
+    };
+  }
+
+  // 3) echo:false 收到 HttpError：上一轮提问气泡一并移除
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      refreshStatus = async () => {};
+      loadSessions = async () => {};
+      state.ready = true;
+      state.userId = "u1";
+      state.sessionId = "s1";
+      state.partialHistory = false;
+      els.input.value = "你好";
+      globalThis.__oldBubble = document.createElement("div");
+      __oldBubble.className = "bubble";
+      __oldBubble.textContent = "你好";
+      globalThis.__oldUser = document.createElement("div");
+      __oldUser.className = "msg user";
+      __oldUser.querySelector = (sel) => (sel === ".bubble" ? __oldBubble : null);
+      __oldUser.remove = function () { this.__removed = true; };
+      els.messages.appendChild(__oldUser);
+      els.messages.querySelectorAll = (sel) => {
+        if (sel === ".msg.user") return [__oldUser];
+        return [];
+      };
+      fetch = async () => ({
+        ok: false,
+        status: 429,
+        json: async () => ({ detail: "请求过于频繁，请稍后再试" }),
+        body: null,
+      });
+    `);
+    await run(`sendMessage("你好", { echo: false })`);
+    await tick();
+    results.echoFalseHttpError = run(`({
+      removed: __oldUser.__removed === true,
+      toasts: __toasts.slice(),
+      draft: els.input.value,
+    })`);
+  }
+
+  // 4) refreshMetrics：迟到响应 / 迟到失败都不覆盖已渲染的新指标
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      els.metricsStats = document.createElement("div");
+      els.metricsNote = document.createElement("div");
+    `);
+    run("refreshMetrics()");
+    const first = await waitRequest(env);
+    run("refreshMetrics()");
+    const second = await waitRequest(env);
+    second.resolve({
+      requests: { requests_total: 20, uptime_sec: 10 },
+      sessions_cached: 2,
+      rate_limit: { backend: "memory" },
+    });
+    await tick();
+    await tick();
+    first.resolve({
+      requests: { requests_total: 10, uptime_sec: 10 },
+      sessions_cached: 1,
+      rate_limit: { backend: "memory" },
+    });
+    await tick();
+    const afterLate = run(`({
+      values: els.metricsStats.children.map((box) => box.children[0].textContent),
+      note: els.metricsNote.textContent,
+    })`);
+    run("refreshMetrics()");
+    const third = await waitRequest(env);
+    run("refreshMetrics()");
+    const fourth = await waitRequest(env);
+    fourth.resolve({
+      requests: { requests_total: 30, uptime_sec: 10 },
+      sessions_cached: 3,
+      rate_limit: { backend: "memory" },
+    });
+    await tick();
+    await tick();
+    third.reject(new Error("boom"));
+    await tick();
+    const afterLateFailure = run(`({
+      values: els.metricsStats.children.map((box) => box.children[0].textContent),
+      note: els.metricsNote.textContent,
+    })`);
+    results.metrics = { afterLate, afterLateFailure };
+  }
+
+  // 5) refreshHealth：切换用户后全局健康响应仍然生效
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.userId = "u1";
+      updateUserCard = () => {};
+    `);
+    run("refreshHealth()");
+    const request = await waitRequest(env);
+    run('state.userId = "u2";');
+    request.resolve({
+      status: "ok",
+      model: "test-model",
+      has_api_key: true,
+      version: "9.9.9",
+      circuit_breaker: "closed",
+    });
+    await tick();
+    results.health = run(`({
+      hasHealth: Boolean(state.health),
+      text: els.healthText.textContent,
+    })`);
+  }
+
+  // 6) refreshStatus：首次打开面板刷新失败，用缓存渲染而不是停在加载中
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.userId = "u1";
+      state.status = { trip_count: 0, trips: [], preferences: {} };
+      state.tripsExpanded = false;
+      els.memorySheet = document.createElement("div");
+      els.memorySheet.hidden = false;
+      globalThis.__renders = 0;
+      renderOverview = () => { __renders += 1; };
+      updateUserCard = () => {};
+      document.querySelector = () => null;
+    `);
+    run("refreshStatus()");
+    const request = await waitRequest(env);
+    request.reject(new Error("boom"));
+    await tick();
+    results.statusCachedFailure = run(`({
+      renders: __renders,
+      toasts: __toasts.slice(),
+    })`);
+  }
+
+  // 7) 删除知识片段结果未知：刷新对账而不是只报失败
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.kbSaving = false;
+      els.kbList = document.createElement("div");
+    `);
+    run('removeKnowledgeDocument({ id: 7, metadata: { parts: 1 } })');
+    const request = await waitRequest(env);
+    request.reject(new Error("网络中断"));
+    await tick();
+    await tick();
+    results.kbDeleteUnknown = run(`({
+      toasts: __toasts.slice(),
+      queued: __requests.length,
+    })`);
+  }
+
+  // 8) 非 reset 刷新失败：按已渲染快照回滚查询词；本地清除不被回滚
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.userId = "u1";
+      state.sessions = [{ session_id: "s-old" }];
+      state.sessionsLoadedQuery = "old";
+      state.sessionsLoadedArchived = false;
+      state.showArchived = false;
+      state.searchQuery = "new";
+      updateArchivedToggle = () => {};
+    `);
+    run("loadSessions()");
+    const first = await waitRequest(env);
+    first.reject(new Error("boom"));
+    await tick();
+    const drifted = run("state.searchQuery");
+
+    run('loadSessions("next")');
+    const second = await waitRequest(env);
+    run("leaveArchivedViewForNewConversation()");
+    second.reject(new Error("boom"));
+    await tick();
+    const cleared = run("state.searchQuery");
+    results.sessionsRollback = { drifted, cleared };
+  }
+
+  // 9) 行程表单重置清除字段错误（input/change 不会因重置触发）
+  {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      els.tripDestination = document.createElement("input");
+      els.tripStart = document.createElement("input");
+      els.tripEnd = document.createElement("input");
+      els.tripSubmit = document.createElement("button");
+      els.tripForm = { reset() {} };
+      globalThis.__cleared = [];
+      clearFieldError = (input) => {
+        __cleared.push(
+          input === els.tripDestination
+            ? "destination"
+            : input === els.tripStart
+              ? "start"
+              : "other",
+        );
+      };
+    `);
+    run("resetTripForm()");
+    results.fieldErrors = run("__cleared.slice()");
+  }
+
+  return results;
+}
+
 async function main() {
   let source = fs.readFileSync(appPath, "utf8");
   const stripped = source.replace(/\ninit\(\);\s*$/, "\n// init() disabled by harness\n");
@@ -7269,6 +7545,8 @@ async function main() {
     payload = await scenarioUpcomingWeather(source);
   } else if (scenario === "httpError") {
     payload = await scenarioHttpError(source);
+  } else if (scenario === "webappjsLogicR60") {
+    payload = await scenarioWebappjsLogicR60(source);
   } else if (scenario === "initStale") {
     payload = await scenarioInitStale(source);
   } else if (scenario === "silentAppendWindow") {
