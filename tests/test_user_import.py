@@ -5048,12 +5048,10 @@ def test_cli_import_uses_file_newline_for_size_axis(monkeypatch):
         captured.clear()
         code, out = _run_import(monkeypatch, "u-nl", str(path), store)
         assert code == 0, out
-        assert captured == [
-            ("sections", False),
-            # 导入层只在互斥锁内复核一次（同为 LF 口径）：锁外预检不再
-            # 重复执行整库合并复核
-            ("merged", False),
-        ], captured
+        # 真实写入只在导入互斥锁内复核一次（同为 LF 口径）：解析并剔除
+        # 后的 sections 已截断到各条数上限，锁外的条数 / 体积预检恒为空
+        # 操作，不再执行（也不再为此读一次全量快照）
+        assert captured == [("merged", False)], captured
     print("✓ CLI 导入体积轴固定 LF（与导出口径一致）")
 
 
@@ -6349,6 +6347,187 @@ def test_knowledge_only_limit_hint_mentions_skip_knowledge(monkeypatch):
         == ""
     )
     print("✓ 仅知识轴超限提示 --skip-knowledge")
+
+
+def test_import_reports_partial_knowledge_commit(monkeypatch):
+    """知识段批次中途失败：已提交条数如实计入 knowledge_imported。
+
+    此前 PartialImportError 落进通用分支只写 knowledge_error，结构化计数
+    报 0，与错误文本里的「已导入 137 条」自相矛盾（面板 / --json / 迁移
+    脚本都会把部分恢复误判为一条都没写）。
+    """
+    from utils import knowledge_admin as admin_module
+    from utils.errors import PartialImportError
+
+    payload = {
+        "preferences": {"home_location": "北京"},
+        "knowledge": [{"content": "知识", "metadata": {}}],
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == [], errors
+    store = _real_store("u-kbpartial")
+    try:
+
+        def boom(documents, dry_run=False, *, return_pieces=False):
+            if dry_run:
+                return {
+                    "imported": 0,
+                    "skipped": 0,
+                    "would_import": len(documents),
+                    "pieces": list(documents),
+                }
+            raise PartialImportError(
+                "第 2 批导入失败（已导入 137 条）：boom", 137, 0
+            )
+
+        monkeypatch.setattr(admin_module, "import_documents", boom)
+        counts = import_user_data(store, sections)
+        assert counts["knowledge_imported"] == 137, counts
+        assert counts["knowledge_skipped"] == 0, counts
+        assert "部分恢复" in counts["knowledge_error"], counts
+        assert "137" in counts["knowledge_error"], counts
+        # 用户数据不受知识段部分失败影响
+        assert counts["preferences"] == 1, counts
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ 知识段部分提交如实上报已写入条数")
+
+
+def test_parse_warnings_out_separates_fidelity_notes():
+    """「已写入、仅作保真处理」的说明走 warnings_out，不再混进跳过列表。"""
+    payload = {
+        "trip_history": [
+            {
+                "destination": "北京",
+                "start_date": "2026-05-10",
+                "end_date": "2026-05-05",
+            },
+            {"destination": "", "start_date": "2026-05-10"},
+        ],
+        "session_titles": {"s1": "长" * 80},
+        "chat_history": [{"role": "user", "content": "Q", "session_id": "s1"}],
+    }
+    text = json.dumps(payload, ensure_ascii=False)
+    warnings: list[str] = []
+    sections, errors = parse_user_export(text, warnings_out=warnings)
+    assert any("按原样保留" in item for item in warnings), warnings
+    assert any("已截断" in item for item in warnings), warnings
+    # 真跳过（空目的地）仍在 errors，保真说明不再出现
+    assert any("目的地为空" in item for item in errors), errors
+    assert not any("按原样保留" in item for item in errors), errors
+    assert len(sections["trips"]) == 1
+    assert sections["titles"]["s1"] == "长" * 60
+    # 不传 warnings_out 时行为与旧版一致（Web 恢复仍按处理说明展示）
+    _, default_errors = parse_user_export(text)
+    assert any("按原样保留" in item for item in default_errors)
+    print("✓ 保真说明与真跳过分流")
+
+
+def test_backup_structure_problem_counts_nodes_outside_strings(monkeypatch):
+    """结构预算只数对象 / 数组起始符：字符串里的花括号不计、超限即拒绝。"""
+    from utils import user_import as module
+
+    assert (
+        module.backup_structure_problem(
+            '{"backup":{"chat_history":[{"content":"{}{}[][]"}]}}'
+        )
+        is None
+    )
+    # 单个长字符串里嵌大量括号：仍按 0 个节点
+    assert module.backup_structure_problem('"' + "{}" * 100000 + '"') is None
+    monkeypatch.setattr(module, "_MAX_BACKUP_JSON_NODES", 10)
+    assert module.backup_structure_problem("[" * 10) is None
+    problem = module.backup_structure_problem("[" * 11)
+    assert problem and "结构过于复杂" in problem, problem
+    print("✓ 结构预算跳过字符串、超限拒绝")
+
+
+def test_truncated_session_messages_still_drop_trip_links(monkeypatch):
+    """只被截断尾部消息的会话仍要清掉行程链接（集合有界不改变语义）。"""
+    from utils import user_import as module
+
+    payload = {
+        "chat_history": [
+            {"role": "user", "content": "A", "session_id": "s1"},
+            {"role": "user", "content": "B", "session_id": "s2"},
+        ],
+        "trip_history": [
+            {
+                "destination": "北京",
+                "start_date": "2026-05-01",
+                "session_id": "s2",
+            }
+        ],
+    }
+    monkeypatch.setattr(module, "_MAX_MESSAGES", 1)
+    sections, errors = parse_user_export(
+        json.dumps(payload, ensure_ascii=False)
+    )
+    assert [m["session_id"] for m in sections["messages"]] == ["s1"]
+    assert "session_id" not in sections["trips"][0]
+    assert any("部分行程关联的会话" in item for item in errors), errors
+    print("✓ 截断尾部会话的行程链接仍被清除")
+
+
+def test_cli_import_reads_utf16_backup(monkeypatch):
+    """CLI 与 /api/import 同编码口径：UTF-16 BOM 备份可恢复，GBK 仍拒绝。"""
+    payload = {"preferences": {"home_location": "北京"}}
+    folder = tempfile.mkdtemp(prefix="chailv_uimport_utf16_")
+    utf16_path = os.path.join(folder, "backup.json")
+    with io.open(utf16_path, "w", encoding="utf-16") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False))
+    code, out = _run_import(
+        monkeypatch, "u-utf16", utf16_path, _real_store("u-utf16")
+    )
+    assert code == 0, out
+    assert "已恢复" in out, out
+
+    store = _real_store("u-gbk")
+    try:
+        gbk_path = os.path.join(folder, "gbk.json")
+        with io.open(gbk_path, "w", encoding="gbk") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False))
+        code, out = _run_import(monkeypatch, "u-gbk", gbk_path, store)
+        assert code == 1, out
+        assert "UTF-8" in out, out
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ CLI 备份读取按 BOM 识别 UTF-16，GBK 仍明确拒绝")
+
+
+def test_cli_import_labels_fidelity_notes_as_explanations(monkeypatch):
+    """CLI 摘要区分「说明：」（已写入）与「跳过：」（未写入）。"""
+    payload = {
+        "trip_history": [
+            {
+                "destination": "北京",
+                "start_date": "2026-05-10",
+                "end_date": "2026-05-05",
+            }
+        ],
+        "session_titles": {"s1": "长" * 80},
+        "chat_history": [{"role": "user", "content": "Q", "session_id": "s1"}],
+    }
+    path = _write_json(payload)
+    store = _real_store("u-notes")
+    try:
+        code, out = _run_import(monkeypatch, "u-notes", path, store)
+        assert code == 0, out
+        assert "行程新增 1 条" in out, out
+        assert "说明：" in out and "按原样保留" in out, out
+        assert "跳过：第 1 条行程" not in out, out
+        code, out = _run_import(
+            monkeypatch, "u-notes", path, store, as_json=True, dry_run=True
+        )
+        assert code == 0, out
+        payload_json = json.loads(out)
+        assert any("按原样保留" in item for item in payload_json["warnings"])
+        assert not any(
+            "按原样保留" in item for item in payload_json["skipped"]
+        ), payload_json
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ CLI 区分「说明」与「跳过」")
 
 
 if __name__ == "__main__":

@@ -3431,11 +3431,9 @@ def run_knowledge_export_standalone(
         "documents": documents,
     }
     if to_stdout:
-        _print_stdout(
-            json.dumps(
-                {"ok": True, **payload}, ensure_ascii=False, indent=2
-            )
-        )
+        # 与写盘 / Web 知识导出同形：只输出导出内容本身，不加 ok 信封
+        # （失败 JSON 已走 stderr，不再需要 success 标记区分成败）
+        _print_stdout(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     path = Path(target) if target else Path("exports") / "knowledge-export.json"
     # 与 trips-export / session-export 一致：默认不覆盖已有文件，
@@ -4306,16 +4304,33 @@ def run_user_import_standalone(
         # 不存在 / 不可读交给下面的读取步骤给出具体原因
         pass
     try:
-        text = io.open(json_path, "r", encoding="utf-8-sig").read()
+        # 与 /api/import 同一编码口径：按 BOM 识别 UTF-16 / UTF-32（记事本
+        # 「另存为 Unicode」/ 第三方工具产物），其余按 UTF-8（剥 BOM）。
+        # 非 UTF-8 的 GBK / ANSI 仍明确拒绝，不做静默替换
+        with io.open(json_path, "rb") as fh:
+            raw = fh.read()
+        if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            text = raw.decode("utf-32")
+        elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = raw.decode("utf-16")
+        else:
+            text = raw.decode("utf-8-sig")
     except FileNotFoundError:
         return _fail(f"文件不存在：{json_path}")
     except UnicodeDecodeError as exc:
-        return _fail(f"读取备份失败：{exc}（文件需为 UTF-8 编码）")
+        return _fail(
+            f"读取备份失败：{exc}（文件需为 UTF-8 / UTF-16 编码）"
+        )
     except OSError as exc:
         return _fail(f"读取备份失败：{exc}")
 
     parse_stats: dict[str, int] = {}
-    sections, errors = parse_user_export(text, stats_out=parse_stats)
+    # 「已写入、仅作保真处理」的说明走独立列表：混进 errors 会被统一
+    # 打印成「跳过：」，与计数（已恢复）自相矛盾
+    parse_warnings: list[str] = []
+    sections, errors = parse_user_export(
+        text, stats_out=parse_stats, warnings_out=parse_warnings
+    )
     if skip_knowledge:
         sections.pop("knowledge", None)
     # 只含 knowledge 段的备份在 --skip-knowledge 后没有用户数据可恢复：
@@ -4353,7 +4368,6 @@ def run_user_import_standalone(
         _store_export_snapshot,
         drop_sessions,
         knowledge_only_limit_hint,
-        sections_limit_problem,
     )
 
     candidate_sessions = {
@@ -4398,11 +4412,10 @@ def run_user_import_standalone(
             )
         )
 
-    # 与 Web /api/import 同口径复核「恢复后仍可导出」：紧凑备份按原始文件
-    # 字节可能通过 50MB 预检，但按导出格式（indent=2）已超限——恢复成功后
-    # user-export 会永久拒绝导出，账号再也产生不了可恢复备份
-    from config import STORAGE_CONFIG
-
+    # 与 Web /api/import 同口径复核「恢复后仍可导出」：真正的合并体积
+    # 复核由 import_user_data 在导入互斥锁内用更新快照执行（且在任何
+    # 写入之前）；解析并剔除后的 sections 已被截断到各条数上限，锁外的
+    # 条数 / 体积预检恒为空操作，只会多付一次全量快照读取，不再执行
     try:
         # 隔离态允许恢复：user-import 是被隔离账号唯一的产品内恢复路径
         store = _open_cli_store(user_id, allow_quarantined=True)
@@ -4410,25 +4423,6 @@ def run_user_import_standalone(
         return _fail(f"打开长期记忆失败：{exc}")
     try:
         try:
-            # 后端形状决定缺时间戳行的占位宽度：JSON 部署按 PG 形状
-            # （32 字符）会把实际可恢复的备份每行多算 6 字节而误拒。
-            # 预检放在打开 store 之后：存量已超限的账号恢复自身体积超限
-            # 的备份需要基线豁免（否则预检 413 先于合并复核的放行执行）
-            # 快照只全量读取一次：预检与合并复核共用
-            snapshot = _store_export_snapshot(store)
-            limit_problem = sections_limit_problem(
-                sections,
-                pg_shape=bool(STORAGE_CONFIG.get("postgres_dsn")),
-                existing=snapshot,
-                # CLI / Web 导出都固定写 LF，体积轴同口径
-                crlf=False,
-                user_id=user_id,
-            )
-            if limit_problem:
-                return _fail(
-                    f"恢复中止：{limit_problem}"
-                    "（恢复后将无法再导出备份，请先清理或拆分备份文件）"
-                )
             # 合并体积复核只在预览时做：真正的写入由 import_user_data 在
             # 导入互斥锁内先用更新快照执行同一复核（且在任何写入之前），
             # 锁外再跑一次只会把全量知识库导出与序列化重复一遍。
@@ -4436,6 +4430,9 @@ def run_user_import_standalone(
             # 如实上报，绝不放行未核对的全局知识库增长
             knowledge_skip_reason = ""
             if dry_run:
+                # 预览需要账号现有数据做基线豁免与合并复核；快照只全量
+                # 读取一次
+                snapshot = _store_export_snapshot(store)
                 knowledge_unverified: dict[str, str] = {}
                 merged_problem = merged_backup_limit_problem(
                     store,
@@ -4573,6 +4570,11 @@ def run_user_import_standalone(
                         if rollback_failed
                         else {}
                     ),
+                    **(
+                        {"warnings": parse_warnings}
+                        if parse_warnings
+                        else {}
+                    ),
                     "skipped": errors,
                 },
                 ensure_ascii=False,
@@ -4632,6 +4634,10 @@ def run_user_import_standalone(
                 f"  ❌ 回滚失败：{_plain_safe(error)}"
                 "（被删会话的消息可能已复活，请再次删除该会话）"
             )
+        # 保真处理说明（条目已写入）：与「跳过：」区分开，避免用户把
+        # 已恢复的行程 / 标题误认为没有导入
+        for warning in parse_warnings[:10]:
+            print(f"  说明：{_plain_safe(warning)}")
         for error in errors[:10]:
             print(f"  跳过：{_plain_safe(error)}")
     return 0 if ok else 1
@@ -6505,6 +6511,17 @@ def run_sessions_export_standalone(
         # 「会话数 0」的空文件并谎报成功（README 约定无会话返回 1）
         return _export_fail(f"用户 {user_id}：没有可导出的会话", to_stdout)
     exported_messages = sum(len(items) for _, items in grouped)
+    # 无会话归属的历史消息（旧版本写入 / 手工备份）不会出现在会话导出里：
+    # 静默跳过会让用户以为归档完整，明确提示并指向能完整备份的入口
+    unassigned = max(0, len(messages) - exported_messages)
+
+    def _unassigned_note() -> str:
+        if not unassigned:
+            return ""
+        return (
+            f"；另有 {unassigned} 条无会话归属的历史消息未包含，"
+            "可用 user-export 完整备份"
+        )
 
     if html:
         from utils.session_html import render_all_sessions_html
@@ -6525,6 +6542,13 @@ def run_sessions_export_standalone(
         # --stdout 也要经过终端清洗：正文里的 ESC / OSC 序列会在支持的
         # 终端里写剪贴板 / 清屏 / 伪造链接（交互 REPL 已统一处理）
         _print_stdout(strip_terminal_controls(text))
+        # 数据通道保持纯净：提示走 stderr（与 --stdout 的其它诊断同口径）
+        if unassigned:
+            print(
+                f"提示：另有 {unassigned} 条无会话归属的历史消息未包含，"
+                "可用 user-export 完整备份",
+                file=sys.stderr,
+            )
         return 0
 
     safe_user = _safe_export_user(user_id)
@@ -6538,7 +6562,10 @@ def run_sessions_export_standalone(
     )
     if rc:
         return rc
-    print(f"已导出 {count} 个会话到 {path}（{exported_messages} 条消息）")
+    print(
+        f"已导出 {count} 个会话到 {path}（{exported_messages} 条消息）"
+        f"{_unassigned_note()}"
+    )
     return 0
 
 

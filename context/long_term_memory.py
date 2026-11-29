@@ -26,6 +26,7 @@ from typing import Any, Iterator
 
 from utils.chat_import import (
     filter_import_messages,
+    message_content_key,
     prepare_import_messages,
     session_dedupe_key,
 )
@@ -2179,7 +2180,9 @@ class LongTermMemory:
                 (
                     _session_dedupe_key(item.get("session_id")),
                     item.get("role"),
-                    str(item.get("content") or ""),
+                    message_content_key(
+                        item.get("role"), item.get("content")
+                    ),
                 )
                 for item in history
             )

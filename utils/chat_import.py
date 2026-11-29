@@ -25,12 +25,24 @@ from collections import Counter
 from datetime import datetime
 from typing import Any, Iterable
 
+from utils.json_safe import sanitize_message_content
 from utils.timestamps import chronological_key
 
 _MESSAGE_ROLES = frozenset({"user", "assistant"})
 
 # （会话键, 角色, 内容）多重集
 MessageKey = tuple[str | None, Any, str]
+
+
+def message_content_key(role: Any, content: Any) -> str:
+    """去重键的内容维度：与备份导出清洗同一口径。
+
+    导出端会剥离 NUL / 归一助手 JSON（见
+    :func:`utils.json_safe.sanitize_message_content`）；按库内原文去重
+    会把清洗后的同一条消息当成新消息再写一遍（重导自己的备份多出一整
+    轮重复问答）。所有 existing 多重集的构造点与待写消息必须共用本函数。
+    """
+    return sanitize_message_content(role, content)
 
 
 def session_dedupe_key(value: Any) -> str | None:
@@ -123,7 +135,7 @@ def filter_import_messages(
         key: MessageKey = (
             session_key,
             role,
-            str(message.get("content") or ""),
+            message_content_key(role, message.get("content")),
         )
         duplicate = existing[key] > 0
         if role == "user":

@@ -113,6 +113,11 @@ def parse_trips_csv(
     ``max_rows=None`` 关闭行数上限：只读导出侧的回导检查需要解析超过
     单次导入上限的全量文件。
     """
+    # 入口无关的字面值：面板按原文字节解码（TextDecoder 不归一换行），
+    # 同一份 Windows / Excel 行的导出文件经面板带 CRLF、经 CLI 通用换行
+    # 读法是 LF；与导出清洗 / ICS 展开口径一致，统一成 LF，否则同一文件
+    # 两个入口入库的多行字段（目的 / 出发地等）字面值不同
+    text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     # strict=True：引号错位（如 `C,"D,2026-01-02` 后跟另一行带引号）时
     # 非严格模式会把后续多行静默合并成一条记录、零错误地导入错数据；
     # 严格模式走下面的 csv.Error 分支，保留已解析行并报出行号
@@ -864,9 +869,29 @@ def import_trips_from_text(
                 pending.add(key)
         result["created"], result["updated"] = created, updated
         return result
-    created, updated = store.save_trip_histories(
-        rows, default_new_purpose="出差"
+    # 与备份恢复共用同一跨进程导入互斥并复核「导入后仍可导出」：只依赖
+    # 存储层单次写锁时，trips-import 可以在恢复的合并体积复核之后插入
+    # 行程，把账号推过 50MB 导出上限（此后 /api/export 与 user-export
+    # 永久 413）；顺序执行一次满额导入也能达到同样效果。锁内复核确保
+    # 「复核 → 写库」之间没有其它导入插入
+    from utils.errors import ImportVolumeError
+    from utils.user_import import (  # 延迟导入：user_import 顶层依赖本模块
+        _import_exclusion,
+        merged_backup_limit_problem,
     )
+
+    with _import_exclusion(store):
+        volume_problem = merged_backup_limit_problem(
+            store, {"trips": rows}, crlf=False
+        )
+        if volume_problem:
+            raise ImportVolumeError(
+                f"导入中止：{volume_problem}"
+                "（导入后账号导出的备份将超过上限，请先清理部分数据后重试）"
+            )
+        created, updated = store.save_trip_histories(
+            rows, default_new_purpose="出差"
+        )
     result["created"], result["updated"] = int(created), int(updated)
     return result
 

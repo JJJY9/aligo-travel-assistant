@@ -2524,12 +2524,32 @@ async function _runUserBackupImport(file, targetUser) {
   if (!file) return;
   let backupText;
   try {
-    // 严格 UTF-8 解码：GBK / ANSI 备份此前被静默替换成 U+FFFD 仍能导入，
-    // 中文正文永久损坏；CLI 对同一文件会明确拒绝。非 UTF-8 直接提示重存。
+    // 与 /api/import / CLI 同一编码口径：按 BOM 识别 UTF-16（Windows
+    // 记事本「另存为 Unicode」/ 部分第三方工具）；其余严格 UTF-8。
+    // GBK / ANSI 备份此前被静默替换成 U+FFFD 仍能导入，中文正文永久
+    // 损坏——非 UTF-8 / UTF-16 直接提示重存，不做静默替换。
     const buffer = await file.arrayBuffer();
-    backupText = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    const head = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 4));
+    if (
+      head.length >= 4 &&
+      head[0] === 0xff &&
+      head[1] === 0xfe &&
+      head[2] === 0 &&
+      head[3] === 0
+    ) {
+      // 浏览器没有 UTF-32 解码器：明确提示，避免按 UTF-16 解成乱码
+      toast("备份文件是 UTF-32 编码，请另存为 UTF-8 后重试");
+      return;
+    }
+    if (head.length >= 2 && head[0] === 0xff && head[1] === 0xfe) {
+      backupText = new TextDecoder("utf-16le").decode(buffer);
+    } else if (head.length >= 2 && head[0] === 0xfe && head[1] === 0xff) {
+      backupText = new TextDecoder("utf-16be").decode(buffer);
+    } else {
+      backupText = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    }
   } catch {
-    toast("备份文件不是 UTF-8 编码，请另存为 UTF-8 后重试");
+    toast("备份文件不是 UTF-8 / UTF-16 编码，请另存为 UTF-8 后重试");
     return;
   }
   let backup;
@@ -2619,6 +2639,19 @@ async function _runUserBackupImport(file, targetUser) {
       `更新 ${result.trips_updated} 条，消息 ${result.messages_added} 条` +
       knowledgeNote +
       (messagesSkipped ? `，跳过重复消息 ${messagesSkipped} 条` : "");
+    // 部分恢复：skipped 是「处理说明」列表（墓碑会话跳过、非法消息丢弃、
+    // 字段 / 标题截断、trip_id 重新编号等），此前只在全部跳过（emptied）
+    // 时读取，其余场景用户在面板完全看不到为什么少恢复了数据
+    const skipNotes = Array.isArray(result.skipped)
+      ? result.skipped.filter((item) => typeof item === "string" && item.trim())
+      : [];
+    if (!emptied && skipNotes.length) {
+      // 中性的「注意」前缀：列表里也含未跳过的说明（截断 / 重新编号）；
+      // 限 3 条 + 总数，避免 toast 被数十个墓碑会话撑爆
+      restoreMessage +=
+        `；注意：${skipNotes.slice(0, 3).join("；")}` +
+        (skipNotes.length > 3 ? ` 等 ${skipNotes.length} 条说明` : "");
+    }
     if (result.knowledge_error) {
       // 与摘要合并成一条：同一 tick 的第二次 toast 会复用同一元素并重置
       // 计时，恢复计数摘要永远不会显示，只剩知识片段失败提示

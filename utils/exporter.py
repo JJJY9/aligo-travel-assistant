@@ -16,7 +16,7 @@ from utils.atomic_write import (
     write_text_atomic,
 )
 from utils.console import strip_terminal_controls
-from utils.json_safe import sanitize_json
+from utils.json_safe import sanitize_json, sanitize_message_content
 from utils.session_markdown import sanitize_body
 from utils.stored_message import render_stored_message
 from utils.timestamps import display_local_timestamp, to_aware
@@ -61,24 +61,11 @@ def sanitize_backup_data(data: dict[str, Any]) -> dict[str, Any]:
             content = message.get("content")
             if not isinstance(content, str):
                 continue
-            text = content
-            if message.get("role") != "user" and text.lstrip().startswith(("{", "[")):
-                try:
-                    parsed = json.loads(text)
-                except (ValueError, RecursionError):
-                    parsed = None
-                if isinstance(parsed, (dict, list)):
-                    try:
-                        # 助手 JSON 内部的 NUL（含 ``\u0000`` 转义形式与
-                        # 字典键）在导入端会被整条拒绝：解析后与代理项、
-                        # 非有限数在同一遍清洗里剔除
-                        text = json.dumps(
-                            sanitize_json(parsed, strip_nuls=True),
-                            ensure_ascii=False,
-                        )
-                    except (TypeError, ValueError):
-                        pass
-            message["content"] = text
+            # 与恢复去重共用同一规范化（utils.json_safe）：导出改写过的
+            # 消息仍能命中库内原文，重导自己的备份保持幂等
+            message["content"] = sanitize_message_content(
+                message.get("role"), content
+            )
     return cleaned
 
 

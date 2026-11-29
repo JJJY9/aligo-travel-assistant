@@ -22,7 +22,11 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from utils.chat_import import filter_import_messages, prepare_import_messages
+from utils.chat_import import (
+    filter_import_messages,
+    message_content_key,
+    prepare_import_messages,
+)
 from utils.errors import (
     AccountCapacityError,
     ImportVolumeError,
@@ -62,6 +66,38 @@ _MAX_TRIP_ID_DIGITS = 18
 _MAX_KNOWLEDGE_PARTS = 100000
 # 单个备份文件的体积上限：整份读入内存之前先拒绝明显异常的输入
 MAX_BACKUP_BYTES = 50 * 1024 * 1024
+# 恢复载荷的结构预算：/api/import 允许 64MB 请求体，但 JSON 解析成
+# Python 对象会放大约 24 倍（每个 {} 约 64 字节对象 + 列表指针）——
+# 由数百万个极小对象组成的 64MB 载荷单请求即可吃掉 1.5GB 以上内存。
+# 合法备份按现有硬上限最多约 35 万节点（20 万消息 + 5 千行程 + 5 万
+# 知识片段 / 分片 + 偏好 / 标题 / 置顶 / 归档），2M 留约 5 倍余量。
+_MAX_BACKUP_JSON_NODES = 2_000_000
+# 只统计对象 / 数组起始符，字符串内容（含转义）整体跳过：不构建对象、
+# 不做完整解析，攻击载荷在节点预算处提前退出
+_JSON_NODE_RE = re.compile(r'"(?:\\.|[^"\\])*"|(?P<node>[{\[])', re.S)
+
+
+def backup_structure_problem(text: str) -> str | None:
+    """解析前的结构预算：对象 / 数组节点数超限时返回中文原因。
+
+    ``/api/import`` 的 64MB 请求体在完整 JSON 解析前只有形态检查；解析
+    放大 ~24x 的退化载荷（数百万个空对象）会先物化整棵树再被下游条数
+    上限截断，单请求即可让进程 OOM。这里用不建对象的线性扫描提前拒绝，
+    合法备份（≤ ~35 万节点）不受影响。
+    """
+    nodes = 0
+    for match in _JSON_NODE_RE.finditer(text):
+        if match.group("node") is None:
+            continue
+        nodes += 1
+        if nodes > _MAX_BACKUP_JSON_NODES:
+            return (
+                "备份结构过于复杂：对象 / 数组超过 "
+                f"{_MAX_BACKUP_JSON_NODES} 个，请拆分后恢复"
+            )
+    return None
+
+
 # 单个偏好值序列化后的字符上限：与 Web PUT /api/preferences 的
 # _PREFERENCE_VALUE_MAX_JSON、CLI 偏好编辑同一口径——恢复不能写进
 # 面板自身拒绝保存的超大值（之后编辑该偏好必然失败）。常量定义在
@@ -923,7 +959,7 @@ def _new_message_rows(
         (
             _message_session_key(message.get("session_id")),
             message.get("role"),
-            str(message.get("content") or ""),
+            message_content_key(message.get("role"), message.get("content")),
         )
         for message in existing_rows
         if isinstance(message, dict)
@@ -1643,7 +1679,10 @@ def sections_limit_problem(
 
 
 def parse_user_export(
-    text: str, *, stats_out: dict[str, int] | None = None
+    text: str,
+    *,
+    stats_out: dict[str, int] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """解析并校验 user-export JSON 文本，返回 ``(可恢复数据, 错误列表)``。"""
     try:
@@ -1654,7 +1693,9 @@ def parse_user_export(
         return {}, ["JSON 嵌套过深，无法解析"]
     except (TypeError, ValueError) as exc:
         return {}, [f"JSON 解析失败：{exc}"]
-    return parse_user_export_data(data, stats_out=stats_out)
+    return parse_user_export_data(
+        data, stats_out=stats_out, warnings_out=warnings_out
+    )
 
 
 def _expand_legacy_preference_wrapper(value: Any) -> list[tuple[str, Any]] | None:
@@ -1702,7 +1743,10 @@ def _expand_legacy_preference_wrapper(value: Any) -> list[tuple[str, Any]] | Non
 
 
 def parse_user_export_data(
-    data: Any, *, stats_out: dict[str, int] | None = None
+    data: Any,
+    *,
+    stats_out: dict[str, int] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """校验已解析的 user-export JSON 对象（CLI 文本路径与 Web API 共用）。
 
@@ -1713,6 +1757,12 @@ def parse_user_export_data(
     在解析阶段被丢弃的知识行数（非法行 / 残缺分片组）。这些行不会进入
     :func:`import_user_data` 的 ``knowledge_skipped``，调用方据此把它并入
     恢复结果，与 README「恢复时计入 knowledge_skipped」的口径一致。
+
+    ``warnings_out`` 传入列表时，「条目已写入、仅作保真处理」的说明
+    （结束日期颠倒按原样保留、超长字段 / 标题截断、trip_id 重新编号等）
+    写入该列表而不是 ``errors``：CLI 据此区分「跳过：」（真的没写入）与
+    「说明：」（已恢复但需告知），不会把已导入的行程报成跳过。不传时
+    行为与旧版一致（Web 恢复仍按处理说明展示）。
     """
 
     def _stats(dropped: int = 0) -> None:
@@ -1724,6 +1774,7 @@ def parse_user_export_data(
         return {}, ["文件内容不是 JSON 对象"]
 
     errors: list[str] = []
+    notes = warnings_out if warnings_out is not None else errors
     sections: dict[str, Any] = {}
     raw_knowledge = data.get("knowledge")
     raw_knowledge_count = (
@@ -1868,7 +1919,7 @@ def parse_user_export_data(
             # ICS 只能把 ≤2000 字符的原始返程日期写进 X-ALIGO-TRIP-END；
             # 更长且无法解析的值导出后身份会漂移（end 变成出发日），
             # 回导时按新身份重复新增行程。恢复端收口为单日并显式报错。
-            errors.append(
+            notes.append(
                 f"第 {index} 条行程：返程日期过长且无法解析，已按单日恢复"
             )
             end_raw = ""
@@ -1879,12 +1930,12 @@ def parse_user_export_data(
             # 备份恢复以保真为先：规划路径可能存下颠倒的日期（历史数据，
             # Web PUT 也会拒绝编辑这类记录），整条丢弃等于备份静默丢行程；
             # 按原样保留并提示，恢复后可用导出 / 删除处理
-            errors.append(
+            notes.append(
                 f"第 {index} 条行程：结束日期早于出发日期（按原样保留）"
             )
         session_id, ok = _clean_session_id(row.get("session_id"))
         if not ok:
-            errors.append(f"第 {index} 条行程：会话 ID 非法，已忽略会话关联")
+            notes.append(f"第 {index} 条行程：会话 ID 非法，已忽略会话关联")
         origin = str(row.get("origin") or "")
         # 备份缺失 / 空的目的不能补默认值：存储层对既有行程按「非 None」
         # 覆盖 purpose，补默认「出差」会把用户编辑过的目的静默改掉。
@@ -1914,7 +1965,7 @@ def parse_user_export_data(
             purpose = purpose.strip()[:_MAX_TRIP_FIELD_CHARS]
             truncated_labels.append("目的")
         if truncated_labels:
-            errors.append(
+            notes.append(
                 f"第 {index} 条行程：{'、'.join(truncated_labels)}"
                 f"超过 {_MAX_TRIP_FIELD_CHARS} 字，已截断"
             )
@@ -1938,7 +1989,7 @@ def parse_user_export_data(
         if re.fullmatch(r"trip_\d{1,%d}" % _MAX_TRIP_ID_DIGITS, trip_id_raw):
             trip_record["trip_id"] = trip_id_raw
         elif trip_id_raw:
-            errors.append(
+            notes.append(
                 f"第 {index} 条行程的 trip_id 超出可恢复范围，已按新编号恢复"
             )
         record_timestamp = _normalize_timestamp(row.get("timestamp"))
@@ -1955,12 +2006,23 @@ def parse_user_export_data(
     messages: list[dict[str, Any]] = []
     raw_messages = _raw_list("chat_history")
     # 在截断前按完整列表统计「备份里确实出现过消息」的会话：之后某会话
-    # 的全部消息都被校验 / 截断丢弃时，行程关联要按删除会话同口径清掉
+    # 的全部消息都被校验 / 截断丢弃时，行程关联要按删除会话同口径清掉。
+    # 集合只服务行程关联，因此按已解析行程引用的会话过滤（≤ _MAX_TRIPS
+    # 个）：全量的无上限 set 会被超大备份撑爆（数百万个唯一 session_id
+    # 常驻内存，且不受 _MAX_MESSAGES 截断约束）
+    trip_session_ids = {
+        str(trip["session_id"])
+        for trip in trips
+        if trip.get("session_id")
+    }
     raw_message_sessions: set[str] = set()
     for row in raw_messages:
         if not isinstance(row, dict):
             continue
-        raw_session_id, raw_ok = _clean_session_id(row.get("session_id"))
+        value = row.get("session_id")
+        if value is None or str(value) not in trip_session_ids:
+            continue  # 无行程引用：不可能影响行程链接的剔除
+        raw_session_id, raw_ok = _clean_session_id(value)
         if raw_ok and raw_session_id:
             raw_message_sessions.add(raw_session_id)
     if len(raw_messages) > _MAX_MESSAGES:
@@ -2044,7 +2106,7 @@ def parse_user_export_data(
             errors.append(f"忽略会话 {session_id} 的标题：{problem}")
             continue
         if len(title) > 60:
-            errors.append(f"会话 {session_id} 的标题超过 60 字，已截断")
+            notes.append(f"会话 {session_id} 的标题超过 60 字，已截断")
         titles[session_id] = title[:60]
     sections["titles"] = titles
 
@@ -2369,7 +2431,9 @@ def preview_user_import(
             (
                 _message_session_key(message.get("session_id")),
                 message.get("role"),
-                str(message.get("content") or ""),
+                message_content_key(
+                    message.get("role"), message.get("content")
+                ),
             )
             for message in history
         )
@@ -2579,7 +2643,9 @@ def _planned_new_counts(
                 (
                     _message_session_key(message.get("session_id")),
                     message.get("role"),
-                    str(message.get("content") or ""),
+                    message_content_key(
+                        message.get("role"), message.get("content")
+                    ),
                 )
                 for message in history
             )
@@ -2745,6 +2811,7 @@ def import_user_data(
     *,
     knowledge_unverified: str = "",
     applied_out: dict[str, Any] | None = None,
+    hint_channel: str = "cli",
 ) -> dict[str, Any]:
     """把解析后的数据写入长期记忆；返回各类计数（供 CLI / Web 输出）。
 
@@ -2770,7 +2837,11 @@ def import_user_data(
     _enforce_import_limits(store, sections)
     with _import_exclusion(store):
         return _import_user_data_locked(
-            store, sections, knowledge_unverified, applied_out=applied_out
+            store,
+            sections,
+            knowledge_unverified,
+            applied_out=applied_out,
+            hint_channel=hint_channel,
         )
 
 
@@ -2806,6 +2877,7 @@ def knowledge_only_limit_hint(
     sections: dict[str, Any],
     *,
     existing: dict[str, Any] | None = None,
+    channel: str = "cli",
 ) -> str:
     """体积超限仅由知识轴引起时，返回 ``--skip-knowledge`` 补救提示。
 
@@ -2813,6 +2885,10 @@ def knowledge_only_limit_hint(
     知识片段可另行 ``kb-import``；全量知识库导出在知识轴越限时会自动
     省略知识段继续导出，因此「清理数据 / 拆分备份」并非必要操作。
     其它轴超限（或知识段为空）返回空串，调用方沿用原提示。
+
+    ``channel="web"`` 用于面板 ``/api/import``：面板没有
+    ``--skip-knowledge`` 入口，提示必须给出面板可执行的动作（先删片段
+    或用命令行），不能把 CLI 参数原样回显给面板用户。
     """
     if not isinstance(sections, dict) or not sections.get("knowledge"):
         return ""
@@ -2830,6 +2906,13 @@ def knowledge_only_limit_hint(
         is not None
     ):
         return ""
+    if channel == "web":
+        return (
+            "；如仅需恢复用户数据，请先在面板知识库中删除部分片段后重试，"
+            "或改用命令行 user-import 并加 --skip-knowledge；知识片段可另行 "
+            "kb-import 恢复（全量知识库导出会在知识轴越限时自动省略知识段"
+            "继续导出）"
+        )
     return (
         "；如仅需恢复用户数据可加 --skip-knowledge，知识片段可另行 "
         "kb-import 恢复（全量知识库导出会在知识轴越限时自动省略知识段"
@@ -2843,6 +2926,7 @@ def _import_user_data_locked(
     knowledge_unverified: str,
     *,
     applied_out: dict[str, Any] | None = None,
+    hint_channel: str = "cli",
 ) -> dict[str, Any]:
     """导入互斥锁内的实际写入（含锁内体积复核）。"""
     # 锁内重取快照并重跑合并体积复核：另一个导入可能已在本次锁外预检
@@ -2856,7 +2940,9 @@ def _import_user_data_locked(
         knowledge_unverified=late_unverified,
     )
     if late_problem:
-        hint = knowledge_only_limit_hint(store, sections)
+        hint = knowledge_only_limit_hint(
+            store, sections, channel=hint_channel
+        )
         if hint:
             raise ImportVolumeError(f"恢复中止：{late_problem}{hint}")
         raise ImportVolumeError(
@@ -3014,6 +3100,17 @@ def _import_user_data_locked(
         except FileNotFoundError:
             result["knowledge_error"] = (
                 "知识库未初始化（先运行初始化脚本再恢复知识片段）"
+            )
+        except PartialImportError as exc:
+            # 前序批次已真实入库：与 /api/knowledge/import 同口径如实上报
+            # 已提交条数（重跑按内容去重，会跳过已导入部分），否则结构化
+            # 计数报 0 会与紧随其后的错误文本（含真实条数）自相矛盾
+            from utils.log_redact import redact_paths
+
+            result["knowledge_imported"] = int(exc.created)
+            result["knowledge_error"] = (
+                f"知识片段部分恢复：已提交 {int(exc.created)} 条，"
+                f"重试会跳过已导入内容（{redact_paths(exc)}）"
             )
         except Exception as exc:  # noqa: BLE001 - 知识库失败不回滚用户数据
             # 上游异常可能带本机路径 / URL：与其它知识库接口同一脱敏口径
