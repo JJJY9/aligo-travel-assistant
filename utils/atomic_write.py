@@ -8,6 +8,7 @@
 import errno
 import hashlib
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -102,6 +103,41 @@ def cleanup_stale_temp_files(
         if not entry.name.endswith(".tmp"):
             continue
         if not any(entry.name.startswith(prefix) for prefix in prefixes):
+            continue
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            os.remove(entry.path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+# 本模块 mkstemp 生成的完整临时文件名形状：``.tmp-<16位哈希>.<随机>.tmp``
+_TEMP_NAME_RE = re.compile(r"\.tmp-[0-9a-f]{16}\.[A-Za-z0-9_]{6,}\.tmp\Z")
+
+
+def cleanup_orphan_temp_files(
+    directory: str | os.PathLike[str],
+    older_than_sec: float = _STALE_TEMP_AGE_SEC,
+) -> int:
+    """清扫本模块在任意目标名下遗留的过期临时文件，返回删除条数。
+
+    :func:`cleanup_stale_temp_files` 只清理「当前目标名派生前缀」的残留：
+    一次性目标名（带时间戳的导出文件 / 脚本指定的一次性路径）每次都不
+    同，崩溃残留的完整数据临时文件永远匹配不到后续目标。这里按本模块
+    临时名的完整形状精确匹配（不做宽前缀，避免误删同目录其它程序以
+    ``.tmp-`` 开头的文件），同样只删超过年龄阈值的条目。失败静默。
+    """
+    cutoff = time.time() - max(0.0, older_than_sec)
+    removed = 0
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not _TEMP_NAME_RE.fullmatch(entry.name):
             continue
         try:
             if entry.stat().st_mtime >= cutoff:

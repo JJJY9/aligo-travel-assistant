@@ -209,11 +209,20 @@ def test_main_dispatch_rejects_html_and_bad_args(monkeypatch):
         ["cli.py", "trip-calendar", "u1", "bad/id"],
     ):
         monkeypatch.setattr(sys, "argv", argv)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), pytest.raises(SystemExit) as exc:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            pytest.raises(SystemExit) as exc,
+        ):
             cli.main()
         assert exc.value.code == 2, argv
-        assert "用法" in buf.getvalue()
+        if "--stdout" in argv:
+            # --stdout 是数据通道：用法错误不能写进重定向产物
+            assert out.getvalue() == "", argv
+            assert "用法" in err.getvalue()
+        else:
+            assert "用法" in out.getvalue()
     print("✓ trip-calendar 非法参数返回用法错误")
 
 

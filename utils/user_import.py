@@ -2801,6 +2801,42 @@ def _partial_commit_error(
     return exc
 
 
+def knowledge_only_limit_hint(
+    store: Any,
+    sections: dict[str, Any],
+    *,
+    existing: dict[str, Any] | None = None,
+) -> str:
+    """体积超限仅由知识轴引起时，返回 ``--skip-knowledge`` 补救提示。
+
+    ``--skip-knowledge`` 是文档化的入口：仅需恢复用户数据时加上它即可，
+    知识片段可另行 ``kb-import``；全量知识库导出在知识轴越限时会自动
+    省略知识段继续导出，因此「清理数据 / 拆分备份」并非必要操作。
+    其它轴超限（或知识段为空）返回空串，调用方沿用原提示。
+    """
+    if not isinstance(sections, dict) or not sections.get("knowledge"):
+        return ""
+    without_knowledge = {
+        key: value for key, value in sections.items() if key != "knowledge"
+    }
+    if (
+        merged_backup_limit_problem(
+            store,
+            without_knowledge,
+            existing=existing,
+            crlf=False,
+            knowledge_unverified={},
+        )
+        is not None
+    ):
+        return ""
+    return (
+        "；如仅需恢复用户数据可加 --skip-knowledge，知识片段可另行 "
+        "kb-import 恢复（全量知识库导出会在知识轴越限时自动省略知识段"
+        "继续导出）"
+    )
+
+
 def _import_user_data_locked(
     store: Any,
     sections: dict[str, Any],
@@ -2820,6 +2856,9 @@ def _import_user_data_locked(
         knowledge_unverified=late_unverified,
     )
     if late_problem:
+        hint = knowledge_only_limit_hint(store, sections)
+        if hint:
+            raise ImportVolumeError(f"恢复中止：{late_problem}{hint}")
         raise ImportVolumeError(
             f"恢复中止：{late_problem}（恢复后账号导出的备份将超过导入"
             "上限，请先清理部分数据后重试）"

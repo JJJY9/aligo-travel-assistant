@@ -6316,6 +6316,41 @@ def test_trip_import_default_purpose_keeps_concurrent_edit(monkeypatch):
     print("✓ 行程导入的默认目的不覆盖并发设置的真实目的")
 
 
+def test_knowledge_only_limit_hint_mentions_skip_knowledge(monkeypatch):
+    """仅知识轴超限时提示 --skip-knowledge，而不是让用户清理 / 拆分数据。"""
+    from utils import user_import as ui
+
+    calls = []
+
+    def fake_merged(store, sections, **kwargs):
+        calls.append("knowledge" in sections)
+        if sections.get("knowledge"):
+            return "知识片段 50141 条超过导入上限 50000"
+        return None
+
+    monkeypatch.setattr(ui, "merged_backup_limit_problem", fake_merged)
+    store = object()
+    hint = ui.knowledge_only_limit_hint(
+        store, {"knowledge": [{"content": "x"}], "trips": []}
+    )
+    assert "--skip-knowledge" in hint and "kb-import" in hint
+    assert calls == [False], "复核的是去掉知识段后的合并体积"
+    assert ui.knowledge_only_limit_hint(store, {"trips": []}) == ""
+    # 用户数据轴本身也超限时沿用原提示（--skip-knowledge 救不了）
+    monkeypatch.setattr(
+        ui,
+        "merged_backup_limit_problem",
+        lambda store, sections, **kwargs: "消息体积超过导入上限",
+    )
+    assert (
+        ui.knowledge_only_limit_hint(
+            store, {"knowledge": [{"content": "x"}]}
+        )
+        == ""
+    )
+    print("✓ 仅知识轴超限提示 --skip-knowledge")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理

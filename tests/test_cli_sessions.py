@@ -785,6 +785,9 @@ def test_session_title_dispatch(monkeypatch):
         ["cli.py", "session-title", "u1", "s1"],
         ["cli.py", "session-title", "u1", "s1", "--reset", "标题"],
         ["cli.py", "session-title", "u1", "s1", "标题", "多余"],
+        # -- 之后同样限制位置参数个数：多余参数不能静默丢弃并以 0 退出
+        ["cli.py", "session-title", "u1", "s1", "--reset", "--", "多余"],
+        ["cli.py", "session-title", "u1", "s1", "--reset", "--", "多余1", "多余2"],
     ):
         monkeypatch.setattr(sys, "argv", argv)
         out = io.StringIO()
@@ -993,11 +996,19 @@ def test_session_show_dispatch(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0 and calls[-1] == ("u1", "s1", True)
+    # 与 session-delete 同口径：旧备份里的脏会话 ID（空格 / 超长 / 上标类）
+    # 可按完整 ID 寻址，README 承诺的排查入口必须真正可达
+    monkeypatch.setattr(sys, "argv", ["cli.py", "session-show", "u1", "bad id"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0 and calls[-1] == ("u1", "bad id", False)
     for argv in (
         ["cli.py", "session-show"],
         ["cli.py", "session-show", "u1"],
         ["cli.py", "session-show", "u1", "s1", "extra"],
         ["cli.py", "session-show", "u1", "s1", "--bad"],
+        # 控制字符仍是用法错误（日志 / Redis 键安全）
+        ["cli.py", "session-show", "u1", "bad\nid"],
     ):
         monkeypatch.setattr(sys, "argv", argv)
         out = io.StringIO()
