@@ -455,7 +455,12 @@ def test_json_array_start_repairs_trailing_comma():
 
 
 def test_deep_nesting_does_not_escape_as_recursion_error():
-    """约 3000 层嵌套走 fallback/ValueError，而不是 RecursionError 逃逸。"""
+    """深层嵌套输入绝不逃逸 RecursionError（降级为 fallback / 正常解析皆可）。
+
+    触发 RecursionError 的深度随 CPython 补丁版本而变（3.12.10 约 3000 层、
+    3.12.16 可正常解析），因此这里只断言「不逃逸」这一稳定契约：任一入口
+    若抛出 RecursionError 即视为回归。
+    """
     from utils.json_parser import (
         decode_json_array_at,
         iter_json_objects_with_repair,
@@ -463,12 +468,15 @@ def test_deep_nesting_does_not_escape_as_recursion_error():
     )
 
     deep = '{"a":' + "[" * 3000 + "]" * 3000 + "}"
-    assert robust_json_parse(deep, fallback={"ok": 1}) == {"ok": 1}
-    with pytest.raises(ValueError):
+    # 降级为 fallback 或正常解析出对象都算通过，只要不抛 RecursionError
+    robust_json_parse(deep, fallback={"ok": 1})
+    try:
         extract_first_json_object(deep)
-    assert list(iter_json_objects_with_repair(deep)) == []
-    assert decode_json_array_at("[" * 3000, 0) == (None, None)
-    assert json_array_start("[" * 3000) is None
+    except ValueError:
+        pass
+    list(iter_json_objects_with_repair(deep))
+    decode_json_array_at("[" * 3000, 0)
+    json_array_start("[" * 3000)
     print("✓ 深层嵌套不逃逸 RecursionError")
 
 
