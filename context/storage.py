@@ -577,6 +577,13 @@ def _probe_postgres_backend(dsn: str) -> bool:
     with _pg_probe_lock:
         if _failed_recently(key):
             return False
+        if (
+            time.monotonic() - _pg_last_verify.get(dsn, 0.0)
+            < _PG_VERIFY_INTERVAL_SEC
+        ):
+            # 并发健康 / 指标请求共享最近一次成功复验：节流窗口内不再建立
+            # 连接（此前 interval 在锁外判定，N 个并发请求会串行连 N 次）
+            return _ACTUAL_BACKEND.get("long_term") == "postgres"
         try:
             import psycopg
 
@@ -608,7 +615,9 @@ def describe_backends(wait_for_create: bool = True) -> dict[str, Any]:
 
     长期后端在「本进程尚未创建过」时会做一次有界（≤2 秒）只读连通性
     探测并缓存结果，不再只凭配置推断 ``postgres``——否则数据库不可达的
-    新实例会一直上报「未降级」，与 doctor 的实时检查口径相反。
+    新实例会一直上报「未降级」，与 doctor 的实时检查口径相反。已缓存
+    为回退（json）且不在故障冷却期时同样按节流复验：PostgreSQL 恢复后
+    健康 / 指标轮询能把报告切回 ``postgres``，不会永久误报降级。
     """
     url = STORAGE_CONFIG.get("redis_url") or ""
     dsn = STORAGE_CONFIG.get("postgres_dsn") or ""
@@ -634,6 +643,17 @@ def describe_backends(wait_for_create: bool = True) -> dict[str, Any]:
         else:
             _ACTUAL_BACKEND["long_term"] = "json"
             long_term = "json"
+    elif (
+        long_term == "json"
+        and dsn
+        and not _failed_recently(f"postgres:{dsn}")
+    ):
+        # 回退缓存同样要复验：纯健康 / 指标轮询不会创建 store，PostgreSQL
+        # 运行中停机一次后即使恢复，报告也会永远停在 json（与 doctor 的真
+        # 连口径相反）。探测失败时函数自身续 60 秒冷却，持续不可用时最多
+        # 每 60 秒一次有界（≤2 秒）连接，与「从未创建过」分支同一预算
+        if _probe_postgres_backend(dsn):
+            long_term = "postgres"
     if long_term is None:
         # 本进程还没创建过长期记忆：不能只凭配置推断 postgres——数据库
         # 不可达的新实例会一直报「已降级=false」，与 doctor 的连通性检查

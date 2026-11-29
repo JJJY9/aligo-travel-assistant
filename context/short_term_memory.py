@@ -57,10 +57,19 @@ _TRANSIENT_REDIS_ERROR_NAMES = frozenset(
     }
 )
 
+# MISCONF（stop-writes-on-bgsave-error / 磁盘满拒绝写）/ BUSY（长脚本拒绝
+# 执行）/ LOADING（停机加载中）没有专用异常类，redis-py 映射成通用
+# ResponseError，只能按服务端错误码前缀识别。与 READONLY / OOM 同属
+# 服务端可用性状态：读仍可用、恢复后重放能成功。按永久毒操作处理会让
+# 同一队首连续失败 3 次后被静默丢弃——已删除的问答在恢复后复活。
+_TRANSIENT_REDIS_ERROR_PREFIXES = ("MISCONF", "BUSY", "LOADING")
+
 
 def _is_transient_redis_error(exc: BaseException) -> bool:
     """是否为「Redis 暂时不可达」类故障（重试有意义，操作本身没问题）。"""
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    if str(exc).startswith(_TRANSIENT_REDIS_ERROR_PREFIXES):
         return True
     return any(
         cls.__name__ in _TRANSIENT_REDIS_ERROR_NAMES for cls in type(exc).__mro__
@@ -486,22 +495,39 @@ return 1
 # 之后：即使中途出错，已删除指纹仍留在 seen 里继续挡重放，保护不变。
 # TTL 由调用方取「消息 TTL 与排队重放窗口（_PENDING_MAX_AGE_SEC = 共享墓碑
 # TTL）的较大者」——REDIS_TTL_SEC 调小于 3600 时墓碑不能先于迟到重放过期。
-# ARGV: TTL，然后是指纹列表
+# 删除与墓碑写入是两次 EVAL：删空分支已在截断脚本里清掉 seen，间隙里另一
+# 实例排队的同内容 add 重放（内容指纹相同、seen 已空、墓碑未写）会把用户
+# 刚删除的问答写回窗口；墓碑事后补写只挡未来写入，不会清理已溜进来的副本。
+# 因此同一脚本内按删除明细原文 LREM 消息列表（与 _REMOVE_MESSAGES_LUA 的
+# 「完整载荷 LREM 0」同语义，时间戳微秒级唯一，只会删掉这一条被删消息的
+# 副本），关闭「先复活、后补墓碑」的窗口。
+# KEYS: 墓碑，seen，seenq，(可选)消息列表键
+# ARGV: TTL，指纹条数 N，随后 N 个指纹，再随后为删除明细原文（LREM 用）
 _RECORD_TOMBSTONES_LUA = """
 local tomb = KEYS[1]
 local seen = KEYS[2]
 local seenq = nil
 if #KEYS >= 3 then seenq = KEYS[3] end
+local messages = nil
+if #KEYS >= 4 then messages = KEYS[4] end
 local ttl = tonumber(ARGV[1])
-for i = 2, #ARGV do
+local id_count = tonumber(ARGV[2]) or 0
+local last_id = 2 + id_count
+for i = 3, last_id do
   redis.call('SADD', tomb, ARGV[i])
 end
 redis.call('EXPIRE', tomb, ttl)
-for i = 2, #ARGV do
+for i = 3, last_id do
   redis.call('SREM', seen, ARGV[i])
   -- 队列与集合一一对应：SREM 的同时把队列项一并移除，否则淘汰旧队列项时
   -- 会把同指纹后来重新加入的集合成员误删
   if seenq then redis.call('LREM', seenq, 0, ARGV[i]) end
+end
+-- 删除与墓碑之间的间隙里被重放写回的同一条消息：与墓碑写入原子清掉
+if messages then
+  for i = last_id + 1, #ARGV do
+    redis.call('LREM', messages, 0, ARGV[i])
+  end
 end
 return 1
 """
@@ -1707,17 +1733,20 @@ class RedisShortTermMemory:
                     ids.append(content_id)
         return ids
 
-    def _write_tombstones(self, ids: list[str]) -> None:
-        """把指纹写入 ``:tomb`` 墓碑（失败抛异常，由调用方决定处置）。"""
+    def _write_tombstones(self, ids: list[str], raws: list[str]) -> None:
+        """把指纹写入 ``:tomb`` 墓碑，并按原文清掉间隙里被写回的副本。"""
         ttl = max(self.ttl_sec, int(DEFAULT_TOMBSTONE_TTL_SEC))
         self.client.eval(
             _RECORD_TOMBSTONES_LUA,
-            3,
+            4,
             tomb_key(self.key),
             seen_key(self.key),
             seen_queue_key(self.key),
+            self.key,
             str(ttl),
+            str(len(ids)),
             *ids,
+            *raws,
         )
 
     def _remember_deleted(self, deleted: list[str], defer: bool = True) -> bool:
@@ -1738,7 +1767,7 @@ class RedisShortTermMemory:
         if not ids:
             return True
         try:
-            self._write_tombstones(ids)
+            self._write_tombstones(ids, list(deleted))
             return True
         except Exception as exc:  # noqa: BLE001 - 在线路径登记补写，重放路径抛出
             logger.warning("记录删除墓碑失败：%s", exc)
