@@ -5019,3 +5019,176 @@ def test_prepare_context_explicit_user_query_without_memory():
     context = orchestrator._prepare_context({"rewritten_query": "x"})
     assert "user_query" not in context
     print("✓ 显式用户原话进入编排上下文")
+
+
+def test_aggregate_collects_itinerary_missing_info():
+    """行程规划顶层的 missing_info 也进入聚合澄清（与事项收集去重）。"""
+    orchestrator = OrchestrationAgent(agent_registry={})
+    aggregated = orchestrator._aggregate_results(
+        [
+            {
+                "agent_name": "event_collection",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {"missing_info": ["出发日期", "返程日期"]},
+                },
+            },
+            {
+                "agent_name": "itinerary_planning",
+                "priority": 2,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "itinerary": {"title": "trip"},
+                        "missing_info": ["出发日期", "预算"],
+                    },
+                },
+            },
+        ],
+        {},
+    )
+    assert aggregated["missing_info"] == ["出发日期", "返程日期", "预算"], aggregated
+    assert "请补充" in aggregated["clarification"]
+    print("✓ 聚合收集行程规划缺失信息并去重")
+
+
+def test_aggregate_backfills_event_data_from_key_entities():
+    """跨轮追问：意图 key_entities 回填事项数据，已回填字段不再重复追问。"""
+    orchestrator = OrchestrationAgent(agent_registry={})
+    aggregated = orchestrator._aggregate_results(
+        [
+            {
+                "agent_name": "event_collection",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "origin": None,
+                        "destination": None,
+                        "start_date": None,
+                        "missing_info": ["目的地", "出发日期", "签证材料"],
+                    },
+                },
+            }
+        ],
+        {"key_entities": {"destination": "上海", "date": "2026-11-30"}},
+    )
+    entry = aggregated["results"][0]["data"]
+    assert entry["destination"] == "上海", entry
+    assert entry["start_date"] == "2026-11-30", entry
+    assert aggregated["missing_info"] == ["签证材料"], aggregated
+    assert "目的地" not in aggregated["clarification"]
+    assert "出发日期" not in aggregated["clarification"]
+
+    # 本轮事项已有值：不被 key_entities 覆盖
+    aggregated = orchestrator._aggregate_results(
+        [
+            {
+                "agent_name": "event_collection",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "destination": "杭州",
+                        "missing_info": ["目的地"],
+                    },
+                },
+            }
+        ],
+        {"key_entities": {"destination": "上海"}},
+    )
+    assert aggregated["results"][0]["data"]["destination"] == "杭州", aggregated
+    assert "missing_info" not in aggregated, aggregated
+
+    # key_entities 为空：行为不变
+    aggregated = orchestrator._aggregate_results(
+        [
+            {
+                "agent_name": "event_collection",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {"missing_info": ["目的地"]},
+                },
+            }
+        ],
+        {"key_entities": {}},
+    )
+    assert aggregated["missing_info"] == ["目的地"], aggregated
+    print("✓ 聚合按 key_entities 回填事项字段")
+
+
+def test_update_memory_unparseable_start_date_alias_falls_back_to_date():
+    """key_entities.start_date 不可解析时不能挡住合法的 date 别名。"""
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {"status": "success", "data": {}},
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {
+                "status": "success",
+                "data": {"itinerary": {"title": "trip"}},
+            },
+        },
+    ]
+    orchestrator._update_memory(
+        {
+            "key_entities": {
+                "destination": "杭州",
+                "start_date": "3月4号",
+                "date": "2026-12-07",
+            }
+        },
+        results,
+    )
+    trips = memory.long_term.get_trip_history(limit=None)
+    assert len(trips) == 1, trips
+    assert trips[0]["start_date"] == "2026-12-07", trips
+    print("✓ 不可解析 start_date 别名回退到 date")
+
+
+def test_failed_event_collection_without_entities_reports_unsaved():
+    """事项收集失败且无兜底字段时，行程未落库必须记入失败提示。"""
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "error",
+                "data": {"error": "上游超时"},
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {
+                "status": "success",
+                "data": {"itinerary": {"title": "trip"}},
+            },
+        },
+    ]
+    orchestrator._last_memory_write_failures = []
+    orchestrator._update_memory({"key_entities": {}}, results)
+    assert memory.long_term.get_trip_history(limit=None) == []
+    assert "行程" in orchestrator._last_memory_write_failures
+
+    # key_entities 能补出目的地 / 日期时照常落库，且不误报失败
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    orchestrator._last_memory_write_failures = []
+    orchestrator._update_memory(
+        {"key_entities": {"destination": "杭州", "date": "2026-12-07"}}, results
+    )
+    trips = memory.long_term.get_trip_history(limit=None)
+    assert len(trips) == 1, trips
+    assert "行程" not in orchestrator._last_memory_write_failures
+    print("✓ 事项失败未落库时提示用户")

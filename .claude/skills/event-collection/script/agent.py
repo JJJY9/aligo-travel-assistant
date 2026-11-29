@@ -75,6 +75,32 @@ _DATE_TEXT_RE = re.compile(
     r"^(\d{4})\s*[年/.\-]\s*(\d{1,2})\s*[月/.\-]\s*(\d{1,2})\s*日?$"
 )
 
+# prompt 输出示例使用哨兵占位值：模型逐字 / 部分回显示例时不可能产出
+# 可落库的真实城市与日期（旧示例是「北京 / 2026-02-27」，无标签回显会被
+# 当成真实提取写进行程台账）
+_PROMPT_EXAMPLE_EVENT = {
+    "origin": "出发城市",
+    "destination": "目的城市",
+    "start_date": "YYYY-MM-DD",
+    "end_date": "YYYY-MM-DD",
+    "duration_days": None,
+    "return_location": None,
+    "trip_purpose": "出行目的",
+    "missing_info": [],
+    "extracted_count": None,
+    "summary": "一句话摘要",
+}
+# 参与回显判定的实质字段（missing_info / extracted_count 是空模板值，
+# 不能用于区分真实结果）
+_PROMPT_ECHO_FIELDS = (
+    "origin",
+    "destination",
+    "start_date",
+    "end_date",
+    "trip_purpose",
+    "summary",
+)
+
 
 def _has_event_value(value: object) -> bool:
     if value is None:
@@ -91,6 +117,25 @@ def _plan_score(obj: dict) -> int:
     return sum(1 for key in _CORE_FIELDS if _has_event_value(obj.get(key)))
 
 
+def _missing_item_text(item: object) -> str:
+    """取 missing_info 条目的可读文本：字符串 / 字段对象 / 映射 dict 键。
+
+    与 utils/result_formatter.normalize_missing_items 同口径（field / name /
+    description），并兼容 ``{"出发地": "未提供"}`` 这类裸映射。
+    """
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("field", "name", "description"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        for key in item:
+            if isinstance(key, str) and key.strip():
+                return key.strip()
+    return ""
+
+
 def _is_explicit_empty(obj: dict) -> bool:
     """显式「没有提取到信息」的结果：extracted_count == 0，或（计数缺失、
     没有任何核心字段、missing_info 非空）。
@@ -103,13 +148,13 @@ def _is_explicit_empty(obj: dict) -> bool:
         return count == 0
     if _plan_score(obj) > 0:
         return False
-    # result_formatter / CLI 都兼容「missing_info 是单个字符串」的形态
+    # result_formatter / CLI 都兼容字符串、字段对象与映射 dict 形态
     missing = obj.get("missing_info")
-    if isinstance(missing, str):
+    if isinstance(missing, (str, dict)):
         missing = [missing]
-    return isinstance(missing, list) and any(
-        isinstance(item, str) and item.strip() for item in missing
-    )
+    if not isinstance(missing, (list, tuple)):
+        return False
+    return any(_missing_item_text(item) for item in missing)
 
 
 def _is_counted_empty(obj: dict) -> bool:
@@ -139,11 +184,11 @@ def _has_full_event_schema(obj: dict) -> bool:
 
 def _has_missing_declaration(obj: dict) -> bool:
     missing = obj.get("missing_info")
-    if isinstance(missing, str):
+    if isinstance(missing, (str, dict)):
         missing = [missing]
-    return isinstance(missing, list) and any(
-        isinstance(item, str) and item.strip() for item in missing
-    )
+    if not isinstance(missing, (list, tuple)):
+        return False
+    return any(_missing_item_text(item) for item in missing)
 
 
 def _sanitize_empty(obj: dict) -> dict:
@@ -520,6 +565,14 @@ _MISSING_STRIP_HEAD = (
     "未填写",
     "未给出",
     "没有提供",
+    "无法确定",
+    "无法确认",
+    "无法得知",
+    "无法明确",
+    "不能确定",
+    "未能确定",
+    "未确定",
+    "不确定",
     "缺",
     "暂无",
     "无",
@@ -532,6 +585,9 @@ _MISSING_STRIP_TAIL = (
     "待定",
     "不清楚",
     "不明确",
+    "不详",
+    "不确定",
+    "待核实",
 )
 
 
@@ -555,18 +611,19 @@ def _normalize_missing_item(text: str) -> str:
 
 
 def _missing_contradicts_substantive(
-    missing_items: list[Any] | str, substantive: dict
+    missing_items: list[Any] | str | dict, substantive: dict
 ) -> bool:
     """缺失声明与提取内容是否矛盾：条目剥功能词后按字段名精确短语映射。"""
-    if isinstance(missing_items, str):
+    if isinstance(missing_items, (str, dict)):
         missing_items = [missing_items]
     elif not isinstance(missing_items, (list, tuple)):
         # 标量 missing_info（true / 数字）：按无缺失声明处理
         return False
     for item in missing_items:
-        if not isinstance(item, str) or not item.strip():
+        text = _missing_item_text(item)
+        if not text:
             continue
-        fields = _MISSING_FIELD_EXACT.get(_normalize_missing_item(item))
+        fields = _MISSING_FIELD_EXACT.get(_normalize_missing_item(text))
         if not fields:
             continue
         if any(_has_event_value(substantive.get(field)) for field in fields):
@@ -585,13 +642,18 @@ def _normalize_event_date(text: str) -> str | None:
             return date(year, month, day).isoformat()
         except ValueError:
             return None
+    # 与 entity_normalize._parse_iso 同口径：末尾紧跟数字的串
+    # （2026-11-100）是写错位的日期，strptime(text[:10]) 会把它静默
+    # 改写成 10 号
+    if len(text) > 10 and text[10].isdigit():
+        return None
     try:
         from datetime import datetime
 
         return datetime.strptime(text[:10], "%Y-%m-%d").date().isoformat()
     except ValueError:
         pass
-    # 「2026年3月4号 / 3月4号 / 下周一 / 明天」：与规划侧
+    # 「2026年3月4号 / 3月4号 / 2.27 / 下周一 / 明天」：与规划侧
     # entity_normalize.normalize_date 同口径——规划能解析、落库端
     # _trip_date 只认 ISO，不归一会让整条行程被静默丢弃
     from utils.clock import today as clock_today
@@ -600,21 +662,55 @@ def _normalize_event_date(text: str) -> str | None:
     normalized = normalize_date(text, clock_today())
     if normalized:
         return normalized
-    # 看起来像日期却解析失败（2026年2月30号）：置 null；纯非日期文本
-    # （「下个月再看」等）原样保留，维持旧语义
+    # 看起来像日期却解析失败（2026年2月30号 / 2.30）：置 null；纯非日期
+    # 文本（「下个月再看」等）原样保留，维持旧语义
     if re.fullmatch(
-        r"(?:\d{4}\s*[年/.\-]\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]?", text
+        r"(?:\d{4}\s*[年/.\-]\s*)?\d{1,2}\s*[月/.\-]\s*\d{1,2}\s*[日号]?", text
     ):
         return None
     return text
 
 
 def _normalize_result_dates(result: dict) -> dict:
+    # 起止都是字符串时先按区间整体解析：逐字段 normalize_date 会让无年份
+    # 月日独立顺延，「11月28号到12月2号」被反转成明年；只有一侧带年份时
+    # 也要用显式年份锚定另一侧
+    start = result.get("start_date")
+    end = result.get("end_date")
+    if isinstance(start, str) and isinstance(end, str):
+        from utils.entity_normalize import normalize_event_range
+
+        pair = normalize_event_range(start, end)
+        if pair is not None:
+            result["start_date"], result["end_date"] = pair
+            return result
     for key in ("start_date", "end_date"):
         value = result.get(key)
         if isinstance(value, str) and value.strip():
             result[key] = _normalize_event_date(value.strip())
     return result
+
+
+def _is_prompt_example_echo(obj: dict) -> bool:
+    """候选是否逐字回显 prompt 输出示例（所有实质字段都是哨兵占位值）。"""
+    present = [
+        key for key in _PROMPT_ECHO_FIELDS if _has_event_value(obj.get(key))
+    ]
+    if len(present) < 2:
+        return False
+    return all(
+        obj.get(key) == _PROMPT_EXAMPLE_EVENT[key] for key in present
+    )
+
+
+def _strip_prompt_placeholders(result: dict) -> bool:
+    """部分回显时把哨兵占位字段置空；返回是否改动过。"""
+    stripped = False
+    for key in _PROMPT_ECHO_FIELDS:
+        if result.get(key) == _PROMPT_EXAMPLE_EVENT[key]:
+            result[key] = None
+            stripped = True
+    return stripped
 
 
 
@@ -776,6 +872,10 @@ def _select_event_result(text: str) -> dict | None:
         candidate = _unwrap_result(value)
         if candidate is None:
             continue
+        if not label_example and _is_prompt_example_echo(candidate):
+            # 逐字回显 prompt 输出示例（无标签）：与带「示例」标签的回显
+            # 同等处理，不能当成真实提取写库
+            label_example = True
         last_any, last_any_end = candidate, end
         failed_tail = False
         missing_items = candidate.get("missing_info") or []
@@ -990,7 +1090,7 @@ class EventCollectionAgent(AgentBase):
 
 【日期处理规则】（重要）
 - 当前时间是{current_date}
-- 用户说"2月27日"或"2.27"等相对时间，请根据当前时间推断完整日期（年月日）
+- 用户说"2月27日"或"2.27"、"3/5"等相对时间，请根据当前时间推断完整日期（年月日）
 - 用户说"明天"、"后天"、"下周"等相对时间，请根据当前时间计算具体日期
 - 所有日期必须输出完整的YYYY-MM-DD格式
 
@@ -999,19 +1099,8 @@ class EventCollectionAgent(AgentBase):
 - 对于"一日游"：duration_days设为1
 - 如果用户没说出发地，但有家庭住址信息，可推断出发地为家庭住址
 
-【输出格式】(严格JSON)
-{{
-    "origin": "北京",
-    "destination": "北京",
-    "start_date": "2026-02-27",
-    "end_date": "2026-02-27",
-    "duration_days": 1,
-    "return_location": "北京",
-    "trip_purpose": "旅游",
-    "missing_info": [],
-    "extracted_count": 7,
-    "summary": "北京一日游，2月27日"
-}}
+【输出格式】(严格JSON，以下为示例：字段值只是占位说明，请替换为真实提取结果)
+{json.dumps(_PROMPT_EXAMPLE_EVENT, ensure_ascii=False, indent=4)}
 
 缺失的信息在missing_info中列出，对应字段设为null。
 """
@@ -1045,7 +1134,16 @@ class EventCollectionAgent(AgentBase):
             result = _select_event_result(text)
             if result is None:
                 raise ValueError("模型输出中没有可解析的事项结果对象")
+            stripped_echo = _strip_prompt_placeholders(result)
             result = _normalize_result_dates(result)
+            if (
+                stripped_echo
+                and _plan_score(result) == 0
+                and not _has_missing_declaration(result)
+            ):
+                # 部分回显被清空后没有任何真实信息：明确声明缺少所有信息，
+                # 不能静默返回「成功但没有数据」
+                result["missing_info"] = ["所有信息"]
         except Exception as e:
             if is_retriable_error(e) or is_permanent_llm_error(e):
                 # 瞬时模型错误交给编排层重试；401/402/403/404 等永久错误

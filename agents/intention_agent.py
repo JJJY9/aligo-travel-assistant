@@ -45,16 +45,19 @@ _MAX_QUERY_CHARS = 4000
 # key_entities 输出模板里的占位说明：模型完整回显模板时会把这些字符串
 # 当真实实体返回，编排层会据此写入「出发地（如果有）」之类的行程
 _ENTITY_PLACEHOLDER_MARKERS = ("（如果有）", "(如果有)", "其他关键信息")
-_DATE_TEXT_RE = re.compile(r"^(\d{4})[年/.](\d{1,2})[月/.](\d{1,2})日?$")
+# rewritten_query 输出模板里的占位说明：部分回显时会被下游当作真实查询
+_REWRITTEN_QUERY_PLACEHOLDER = "标准化、补全后的查询内容"
+_DATE_TEXT_RE = re.compile(r"^(\d{4})[年/.\-](\d{1,2})[月/.\-](\d{1,2})日?$")
 
 
-def _normalize_schedule_shape(result: object) -> object:
-    """把单对象 / 单元素数组包装的合法意图结果归一为 dict。
+def _normalize_schedule_shape(result: object, user_query: str = "") -> object:
+    """把单对象 / 单元素数组 / 裸调度数组包装的合法意图结果归一为 dict。
 
-    模型常把单个调度写成 ``{"agent_name": ...}``，或把整个结果再包一层
-    单元素数组；编排层（OrchestrationAgent.reply）本就接受单对象 schedule，
-    技能侧若直接按非列表降级，合法的规划请求会被改写成默认信息查询。只做
-    形态归一，不放松非法类型：字符串 / null / 数字仍交给调用方降级。
+    模型常把单个调度写成 ``{"agent_name": ...}``、把整个结果再包一层
+    单元素数组，或直接输出调度条目数组 ``[{"agent_name": ...}, ...]``；
+    编排层（OrchestrationAgent.reply）本就接受单对象 schedule，技能侧若
+    直接按非列表降级，合法的规划请求会被改写成默认信息查询。只做形态
+    归一，不放松非法类型：字符串 / null / 数字 / 混合数组仍交给调用方降级。
     """
     if (
         isinstance(result, list)
@@ -65,7 +68,35 @@ def _normalize_schedule_shape(result: object) -> object:
         result = result[0]
     if isinstance(result, dict) and isinstance(result.get("agent_schedule"), dict):
         result = {**result, "agent_schedule": [result["agent_schedule"]]}
+    if (
+        isinstance(result, list)
+        and result
+        and all(
+            isinstance(entry, dict)
+            and isinstance(entry.get("agent_name"), str)
+            and entry["agent_name"].strip()
+            for entry in result
+        )
+    ):
+        # 裸调度数组：合成完整结果形状，后续过滤 / 降级逻辑与正常结果一致
+        result = {
+            "reasoning": "",
+            "intents": [],
+            "key_entities": {},
+            "rewritten_query": user_query,
+            "agent_schedule": result,
+        }
     return result
+
+
+def _clean_rewritten_query(raw: object, user_query: str) -> str:
+    """清理模板占位的 rewritten_query：真实改写原样保留，占位回退用户原文。"""
+    if not isinstance(raw, str):
+        return user_query
+    text = raw.strip()
+    if not text or text == _REWRITTEN_QUERY_PLACEHOLDER:
+        return user_query
+    return text
 
 
 def _normalize_date_text(text: str) -> str | None:
@@ -84,7 +115,7 @@ def _normalize_date_text(text: str) -> str | None:
         # 看起来像日期却解析失败（2026年2月30号）：置 None 丢弃；
         # 纯非日期文本（如「下个月再看」）原样保留，维持旧语义
         if re.fullmatch(
-            r"(?:\d{4}\s*[年/.]\s*)?\d{1,2}\s*[月/.]\s*\d{1,2}\s*[日号]?",
+            r"(?:\d{4}\s*[年/.\-]\s*)?\d{1,2}\s*[月/.\-]\s*\d{1,2}\s*[日号]?",
             text,
         ):
             return None
@@ -392,6 +423,11 @@ class IntentionAgent(AgentBase):
             )
             if swapped != text:
                 self._agent_name_lookup.setdefault(swapped.casefold(), text)
+        # 旧版 prompt / 前端历史标签里偏好意图叫 preference_collection：
+        # 模型沿用该名字时不能被当成未知智能体丢掉（偏好既不抽取也不落库），
+        # 有真实 preference 技能时才登记别名，避免指向未注册智能体
+        if "preference" in self._valid_agent_names:
+            self._agent_name_lookup.setdefault("preference_collection", "preference")
 
     def _valid_schedule(self, schedule: list) -> list[dict]:
         """过滤占位 / 未知智能体名的调度条目（大小写与旧名变体均接受）。"""
@@ -435,7 +471,12 @@ class IntentionAgent(AgentBase):
         按名称表补出调度后再交编排层正常执行。
         """
         if not isinstance(intents, list):
-            return []
+            # 模型可能把意图写成单条字符串或单对象：与列表同口径补全，
+            # 否则可执行的意图会被静默丢弃
+            if isinstance(intents, (str, dict)):
+                intents = [intents]
+            else:
+                return []
         schedule: list[dict] = []
         seen: set[str] = set()
         for entry in intents:
@@ -566,7 +607,14 @@ class IntentionAgent(AgentBase):
         )
 
     def _schedule_has_known_agent(self, result: dict) -> bool:
-        schedule = result.get("agent_schedule")
+        # 扫描阶段同样先归一再判断：真实结果把 schedule 写成单对象时，
+        # 不能被前面的模板回显候选顶掉
+        normalized = _normalize_schedule_shape(result)
+        schedule = (
+            normalized.get("agent_schedule")
+            if isinstance(normalized, dict)
+            else None
+        )
         if not isinstance(schedule, list):
             return False
         return bool(self._valid_schedule(schedule))
@@ -713,7 +761,7 @@ class IntentionAgent(AgentBase):
 
     "intents": [
         {{
-            "type": "意图类型（如：itinerary_planning, preference_collection, information_query等）",
+            "type": "意图类型（如：itinerary_planning, preference, information_query 等，必须使用下方可调度智能体的名称）",
             "confidence": 0.95,
             "description": "该意图的具体说明",
             "reason": "为什么识别出该意图的原因"
@@ -728,7 +776,7 @@ class IntentionAgent(AgentBase):
         "other": null
     }},
 
-    "rewritten_query": "标准化、补全后的查询内容",
+    "rewritten_query": "{_REWRITTEN_QUERY_PLACEHOLDER}",
 
     "agent_schedule": [
         {{
@@ -742,6 +790,7 @@ class IntentionAgent(AgentBase):
 
 【字段要求】
 - key_entities 中没有的字段必须填 null（不要填「出发地（如果有）」之类的说明文字）；date 必须是 YYYY-MM-DD 格式（根据当前时间把「明天」等相对时间换算成完整日期）。
+- rewritten_query 必须是本次用户真实请求的标准化改写，不要输出模板占位说明。
 - agent_schedule 的 agent_name 必须是上方「可调度的子智能体」列表中的名称（或其后括号外的标准名）；不要原样输出模板占位值，否则该条目会被丢弃。
 - agent_schedule 仅当用户是纯问候、闲聊或致谢时可以为空；凡涉及出行规划、信息查询、偏好或记忆的请求必须至少调度一个智能体，无法判断时调度 information_query。
 
@@ -817,7 +866,7 @@ class IntentionAgent(AgentBase):
                     raise _ProviderError(
                         f"模型服务返回错误：{str(provider_error)[:200]}", code
                     )
-                result = _normalize_schedule_shape(result)
+                result = _normalize_schedule_shape(result, user_query)
                 if not isinstance(result, dict):
                     raise ValueError("意图识别结果不是 JSON 对象")
                 if "agent_schedule" not in result:
@@ -910,7 +959,7 @@ class IntentionAgent(AgentBase):
         # JSONDecodeError 扫描分支选中的对象同样可能带非列表 schedule：
         # 与缺键 / 类型非法一致，降级为默认 information_query 调度；单对象 /
         # 单元素数组包装的合法结果先归一（编排层本就接受单对象）
-        result = _normalize_schedule_shape(result)
+        result = _normalize_schedule_shape(result, user_query)
         if not isinstance(result, dict) or not isinstance(
             result.get("agent_schedule"), list
         ):
@@ -922,30 +971,31 @@ class IntentionAgent(AgentBase):
         # key_entities 会被编排层直接落库成行程，同样清理模板占位值与非法日期
         raw_schedule = result.get("agent_schedule") or []
         filtered_schedule = self._valid_schedule(raw_schedule)
-        if not filtered_schedule and raw_schedule:
-            # 调度列表非空但过滤后为空：未知 / 占位名、字符串条目、缺
-            # agent_name、空名字等全部形态都算——与编排层「全部非法 →
-            # 默认信息查询」同一口径
-            # 调度条目全部未知 / 占位（如 weather_query 等下划线变体或模板
-            # 回显）：上游过滤成空后，编排层再也看不到「全部非法」这一状态，
-            # 「降级默认信息查询」永不触发，用户请求会被静默吞成 no_agents
-            # （前端渲染「已记录」）。与编排层同一口径降级。
-            logger.warning("意图调度条目全部未知 / 占位，降级为默认信息查询")
-            result = _default_intent_result(
-                user_query, "调度条目均为未知 / 占位智能体"
-            )
-        else:
-            if not filtered_schedule:
-                # 模型显式给空调度但 intents 可执行：按意图补全调度，否则
-                # 编排层按 no_agents 早退、规划 / 查询请求被静默吞掉
-                filled = self._schedule_from_intents(result.get("intents"))
-                if filled:
-                    logger.warning(
-                        "意图调度为空，按意图补全 %d 个智能体", len(filled)
-                    )
-                    filtered_schedule = filled
-            result["agent_schedule"] = filtered_schedule
+        if not filtered_schedule:
+            # 空调度或全部条目被过滤：intents 已是非空的可执行信号时按意图
+            # 补全，否则合法的规划 / 偏好请求会被静默吞掉（编排层在空调度
+            # 时直接 no_agents，前端只渲染「已记录」）
+            filled = self._schedule_from_intents(result.get("intents"))
+            if filled:
+                logger.warning(
+                    "意图调度为空或全部未知，按意图补全 %d 个智能体",
+                    len(filled),
+                )
+                filtered_schedule = filled
+            elif raw_schedule:
+                # 调度条目全部未知 / 占位（如模板回显）：上游过滤成空后，
+                # 编排层再也看不到「全部非法」这一状态，「降级默认信息
+                # 查询」永不触发，用户请求会被静默吞成 no_agents。
+                logger.warning("意图调度条目全部未知 / 占位，降级为默认信息查询")
+                result = _default_intent_result(
+                    user_query, "调度条目均为未知 / 占位智能体"
+                )
+                filtered_schedule = result.get("agent_schedule") or []
+        result["agent_schedule"] = filtered_schedule
         result["key_entities"] = _clean_key_entities(result.get("key_entities"))
+        result["rewritten_query"] = _clean_rewritten_query(
+            result.get("rewritten_query"), user_query
+        )
 
         # 将结果转换为JSON字符串，因为Msg的content必须是字符串
         return Msg(name=self.name, content=json.dumps(result, ensure_ascii=False), role="assistant")

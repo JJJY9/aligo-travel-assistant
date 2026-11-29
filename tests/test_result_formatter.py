@@ -1263,6 +1263,102 @@ def test_normalize_missing_items_bare_dict():
     print("✓ normalize_missing_items 兼容裸 dict")
 
 
+def test_event_collection_nested_missing_info_rendered():
+    """嵌套 data 里的 missing_info 与 CLI / 聚合同口径渲染。"""
+    md = result_to_markdown(
+        _wrap(
+            [
+                {
+                    "agent_name": "event_collection",
+                    "priority": 1,
+                    "status": "success",
+                    "data": {
+                        "data": {
+                            "origin": "北京",
+                            "destination": "杭州",
+                            "missing_info": ["返程日期"],
+                        }
+                    },
+                }
+            ]
+        )
+    )
+    assert "目的地：杭州" in md
+    assert "还需要补充：返程日期" in md
+    # 外层优先（不把两层列表混在一起）
+    md = result_to_markdown(
+        _wrap(
+            [
+                {
+                    "agent_name": "event_collection",
+                    "priority": 1,
+                    "status": "success",
+                    "data": {
+                        "missing_info": ["出发日期"],
+                        "data": {"destination": "杭州", "missing_info": ["返程日期"]},
+                    },
+                }
+            ]
+        )
+    )
+    assert "出发日期" in md and "返程日期" not in md, md
+    print("✓ 事项嵌套 missing_info 被渲染")
+
+
+def test_itinerary_missing_info_rendered():
+    """行程规划顶层 / 嵌套的 missing_info 在行程渲染后提示。"""
+    md = result_to_markdown(
+        _wrap(
+            [
+                {
+                    "agent_name": "itinerary_planning",
+                    "priority": 2,
+                    "status": "success",
+                    "data": {
+                        "itinerary": {"title": "北京三日", "duration": "3天"},
+                        "missing_info": ["具体出发日期", "出发地"],
+                    },
+                }
+            ]
+        )
+    )
+    assert "北京三日" in md
+    assert "还需要补充：具体出发日期、出发地" in md
+    md = result_to_markdown(
+        _wrap(
+            [
+                {
+                    "agent_name": "itinerary_planning",
+                    "priority": 2,
+                    "status": "success",
+                    "data": {
+                        "data": {
+                            "itinerary": {"title": "杭州两日", "duration": "2天"},
+                            "missing_info": ["返程日期"],
+                        }
+                    },
+                }
+            ]
+        )
+    )
+    assert "杭州两日" in md and "还需要补充：返程日期" in md
+    # 无缺失时行为不变
+    md = result_to_markdown(
+        _wrap(
+            [
+                {
+                    "agent_name": "itinerary_planning",
+                    "priority": 2,
+                    "status": "success",
+                    "data": {"itinerary": {"title": "上海一日", "duration": "1天"}},
+                }
+            ]
+        )
+    )
+    assert "还需要补充" not in md
+    print("✓ 行程 missing_info 被渲染")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1305,6 +1401,8 @@ if __name__ == "__main__":
     test_information_query_nested_data_fallback()
     test_information_query_non_list_sources_not_crash()
     test_normalize_missing_items_bare_dict()
+    test_event_collection_nested_missing_info_rendered()
+    test_itinerary_missing_info_rendered()
     test_rag_nested_data_fallback()
     test_rag_duplicate_source_names_not_merged()
     test_unclosed_code_fence_does_not_swallow_next_result()

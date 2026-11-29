@@ -344,6 +344,11 @@ def _trip_date(value: Any) -> str:
     text = _as_text(value).strip()
     if not text:
         return ""
+    # 末尾紧跟数字的串（2026-11-100）是写错位的日期：strptime(text[:10])
+    # 会把它静默改写成 10 号（与 entity_normalize._parse_iso 同一守卫）
+    if len(text) > 10 and text[10].isdigit():
+        logger.warning("忽略无法解析的行程日期：%r", text[:40])
+        return ""
     try:
         return datetime.strptime(text[:10], "%Y-%m-%d").date().isoformat()
     except ValueError:
@@ -1772,6 +1777,17 @@ class OrchestrationAgent(AgentBase):
         }
 
         # 收集每个智能体的结果
+        entities = intention_data.get("key_entities")
+        entities = entities if isinstance(entities, dict) else {}
+        entity_aliases = (
+            ("origin", ("origin",)),
+            ("destination", ("destination",)),
+            ("start_date", ("start_date", "date")),
+            ("end_date", ("end_date",)),
+            ("trip_purpose", ("trip_purpose",)),
+            ("duration_days", ("duration_days", "duration")),
+        )
+        reconciled_event_data: dict[int, dict] = {}
         for result in results:
             entry = {
                 "agent_name": result["agent_name"],
@@ -1785,6 +1801,29 @@ class OrchestrationAgent(AgentBase):
             message = result["result"].get("message")
             if message:
                 entry["message"] = message
+            if (
+                canonical_agent_name(str(entry["agent_name"] or ""))
+                == "event_collection"
+                and entry["status"] == "success"
+                and entities
+            ):
+                # 跨轮追问时事项抽取只读本轮原话：意图层已合并进 key_entities
+                # 的上一轮目的地 / 日期在此回填（已有非空值不覆盖，本轮更正
+                # 优先），展示与实际落库口径一致，不再重复追问
+                merged = self._merged_skill_payload(entry["data"])
+                backfilled = False
+                for target, sources in entity_aliases:
+                    if merged.get(target) not in (None, ""):
+                        continue
+                    for source in sources:
+                        value = entities.get(source)
+                        if value not in (None, ""):
+                            merged[target] = value
+                            backfilled = True
+                            break
+                if backfilled:
+                    entry["data"] = merged
+                reconciled_event_data[id(result)] = merged
             aggregated["results"].append(entry)
 
         # 检查是否有错误
@@ -1793,30 +1832,63 @@ class OrchestrationAgent(AgentBase):
             aggregated["status"] = "partial_failure"
             aggregated["errors"] = len(errors)
 
-        # v2.0：事项收集的缺失信息随结果返回（不阻断规划，前端 / CLI 可
-        # 提示用户补充；字段归一兼容字符串与 {field/name/description} 对象）
+        # v2.0：事项收集 / 行程规划的缺失信息随结果返回（不阻断规划，
+        # 前端 / CLI 可提示用户补充；字段归一兼容字符串与
+        # {field/name/description} 对象）
+        missing_field_by_label = {
+            "出发地": "origin",
+            "出发城市": "origin",
+            "起点": "origin",
+            "目的地": "destination",
+            "目的城市": "destination",
+            "终点": "destination",
+            "出发日期": "start_date",
+            "开始日期": "start_date",
+            "出行日期": "start_date",
+            "start_date": "start_date",
+            "返程日期": "end_date",
+            "回程日期": "end_date",
+            "结束日期": "end_date",
+            "end_date": "end_date",
+            "返程地": "return_location",
+            "返回地": "return_location",
+            "回程地": "return_location",
+            "天数": "duration_days",
+            "时长": "duration_days",
+            "事由": "trip_purpose",
+            "出行目的": "trip_purpose",
+            "目的": "trip_purpose",
+        }
         missing: list[str] = []
         for result in results:
-            if (
-                canonical_agent_name(str(result.get("agent_name") or ""))
-                != "event_collection"
-            ):
+            if canonical_agent_name(
+                str(result.get("agent_name") or "")
+            ) not in ("event_collection", "itinerary_planning"):
                 continue
             payload = result.get("result") or {}
             # 失败结果里的 missing_info 是兜底占位（如「所有信息」），
             # 不能当成用户真的少给了信息——真实原因是该技能执行失败
             if isinstance(payload, dict) and payload.get("status") == "error":
                 continue
-            data = (payload.get("data") if isinstance(payload, dict) else None) or {}
-            if isinstance(data, dict) and isinstance(data.get("data"), dict):
-                data = {
-                    **data["data"],
-                    **{key: value for key, value in data.items() if key != "data"},
-                }
+            data = reconciled_event_data.get(id(result))
+            if data is None:
+                data = (payload.get("data") if isinstance(payload, dict) else None) or {}
+                if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                    data = {
+                        **data["data"],
+                        **{key: value for key, value in data.items() if key != "data"},
+                    }
             info = data.get("missing_info") if isinstance(data, dict) else None
             # 模型偶发返回 null / 数字 / 包装对象：与展示层同一归一
-            # （直接 str() 会把 "None" / "123" 当「还需要补充」）
+            # （直接 str() 会把 "None" / "123" 当「还需要补充」）；已被
+            # key_entities 回填的字段不再重复追问
             for text in normalize_missing_items(info):
+                field = missing_field_by_label.get(text)
+                if field and isinstance(data, dict) and data.get(field) not in (
+                    None,
+                    "",
+                ):
+                    continue
                 if text not in missing:
                     missing.append(text)
         if missing:
@@ -2166,6 +2238,7 @@ class OrchestrationAgent(AgentBase):
                 if itinerary:
                     # 提取事项收集的信息（出发地、目的地等）
                     event_data: dict[str, Any] = {}
+                    event_failed = False
                     for r in results:
                         if r["agent_name"] != "event_collection":
                             continue
@@ -2177,6 +2250,7 @@ class OrchestrationAgent(AgentBase):
                                 r["result"].get("status"),
                             )
                             event_data = {}
+                            event_failed = True
                             break
                         event_data = self._merged_skill_payload(
                             r["result"].get("data", {})
@@ -2217,6 +2291,14 @@ class OrchestrationAgent(AgentBase):
                                     # 不落库）、在 JSON 后端存成不可编辑记录
                                     value = strip_nul(value)
                                 if value not in (None, ""):
+                                    if (
+                                        target in ("start_date", "end_date")
+                                        and not _trip_date(value)
+                                    ):
+                                        # 不可解析的别名（如「3月4号」）不能
+                                        # 占位挡住后续合法的 date 别名：
+                                        # 按缺失处理，尝试下一个来源
+                                        continue
                                     if (
                                         target == "start_date"
                                         and _trip_date(value)
@@ -2321,6 +2403,11 @@ class OrchestrationAgent(AgentBase):
                                     str(candidates[0].get("origin") or "")
                                 )
                     purpose = _trip_field(event_data.get("trip_purpose"))
+                    if event_failed and not (destination and start_date):
+                        # 事项收集失败且 key_entities 也补不出目的地 / 日期：
+                        # 规划照常展示，但行程不会写入台账——必须让用户看到
+                        # 未保存提示，不能静默缺失
+                        self._last_memory_write_failures.append("行程")
                     if destination and start_date:
                         origin = normalize_city(
                             self._infer_trip_origin(

@@ -625,6 +625,59 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_skill_loader_warns_missing_manifest": "需要 capsys 夹具",
 }
 
+
+def test_cli_realtime_renders_itinerary_missing_info():
+    """行程规划顶层 / 嵌套 missing_info 在 CLI 实时回复中提示。"""
+    instance = _new_cli()
+    results = [
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "北京三日",
+                    "duration": "3天",
+                    "daily_plans": [],
+                    "notes": [],
+                },
+                "missing_info": ["具体出发日期", "出发地"],
+            },
+        }
+    ]
+    assert instance._generate_human_response(results) is True
+    output = instance._buffer.getvalue()
+    assert "还需要补充" in output, output
+    assert "具体出发日期" in output and "出发地" in output
+
+    nested = _new_cli()
+    nested_results = [
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "data": {
+                    "itinerary": {"title": "杭州两日", "daily_plans": []},
+                    "missing_info": ["返程日期"],
+                }
+            },
+        }
+    ]
+    assert nested._generate_human_response(nested_results) is True
+    output = nested._buffer.getvalue()
+    assert "还需要补充" in output and "返程日期" in output, output
+
+    clean = _new_cli()
+    clean_results = [
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {"itinerary": {"title": "上海一日", "daily_plans": []}},
+        }
+    ]
+    assert clean._generate_human_response(clean_results) is True
+    assert "还需要补充" not in clean._buffer.getvalue()
+    print("✓ CLI 行程 missing_info 提示")
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -673,6 +726,7 @@ if __name__ == "__main__":
     test_preferences_table_keeps_zero_and_lists()
     test_result_formatter_generic_output_field()
     test_cli_realtime_renders_itinerary_validation_warning()
+    test_cli_realtime_renders_itinerary_missing_info()
     test_cli_realtime_renders_rag_sources()
     test_cli_rag_sources_escape_rich_markup()
     print("全部通过（capsys 相关用例请用 pytest 运行）")

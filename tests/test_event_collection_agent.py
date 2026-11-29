@@ -29,6 +29,17 @@ def _load_agent_class():
     return module.EventCollectionAgent
 
 
+def _load_agent_module():
+    """加载技能模块本体（直接调用私有归一函数做白盒测试）。"""
+    path = os.path.join(project_root, ".claude", "skills", "event-collection", "script", "agent.py")
+    spec = importlib.util.spec_from_file_location(
+        "skills.event_collection.agent.module_probe", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class _CaptureModel:
     """记录 prompt 并返回固定 JSON 的确定性假模型（测试替身）"""
 
@@ -148,6 +159,146 @@ def test_reply_none_returns_valid_content():
     print("✓ reply(None) 返回合法空 JSON")
 
 
+def test_normalize_result_dates_anchors_ranges():
+    """起止月日作为一个区间归一：进行中的行程不能被拆成明年 / 倒置。"""
+    module = _load_agent_module()
+    from utils import clock
+
+    original = clock.today
+    try:
+        clock.today = lambda: __import__("datetime").date(2026, 11, 30)
+        result = module._normalize_result_dates(
+            {"start_date": "11月28号", "end_date": "12月2号"}
+        )
+        assert result["start_date"] == "2026-11-28", result
+        assert result["end_date"] == "2026-12-02", result
+
+        result = module._normalize_result_dates(
+            {"start_date": "12月5号", "end_date": "12月10号"}
+        )
+        assert result["start_date"] == "2026-12-05", result
+        assert result["end_date"] == "2026-12-10", result
+
+        result = module._normalize_result_dates(
+            {"start_date": "2026年3月4日", "end_date": "3月6日"}
+        )
+        assert result["start_date"] == "2026-03-04", result
+        assert result["end_date"] == "2026-03-06", result
+    finally:
+        clock.today = original
+    print("✓ 事项起止日期按区间整体归一")
+
+
+def test_normalize_event_date_rejects_truncated_iso():
+    """2026-11-100 不能被静默改写成 2026-11-10。"""
+    module = _load_agent_module()
+    assert module._normalize_event_date("2026-11-100") is None
+    assert module._normalize_event_date("2026-11-10") == "2026-11-10"
+    print("✓ 事项日期拒绝截断改写")
+
+
+def test_event_collection_sentinel_prompt_echo_rejected():
+    """逐字回显 prompt 输出示例（哨兵占位值）不能被当成真实提取。"""
+    agent_class = _load_agent_class()
+    module = _load_agent_module()
+    echo = json.dumps(module._PROMPT_EXAMPLE_EVENT, ensure_ascii=False)
+    model = _CaptureModel(echo)
+    agent = agent_class(name="EventCollectionAgent", model=model)
+    data = json.loads(_reply(agent).content)
+    assert data.get("error"), data
+    rendered = json.dumps(data, ensure_ascii=False)
+    assert "出发城市" not in rendered and "目的城市" not in rendered, rendered
+    print("✓ 事项 prompt 示例回显被拒绝")
+
+
+def test_event_collection_partial_prompt_echo_stripped():
+    """部分回显时哨兵占位字段被清空，真实字段保留。"""
+    agent_class = _load_agent_class()
+    model = _CaptureModel(
+        json.dumps(
+            {
+                "destination": "杭州",
+                "start_date": "YYYY-MM-DD",
+                "end_date": "YYYY-MM-DD",
+                "summary": "一句话摘要",
+            },
+            ensure_ascii=False,
+        )
+    )
+    agent = agent_class(name="EventCollectionAgent", model=model)
+    data = json.loads(_reply(agent).content)
+    assert data.get("destination") == "杭州", data
+    assert not data.get("start_date"), data
+    assert not data.get("end_date"), data
+    assert not data.get("summary"), data
+    rendered = json.dumps(data, ensure_ascii=False)
+    assert "YYYY-MM-DD" not in rendered, rendered
+    print("✓ 事项部分回显占位字段被清空")
+
+
+def test_missing_info_dict_shapes_are_declaration():
+    """字段对象 / 裸映射 dict 形态的 missing_info 与展示层同口径。"""
+    module = _load_agent_module()
+    echo = (
+        '{"origin": "北京", "destination": "北京", "start_date": "2026-02-27", '
+        '"duration_days": 1, "extracted_count": 7}'
+    )
+    for missing in (
+        {"field": "出发地"},
+        [{"field": "出发地"}, {"name": "目的地"}],
+        {"出发地": "未提供"},
+    ):
+        terminal = json.dumps(
+            {
+                "origin": None,
+                "destination": None,
+                "start_date": None,
+                "end_date": None,
+                "duration_days": None,
+                "return_location": None,
+                "trip_purpose": None,
+                "missing_info": missing,
+                "summary": "未提供",
+            },
+            ensure_ascii=False,
+        )
+        data = module._select_event_result(f"{echo}\n{terminal}")
+        rendered = json.dumps(data, ensure_ascii=False)
+        assert "北京" not in rendered and "2026-02-27" not in rendered, (
+            missing,
+            data,
+        )
+    print("✓ 事项 missing_info 对象 / 映射形态被识别")
+
+
+def test_missing_synonyms_contradict_substantive():
+    """「无法确定目的地 / 目的地不详」等口语变体同样判缺失矛盾。"""
+    module = _load_agent_module()
+    echo = (
+        '{"origin": "北京", "destination": "北京", "start_date": "2026-02-27", '
+        '"duration_days": 1, "extracted_count": 7}'
+    )
+    for phrase in (
+        "无法确定目的地",
+        "目的地不详",
+        "不确定目的地",
+        "目的地不确定",
+        "无法确定出发地",
+        "出发地不详",
+    ):
+        terminal = json.dumps(
+            {"missing_info": [phrase], "summary": "未提供"},
+            ensure_ascii=False,
+        )
+        data = module._select_event_result(f"{echo}\n{terminal}")
+        rendered = json.dumps(data, ensure_ascii=False)
+        assert "北京" not in rendered and "2026-02-27" not in rendered, (
+            phrase,
+            data,
+        )
+    print("✓ 事项缺失声明口语变体判矛盾")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -160,4 +311,10 @@ if __name__ == "__main__":
     test_user_query_preferred_over_whole_context()
     test_non_object_payload_does_not_crash()
     test_reply_none_returns_valid_content()
+    test_normalize_result_dates_anchors_ranges()
+    test_normalize_event_date_rejects_truncated_iso()
+    test_event_collection_sentinel_prompt_echo_rejected()
+    test_event_collection_partial_prompt_echo_stripped()
+    test_missing_info_dict_shapes_are_declaration()
+    test_missing_synonyms_contradict_substantive()
     print("\n全部通过")
