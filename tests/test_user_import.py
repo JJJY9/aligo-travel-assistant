@@ -1044,6 +1044,84 @@ def test_import_batches_preference_writes(monkeypatch):
     print("✓ 偏好恢复合并为一次批量写入")
 
 
+def test_import_batches_session_metadata_writes(monkeypatch):
+    """标题 / 置顶 / 归档三段恢复合并为一次 write_batch（JSON 后端只写盘一次）。"""
+    from utils.user_import import import_user_data
+
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "你好",
+                "timestamp": "2026-11-01T09:00:00",
+                "session_id": "s1",
+            }
+        ],
+        "session_titles": {"s1": "上海出差"},
+        "pinned_sessions": ["s1"],
+        "archived_sessions": ["s1"],
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == [], errors
+    store = _real_store("u-meta-batch")
+    batches: list[bool] = []
+    saves: list[bool] = []
+    original_batch = store.write_batch
+    original_save = store._save
+
+    @contextlib.contextmanager
+    def tracked_batch():
+        batches.append(True)
+        with original_batch() as batched:
+            yield batched
+
+    def tracked_save():
+        saves.append(True)
+        return original_save()
+
+    monkeypatch.setattr(store, "write_batch", tracked_batch)
+    monkeypatch.setattr(store, "_save", tracked_save)
+    counts = import_user_data(store, sections)
+    assert counts["titles"] == 1 and counts["pinned"] == 1 and counts["archived"] == 1
+    assert batches == [True], batches
+    # 消息段一次 + 元数据批一次；三段不再各自整份写回
+    assert len(saves) == 2, saves
+    assert store.get_session_titles() == {"s1": "上海出差"}
+    print("✓ 会话元数据恢复合并为一次批量写入")
+
+
+def test_import_batch_metadata_rollback_zeroes_counts(monkeypatch):
+    """元数据批内失败整体回滚：三段计数清零，只报告真正提交的前段。"""
+    from utils.user_import import PartialImportError, import_user_data
+
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "你好",
+                "timestamp": "2026-11-01T09:00:00",
+                "session_id": "s1",
+            }
+        ],
+        "session_titles": {"s1": "上海出差"},
+        "pinned_sessions": ["s1"],
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == [], errors
+    store = _real_store("u-meta-rollback")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("模拟置顶写入失败")
+
+    monkeypatch.setattr(store, "set_sessions_pinned", boom)
+    with pytest.raises(PartialImportError) as captured:
+        import_user_data(store, sections)
+    # 批内失败整体回滚：标题也不能被报成已提交，只剩消息段
+    assert captured.value.created == 1
+    assert store.get_session_titles() == {}
+    print("✓ 元数据批失败回滚后计数不虚报")
+
+
 def test_import_duplicate_message_counts():
     """同一会话里重复的相同提问：按出现次数补齐，不多也不少。"""
     payload = {
@@ -2042,6 +2120,69 @@ def test_parse_rejects_content_deeper_than_export_saves():
         for error in errors
     ), errors
     print("✓ 深于导出截断点的内容在导入时拒绝，已导出的 null 结尾备份仍可恢复")
+
+
+def test_json_nesting_guard_fast_path_matches_scan():
+    """开括号计数快路径不改变判定：超限回退逐字符扫描，结果逐项一致。"""
+    from utils.user_import import _MAX_JSON_DEPTH, _json_nesting_too_deep
+
+    def reference(text: str, limit: int = _MAX_JSON_DEPTH) -> bool:
+        depth = 0
+        in_string = False
+        escape = False
+        for char in text:
+            if in_string:
+                if escape:
+                    escape = False
+                elif char == "\\":
+                    escape = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char in "[{":
+                depth += 1
+                if depth > limit:
+                    return True
+            elif char in "]}":
+                depth -= 1
+        return False
+
+    assert _json_nesting_too_deep("[" * (_MAX_JSON_DEPTH + 1)) is True
+    assert _json_nesting_too_deep("[" * 10 + "]" * 10) is False
+    # 字符串内的开括号让计数超限：快路径必须回退逐字符扫描
+    quoted = '{"note": "' + "[" * (_MAX_JSON_DEPTH + 50) + '"}'
+    assert _json_nesting_too_deep(quoted) is False
+    # 确定性伪随机串与参考实现逐项比对（含引号 / 反斜杠 / 括号）
+    import random
+
+    rng = random.Random(62)
+    alphabet = '[]{}"\\abc '
+    for _ in range(300):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 400)))
+        assert _json_nesting_too_deep(text) is reference(text)
+    print("✓ 嵌套深度快路径与逐字符扫描等价")
+
+
+def test_sections_limit_problem_computes_size_once(monkeypatch):
+    """sections 预检不再对同一份 payload 重复 sanitize + 序列化两遍。"""
+    from utils import user_import
+    from utils.user_import import _MAX_PREFERENCES, sections_limit_problem
+
+    sections = {"preferences": {f"k{i}": "v" for i in range(_MAX_PREFERENCES + 1)}}
+    calls: list[int] = []
+    original = user_import._backup_payload_size
+
+    def tracked(backup, **kwargs):
+        calls.append(1)
+        return original(backup, **kwargs)
+
+    monkeypatch.setattr(user_import, "_backup_payload_size", tracked)
+    message = sections_limit_problem(sections)
+    assert message and "偏好" in message, message
+    assert len(calls) == 1, calls
+    print("✓ sections 预检只序列化一次")
 
 
 def test_drop_sessions_only_clears_matching_trip_links():

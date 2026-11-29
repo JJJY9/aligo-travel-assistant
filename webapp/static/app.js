@@ -3661,7 +3661,11 @@ async function loadSessions(query = state.searchQuery, options = {}) {
           ) {
             return;
           }
-          state.archivedMatches = Number(archivedData.total || 0);
+          const nextMatches = Number(archivedData.total || 0);
+          // 命中数未变（同一查询的回合结束刷新 / 重复停顿）不必整表重建：
+          // 归档提示行的文案只由 archivedMatches 决定，可见输出不变
+          if (state.archivedMatches === nextMatches) return;
+          state.archivedMatches = nextMatches;
           renderHistory();
         })
         .catch(() => {});
@@ -6178,6 +6182,9 @@ function renderUpcoming(trip) {
 }
 
 let upcomingWeatherSeq = 0;
+// 同一城市的在途请求去重（只去重在途，不叠加结果缓存）：服务端已有
+// 10 分钟缓存，概览刷新与行程筛选交叠时不必并发发出同一个 GET
+const upcomingWeatherInFlight = new Map();
 
 function formatWeatherTemp(value) {
   if (value === null || value === undefined || value === "") return "";
@@ -6201,7 +6208,19 @@ async function loadUpcomingWeather(city, startDate) {
   el.textContent = "";
   el.hidden = true;
   try {
-    const data = await getJSON(`/api/weather?city=${encodeURIComponent(name)}`);
+    let pending = upcomingWeatherInFlight.get(name);
+    if (!pending) {
+      pending = getJSON(`/api/weather?city=${encodeURIComponent(name)}`).finally(
+        () => {
+          // 只删自己：请求完成前同键的新调用会复用同一个 Promise
+          if (upcomingWeatherInFlight.get(name) === pending) {
+            upcomingWeatherInFlight.delete(name);
+          }
+        },
+      );
+      upcomingWeatherInFlight.set(name, pending);
+    }
+    const data = await pending;
     if (seq !== upcomingWeatherSeq) return;
     const current = data.current || {};
     const daily = Array.isArray(data.daily) ? data.daily : [];

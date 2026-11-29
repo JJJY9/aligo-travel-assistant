@@ -5492,6 +5492,23 @@ def test_write_batch_merges_writes_into_single_save(monkeypatch):
     print("✓ write_batch 合并多次写为一次写盘")
 
 
+def test_save_writes_compact_utf8_bytes():
+    """_save 二进制序列化输出与紧凑 JSON 文本逐字节一致（无 BOM / 换行）。"""
+    path = tempfile.mkdtemp()
+    memory = LongTermMemory("u-compact", path)
+    memory.save_preference("home_location", "北京")
+    raw = Path(memory.db_path).read_bytes()
+    text = raw.decode("utf-8")
+    assert not raw.startswith(b"\xef\xbb\xbf"), "不得写入 UTF-8 BOM"
+    assert "\n" not in text and "\r" not in text, "紧凑序列化不应产生换行"
+    assert text == json.dumps(
+        json.loads(text), ensure_ascii=False, separators=(",", ":")
+    )
+    preferences = json.loads(text)["preferences"]
+    assert {"type": "home_location", "value": "北京"} in preferences
+    print("✓ _save 输出紧凑 UTF-8 字节")
+
+
 def test_write_batch_rolls_back_on_error(monkeypatch):
     """批内异常整体回滚：未落盘的修改被丢弃，磁盘状态保留。"""
     import pytest

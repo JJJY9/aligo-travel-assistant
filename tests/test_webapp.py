@@ -21282,3 +21282,68 @@ def test_sessions_cache_keyed_by_session_version():
     finally:
         server_module._SESSIONS_BASE_CACHE.clear()
     print("✓ 会话聚合缓存随跨进程版本失效")
+
+
+def test_addressable_session_id_dedup_matches_single_checks():
+    """请求内校验去重与逐条 _addressable_session_id 逐项等价。"""
+    from webapp import server as server_module
+
+    cache: dict[str, str | None] = {}
+    values = [
+        None,
+        0,
+        "0",
+        "s1",
+        "s1",
+        "  ",
+        "attached",
+        "a" * 65,
+        {"x": 1},
+        ["y"],
+        True,
+        3.5,
+    ]
+    for value in values:
+        assert server_module._addressable_session_id_cached(
+            value, cache
+        ) == server_module._addressable_session_id(value)
+    # 命中缓存路径与逐条校验一致
+    assert server_module._addressable_session_id_cached("s1", cache) == "s1"
+    print("✓ 会话 ID 校验去重与逐条校验等价")
+
+
+def test_usage_day_cache_matches_reference_conversion():
+    """用量按天分桶的记忆化与内联换算逐字段一致（含非法输入）。"""
+    from utils.timestamps import to_aware
+    from webapp import server as server_module
+
+    tz_epoch = server_module._tz_epoch()
+    samples = [
+        "",
+        "bad",
+        "2026-11-29T09:30:00",
+        "2026-11-29T09:30:00+08:00",
+        "2026-11-29T23:30:00-05:00",
+        "2026-13-40T00:00:00",
+    ]
+    for tz in (None, "Asia/Shanghai", "America/New_York", "Not/AZone"):
+        zone = server_module._usage_zone(tz)
+        zone_key = zone.key if zone is not None else ""
+        for timestamp in samples:
+            expected = ""
+            try:
+                aware = to_aware(timestamp)
+                if aware is not None:
+                    localized = (
+                        aware.astimezone(zone)
+                        if zone is not None
+                        else aware.astimezone()
+                    )
+                    expected = localized.date().isoformat()
+            except (ValueError, OSError, OverflowError):
+                expected = ""
+            assert (
+                server_module._cached_usage_day(tz_epoch, zone_key, timestamp)
+                == expected
+            )
+    print("✓ 用量按天分桶缓存与内联换算一致")

@@ -12,6 +12,7 @@ import io
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any
 
 from utils.console import strip_terminal_controls
@@ -67,8 +68,17 @@ def normalize_identity_date(value: Any) -> str:
     无法识别或范围非法的值（待定 / 2026-13-40）原样返回（已做导出清洗
     投影）；日期身份是否成立由调用方决定。放在本模块供 trip_import 反向
     复用，避免循环导入。
+
+    纯文本函数按输入字符串记忆化：/api/status 每次刷新对最多 5000 条
+    行程重复归一同一批日期，`_identity_projection` 的多次 replace +
+    控制序列剥离是主成本（5000 条实测约 75ms → 叠加记忆化后个位数 ms）
     """
-    text = _identity_projection(str(value or "")).strip()
+    return _normalize_identity_date_text(str(value or ""))
+
+
+@lru_cache(maxsize=1 << 14)
+def _normalize_identity_date_text(text: str) -> str:
+    text = _identity_projection(text).strip()
     match = _IDENTITY_DATE_RE.fullmatch(text)
     if not match:
         return text

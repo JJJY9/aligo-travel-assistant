@@ -561,6 +561,20 @@ def test_trips_html_unparsable_dates_sort_below_real_ones():
     print("✓ 台账无法解析日期置底且导出时间带偏移")
 
 
+def test_identity_date_cache_accepts_unhashable_values():
+    """记忆化只作用于字符串键：脏值（dict / list）不触发 TypeError。"""
+    from utils.trip_export import normalize_identity_date
+    from utils.trip_sort import normalized_date_key
+
+    value = {"start": "2026-1-5"}
+    assert normalize_identity_date(value) == str(value).strip()
+    assert normalized_date_key(value) == ""
+    # 同一输入的重复调用（缓存命中）结果一致
+    assert normalize_identity_date("2026-1-5") == "2026-01-05"
+    assert normalize_identity_date("2026-1-5") == "2026-01-05"
+    print("✓ 日期归一记忆化对不可哈希脏值安全")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -608,5 +622,6 @@ if __name__ == "__main__":
     test_empty_calendar_has_placeholder_component()
     test_csv_formula_guard_covers_newlines_and_leading_space()
     test_identity_projection_matches_export_cleaning()
+    test_identity_date_cache_accepts_unhashable_values()
     test_export_strips_unicode_line_separators_and_counts_events()
     print("\n全部通过")
