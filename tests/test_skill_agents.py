@@ -2169,7 +2169,7 @@ def test_bm25_over_limit_uses_long_backoff(monkeypatch):
     agent.collection_name = "c"
     scans = []
 
-    def over_limit(max_docs):
+    def over_limit(max_docs, should_abort=None):
         scans.append(max_docs)
         raise module._Bm25OverLimitError("知识库片段数超过 BM25 上限")
 
@@ -2937,7 +2937,7 @@ def test_bm25_cache_invalidated_across_module_copies(monkeypatch):
     agent.collection_name = "kb-epoch-test"
     calls: list[int] = []
 
-    def fake_fetch(limit):
+    def fake_fetch(limit, should_abort=None):
         calls.append(limit)
         return [{"id": 1, "content": "住宿标准", "metadata": {}}]
 
@@ -2964,7 +2964,7 @@ def test_bm25_index_built_during_write_is_not_cached(monkeypatch):
     agent.collection_name = "kb-epoch-build-test"
     calls: list[int] = []
 
-    def fake_fetch(limit):
+    def fake_fetch(limit, should_abort=None):
         calls.append(limit)
         invalidate_bm25_cache()
         return [{"id": 1, "content": "住宿标准", "metadata": {}}]
@@ -2990,7 +2990,7 @@ def test_bm25_index_build_skips_during_write(monkeypatch):
     agent.knowledge_base_path = "/tmp/kb-busy"
     agent.collection_name = "kb-busy-test"
 
-    def _never_scan(limit):
+    def _never_scan(limit, should_abort=None):
         raise AssertionError("写锁期间不得全库扫描")
 
     agent._fetch_all_documents = _never_scan
@@ -3012,7 +3012,7 @@ def test_bm25_index_construction_failure_falls_back(monkeypatch):
     agent = object.__new__(module.RAGKnowledgeAgent)
     agent.knowledge_base_path = "/tmp/kb-build-fail"
     agent.collection_name = "kb-build-fail-test"
-    agent._fetch_all_documents = lambda limit: [
+    agent._fetch_all_documents = lambda limit, should_abort=None: [
         {"id": 1, "content": "住宿标准", "metadata": {}}
     ]
 
@@ -6127,6 +6127,110 @@ def test_preference_result_has_flag_default_true():
     empty = _pref_reply('{"preferences": []}')
     assert empty.get("has_preferences") is False, empty
     print("✓ 偏好结果补 has_preferences 默认 True")
+
+
+def test_bm25_scan_aborts_when_writer_waiting(monkeypatch):
+    """写者在排队时 BM25 长扫描主动让出，不写失败退避。"""
+    from utils import knowledge_admin
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent.knowledge_base_path = "/tmp/kb-writer-wait"
+    agent.collection_name = "kb-writer-wait-test"
+    agent._milvus_db_path = "/tmp/kb-writer-wait.db"
+
+    class _Iterator:
+        def next(self):
+            return [{"id": 1, "content": "住宿标准", "metadata": {}}]
+
+        def close(self):
+            pass
+
+    class _Client:
+        def load_collection(self, name):
+            pass
+
+        def query_iterator(self, **kwargs):
+            return _Iterator()
+
+    monkeypatch.setattr(module, "get_milvus_client", lambda path: _Client())
+    # 第一次检查（扫描前）放行、第二次检查（每批之前）发现写者
+    waits = iter([False, True])
+    monkeypatch.setattr(
+        knowledge_admin,
+        "knowledge_write_pending",
+        lambda: next(waits, True),
+    )
+    module._BM25_CACHE.clear()
+    module._BM25_FAILED_AT.clear()
+    key = (agent.knowledge_base_path, agent.collection_name)
+    assert agent._get_bm25_index() is None
+    assert key not in module._BM25_CACHE
+    assert key not in module._BM25_FAILED_AT, "写者等待不应触发退避"
+    print("✓ 写者等待时 BM25 扫描提前让出且不写退避")
+
+
+def test_hybrid_falls_back_when_epoch_changes_midsearch(monkeypatch):
+    """向量候选与 BM25 索引跨版本时退回纯向量，不融合新旧数据。"""
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+
+    class _Index:
+        def __len__(self):
+            return 1
+
+        def search(self, query, top_k):
+            raise AssertionError("跨版本候选不得进入 RRF 融合")
+
+    agent._hybrid_settings = lambda: (True, 20)
+
+    def fake_get_index():
+        # 模拟索引构建 / 复用期间另一写入 bump 了共享版本号
+        module.invalidate_bm25_cache()
+        return _Index()
+
+    agent._get_bm25_index = fake_get_index
+    agent._rerank_documents = lambda query, docs: docs
+    docs = [{"id": 1, "content": "住宿标准", "distance": 0.9}]
+    epoch = module.bm25_cache_epoch()
+    result = agent._hybrid_search(
+        "住宿标准", [dict(doc) for doc in docs], 5, 0.5, vector_epoch=epoch
+    )
+    assert [doc["id"] for doc in result] == [1]
+    print("✓ 向量与 BM25 版本不一致时退回纯向量")
+
+
+def test_rerank_recovers_when_shared_model_loaded(monkeypatch):
+    """实例被闩死后，共享层由其它实例加载成功即自愈（不发起新加载）。"""
+    import utils.reranker_model as reranker_model
+    from config import RAG_CONFIG
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent._reranker = None
+    agent._reranker_failed = True
+
+    class _Model:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, pairs):
+            self.calls += 1
+            return [0.9 for _ in pairs]
+
+    model = _Model()
+    monkeypatch.setitem(RAG_CONFIG, "rerank_model", "fake-reranker")
+    reranker_model._MODELS["fake-reranker"] = model
+    try:
+        docs = [{"id": 1, "content": "住宿标准", "distance": 0.9}]
+        result = agent._rerank_documents("住宿", docs)
+        assert agent._reranker is model, "共享层已就绪时实例应自愈"
+        assert agent._reranker_failed is False
+        assert model.calls == 1
+        assert result[0].get("rerank_score") == 0.9
+    finally:
+        reranker_model._MODELS.pop("fake-reranker", None)
+    print("✓ 精排失败标记在共享模型就绪后解除")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ class _FakeRedis:
         self.set_calls = []
         self.exists_calls = []
         self.eval_calls = []
+        self.get_calls = []
         self.ttls = {}
         self.values: dict[str, str] = {}
 
@@ -83,6 +84,7 @@ class _FakeRedis:
         return 1 if self.exists_result or key in self.values else 0
 
     def get(self, key):
+        self.get_calls.append(key)
         if self.fail:
             raise ConnectionError("redis down")
         return self.values.get(key)
@@ -291,7 +293,9 @@ def test_client_factory_failure_sets_cooldown(monkeypatch):
     assert tombstones.is_session_deleted("u1", "s2") is False
     assert calls == [False], "冷却期内不应再次调用客户端工厂"
     assert tombstones.mark_session_deleted("u1", "s3", force=True) is False
-    assert calls == [False, True], "删除等关键路径 force 绕过冷却重试一次"
+    assert calls == [False, True, True], (
+        "删除等关键路径 force 绕过冷却重试一次；取不到客户端时纪元推进再试一次"
+    )
     print("✓ 客户端工厂失败进入冷却（关键路径可强制重试）")
 
 
@@ -409,6 +413,36 @@ def test_batch_check_honours_single_key_override(monkeypatch):
     print("✓ 单键替身覆盖时批量入口退回逐键")
 
 
+class _SetFailingRedis(_FakeRedis):
+    """SET 失败（陈旧连接）但 EVAL 可用的客户端：模拟 redis-py 丢弃坏连接。"""
+
+    def set(self, key, value, nx=False, ex=None):
+        self.set_calls.append((key, value, nx, ex))
+        raise ConnectionError("stale connection")
+
+
+def test_mark_set_failure_still_bumps_epoch(monkeypatch):
+    """墓碑 SET 失败也要推进会话纪元：无墓碑删除的唯一落库保护不能丢。"""
+    client = _SetFailingRedis()
+    _use_client(monkeypatch, client)
+    assert tombstones.mark_session_deleted("u1", "s1", force=True) is False
+    assert tombstones.get_session_epoch_state("u1", "s1", force=True) == (
+        True,
+        "1",
+    ), "SET 失败后紧随的 INCR 应经新连接成功"
+    print("✓ 墓碑 SET 失败仍推进会话纪元")
+
+
+def test_unmark_without_source_is_single_atomic_delete(monkeypatch):
+    """空 source 撤销走单条原子 DEL：不再 GET→DEL 读改写。"""
+    client = _FakeRedis()
+    _use_client(monkeypatch, client)
+    client.values["aligo:deleted:u1:s1"] = "other-instance"
+    assert tombstones.unmark_session_deleted("u1", "s1") is True
+    assert "aligo:deleted:u1:s1" not in client.values
+    assert client.get_calls == [], "空 source 分支不得先 GET"
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -435,6 +469,8 @@ if __name__ == "__main__":
         test_reassert_overwrites_shared_tombstone,
         test_batch_check_uses_pipeline,
         test_batch_check_honours_single_key_override,
+        test_mark_set_failure_still_bumps_epoch,
+        test_unmark_without_source_is_single_atomic_delete,
     ):
         mp = pytest.MonkeyPatch()
         try:

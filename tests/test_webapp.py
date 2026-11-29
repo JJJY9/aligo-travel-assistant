@@ -21005,3 +21005,144 @@ def test_export_stream_excluded_from_latency_samples():
         _cleanup(user)
         REQUEST_METRICS.reset()
     print("✓ 导出流不计入延迟分位")
+
+
+def _cache_hist(mid_content: str = "乙"):
+    """缓存指纹测试用历史：4 条，中部改动不影响条数 / 首尾。"""
+    return [
+        {
+            "role": "user",
+            "content": "甲",
+            "timestamp": "2026-01-01T00:00:00",
+            "session_id": "s1",
+        },
+        {
+            "role": "assistant",
+            "content": mid_content,
+            "timestamp": "2026-01-01T00:00:01",
+            "session_id": "s1",
+        },
+        {
+            "role": "user",
+            "content": "丙",
+            "timestamp": "2026-01-01T00:00:02",
+            "session_id": "s1",
+        },
+        {
+            "role": "assistant",
+            "content": "丁",
+            "timestamp": "2026-01-01T00:00:03",
+            "session_id": "s1",
+        },
+    ]
+
+
+def test_usage_summary_cache_invalidation_and_ttl(monkeypatch):
+    """导入净零后用量汇总缓存必须显式失效；TTL 作为时间兜底。"""
+    from webapp import server as server_module
+
+    user = "u-usage-cache-invalid"
+    hist = _cache_hist()
+    server_module._USAGE_SUMMARY_CACHE.clear()
+    try:
+        first = server_module._usage_summary_for_user(user, hist)
+        assert server_module._usage_summary_for_user(user, hist) is first
+        server_module._invalidate_usage_summary_cache(user)
+        fresh = server_module._usage_summary_for_user(user, hist)
+        assert fresh is not first, "导入净零后必须显式失效用量汇总"
+        assert server_module._usage_summary_for_user(user, hist) is fresh
+        monkeypatch.setattr(server_module, "_USAGE_SUMMARY_CACHE_TTL_SEC", -1.0)
+        expired = server_module._usage_summary_for_user(user, hist)
+        assert expired is not fresh, "时间兜底到期后必须重算"
+    finally:
+        server_module._USAGE_SUMMARY_CACHE.clear()
+    print("✓ 用量汇总缓存可失效且带 TTL 兜底")
+
+
+def test_cache_fingerprints_include_recent_window():
+    """中部消息被替换（条数 / 首尾不变）也要让两个缓存指纹失配。"""
+    from webapp import server as server_module
+
+    hist = _cache_hist("乙")
+    edited = [dict(message) for message in hist]
+    # 删末轮后重发 / 编辑重生成：中部消息换成同一位置的**新时间戳**消息，
+    # 全局条数与首尾逐字段不变，只有近窗身份变化
+    edited[1]["timestamp"] = "2026-01-01T00:00:05"
+    assert len(hist) == len(edited)
+    assert hist[0] == edited[0] and hist[-1] == edited[-1]
+    assert server_module._usage_history_fingerprint(
+        hist
+    ) != server_module._usage_history_fingerprint(edited), (
+        "仅看条数与首尾会让中部编辑继续命中旧用量汇总"
+    )
+    data = {
+        "chat_history": hist,
+        "session_titles": {},
+        "pinned_sessions": [],
+        "archived_sessions": [],
+    }
+    data_edited = dict(data)
+    data_edited["chat_history"] = edited
+    assert server_module._sessions_base_fingerprint(
+        data, "exclude"
+    ) != server_module._sessions_base_fingerprint(data_edited, "exclude")
+    print("✓ 缓存指纹覆盖最近消息窗口")
+
+
+def test_sessions_cache_discards_writeback_after_invalidate(monkeypatch):
+    """重算期间的导入失效不能被回锁写回抵消（旧快照复活）。"""
+    from webapp import server as server_module
+
+    user = "u-sessions-generation"
+    data = _sessions_cache_test_data("s1", archived=False)
+    server_module._SESSIONS_BASE_CACHE.clear()
+    real_group = server_module._group_sessions
+
+    def group_with_invalidate(*args, **kwargs):
+        result = real_group(*args, **kwargs)
+        # 模拟重算期间导入线程完成并失效该用户
+        server_module._invalidate_sessions_base_cache(user)
+        return result
+
+    monkeypatch.setattr(server_module, "_group_sessions", group_with_invalidate)
+    try:
+        first, _count = server_module._sessions_base_for_user(
+            user, data, "exclude"
+        )
+        assert user not in server_module._SESSIONS_BASE_CACHE, (
+            "失效后不得写回旧快照聚合"
+        )
+        monkeypatch.setattr(server_module, "_group_sessions", real_group)
+        second, _count = server_module._sessions_base_for_user(
+            user, data, "exclude"
+        )
+        assert second is not first
+        assert user in server_module._SESSIONS_BASE_CACHE
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+        monkeypatch.setattr(server_module, "_group_sessions", real_group)
+    print("✓ 失效代数阻止旧快照回填会话聚合缓存")
+
+
+def test_sessions_cache_keyed_by_session_version():
+    """跨进程版本变化（其它 worker 完成导入）必须让本进程缓存失配。"""
+    from webapp import server as server_module
+
+    user = "u-session-version"
+    data = _sessions_cache_test_data("s1", archived=False)
+    server_module._SESSIONS_BASE_CACHE.clear()
+    try:
+        first, _count = server_module._sessions_base_for_user(
+            user, data, "exclude", "0"
+        )
+        again, _count = server_module._sessions_base_for_user(
+            user, data, "exclude", "0"
+        )
+        assert again is first
+        bumped, _count = server_module._sessions_base_for_user(
+            user, data, "exclude", "1"
+        )
+        assert bumped is not first, "版本推进后必须重新聚合"
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    print("✓ 会话聚合缓存随跨进程版本失效")

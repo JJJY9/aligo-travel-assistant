@@ -42,6 +42,16 @@ class RerankerLoadingError(RuntimeError):
     """
 
 
+def peek_shared_cross_encoder(model_name: str) -> Any | None:
+    """非阻塞窥视已加载的共享模型；不触发加载、不等待锁。
+
+    供「本实例曾加载失败被闩死、但共享层已由其它实例成功加载」的长寿
+    实例自愈：只采纳已就绪的模型，不会对确实缺失的模型发起周期性
+    分钟级加载。
+    """
+    return _MODELS.get(str(model_name or "").strip())
+
+
 def get_shared_cross_encoder(model_name: str) -> Any:
     """返回进程级共享的 CrossEncoder；同名模型只加载一次。
 

@@ -7,6 +7,7 @@
 """
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -547,6 +548,81 @@ def test_transient_read_logged_once_and_scope_hashed(monkeypatch):
     print("✓ 瞬时读失败 INFO 只记一次；写告警带 scope 哈希")
 
 
+def test_corrupted_read_does_not_delete_replaced_file(monkeypatch):
+    """解析失败后的清理按 stat 身份复核：并发实例刚替换的新文件不能被删。
+
+    读取与 unlink 之间另一实例可能已用 os.replace 提交新检查点；裸
+    unlink 会删掉那份新鲜条目，重试因此重跑已完成的子智能体。
+    """
+    store, root = _store()
+    try:
+        store.save("k", {"status": "ok"})
+        path = store._path("k")
+        path.write_text("{not-json", encoding="utf-8")
+        real_read_text = Path.read_text
+        state = {"replaced": False}
+
+        def race_read_text(self, *args, **kwargs):
+            text = real_read_text(self, *args, **kwargs)
+            if self == path and not state["replaced"]:
+                state["replaced"] = True
+                temp = path.with_name(path.name + ".fresh")
+                temp.write_text(
+                    json.dumps({"status": "fresh"}), encoding="utf-8"
+                )
+                os.replace(temp, path)
+            return text
+
+        monkeypatch.setattr(Path, "read_text", race_read_text)
+        assert store.load("k") is None
+        monkeypatch.setattr(Path, "read_text", real_read_text)
+        assert path.exists(), "并发实例刚提交的新检查点不能被损坏清理误删"
+        assert (
+            json.loads(real_read_text(path, encoding="utf-8"))["status"]
+            == "fresh"
+        )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ 损坏清理按 stat 身份复核，不误删并发替换的新文件")
+
+
+def test_prune_does_not_cache_transiently_unreadable_owner(monkeypatch):
+    """瞬时不可读的检查点不写入归属缓存：恢复可读后重新解析真实归属。
+
+    把一次 Windows 共享冲突永久缓存成「共享桶」，会让按用户公平淘汰
+    误算受害者，淘汰另一用户在途回合的检查点。
+    """
+    store, root = _store(max_entries=10)
+    try:
+        store.save("alice:s1:t:d", {"status": "ok"})
+        store.save("alice:s2:t:d", {"status": "ok"})
+        time.sleep(0.02)
+        store.save("bob:s1:t:d", {"status": "ok"})
+        bob_path = store._path("bob:s1:t:d")
+        real_read_text = Path.read_text
+
+        def failing_read_text(self, *args, **kwargs):
+            if self == bob_path:
+                raise PermissionError(13, "被其它进程短暂占用")
+            return real_read_text(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", failing_read_text)
+            cold = CheckpointStore(root=root, max_entries=2)
+        assert bob_path.exists()
+        assert cold._owner_cache.get(bob_path.name) is None, (
+            "瞬时不可读不能永久缓存为空归属"
+        )
+        # 补两条 carol：下一次裁剪的受害者是 carol，bob 得以重新读取归属
+        store.save("carol:s1:t:d", {"status": "ok"})
+        store.save("carol:s2:t:d", {"status": "ok"})
+        hydrated = CheckpointStore(root=root, max_entries=2)
+        assert hydrated._owner_cache.get(bob_path.name) == hydrated._digest("bob")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ 瞬时不可读的归属不被永久缓存，恢复后重新解析")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -589,6 +665,16 @@ if __name__ == "__main__":
     mp = _pytest.MonkeyPatch()
     try:
         test_transient_read_logged_once_and_scope_hashed(mp)
+    finally:
+        mp.undo()
+    mp = _pytest.MonkeyPatch()
+    try:
+        test_corrupted_read_does_not_delete_replaced_file(mp)
+    finally:
+        mp.undo()
+    mp = _pytest.MonkeyPatch()
+    try:
+        test_prune_does_not_cache_transiently_unreadable_owner(mp)
     finally:
         mp.undo()
     print("\n全部通过")

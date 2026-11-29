@@ -179,6 +179,9 @@ def mark_session_deleted(
     global _failure_until
     client = _shared_client(force=force)
     if client is None:
+        # 取不到客户端不等于「删除可以没有保护」：删除是低频关键路径，
+        # 纪元推进必须尽力而为（force 时重探一次工厂）。bump 自身吞异常。
+        bump_session_epoch(user_id, session_id, force=force)
         return False
     key = deleted_key(user_id, session_id)
     try:
@@ -191,6 +194,11 @@ def mark_session_deleted(
     except Exception as exc:  # noqa: BLE001 - 墓碑失败不影响删除本身
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
         logger.warning("写入共享删除墓碑失败：%s", exc)
+        # SET 失败（陈旧连接等）不应跳过「删除一定推进纪元」的承诺：
+        # redis-py 会丢弃坏连接，紧随其后的 INCR 可经新连接成功；这条
+        # 保护正是无墓碑删除（trip_only / metadata_only）的唯一手段。
+        # force=True 跳过刚设置的失败冷却，否则 bump 会直接空转。
+        bump_session_epoch(user_id, session_id, force=True)
         return False
     bump_session_epoch(user_id, session_id, force=force)
     if written:
@@ -323,13 +331,14 @@ def unmark_session_deleted(
         return False
     key = deleted_key(user_id, session_id)
     try:
+        if not source:
+            # 空 source 没有归属可比对：单条 DEL 原子完成，避免 GET→DEL
+            # 两步之间其它实例 reassert 的新 token 被无条件删掉
+            return bool(client.delete(key))
         current = client.get(key)
         if current is None:
             return False
-        if source:
-            return bool(client.eval(_UNMARK_TOMBSTONE_LUA, 1, key, source))
-        client.delete(key)
-        return True
+        return bool(client.eval(_UNMARK_TOMBSTONE_LUA, 1, key, source))
     except Exception as exc:  # noqa: BLE001 - 撤销失败只影响可写性一会儿
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
         logger.warning("撤销共享删除墓碑失败：%s", exc)

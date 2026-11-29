@@ -63,11 +63,13 @@ from config import (
 )
 from config_agentscope import create_chat_model, init_agentscope, wrap_usage_tracking
 from context.storage import (
+    bump_session_cache_version,
     clear_short_term_session,
     create_long_term_memory,
     create_short_term_memory,
     describe_backends,
     get_shared_redis_client,
+    read_session_cache_version,
 )
 from utils.access_log import (
     MAX_LOG_TEXT,
@@ -5121,15 +5123,41 @@ def _usage_summary(
 # 每个用户在缓存里按 tz 分槽（有界）：同一账号在两个时区的浏览器交替刷新
 # 时，单槽位会让两条指纹互相顶掉、每次都全量重放历史。
 _USAGE_SUMMARY_CACHE: OrderedDict[
-    str, OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]]
+    str, OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any], float]]
 ] = OrderedDict()
 _USAGE_SUMMARY_CACHE_MAX = 64
 _USAGE_SUMMARY_TZ_PER_USER = 4
+# 指纹（条数 + 首尾）不足以识别所有变化：导入净零 / 中部编辑 / PG 未来行
+# 钉住尾部时历史内容变了而指纹原样，且缓存本身没有其它失效入口。与
+# _SESSIONS_BASE_CACHE_TTL_SEC 同量级的时间兜底，让此类陈旧最多停留半小时
+_USAGE_SUMMARY_CACHE_TTL_SEC = 30 * 60.0
 _usage_summary_cache_lock = threading.Lock()
+
+# 两个缓存指纹共用的尾部窗口：条数与首尾可能逐字段恢复原值（删末轮后
+# 重发、净零导入），必须把最近 K 条消息的身份纳入指纹才能看见中部变化。
+# 字段与 MemoryManager 摘要缓存窗口签名一致：(session_id, timestamp,
+# role, 内容长度)
+_CACHE_FINGERPRINT_WINDOW = 16
+
+
+def _history_window_signature(
+    history: list[dict[str, Any]],
+) -> tuple[tuple[str, str, str, int], ...]:
+    return tuple(
+        (
+            str(message.get("session_id") or ""),
+            str(message.get("timestamp") or ""),
+            str(message.get("role") or ""),
+            len(str(message.get("content") or "")),
+        )
+        for message in history[-_CACHE_FINGERPRINT_WINDOW:]
+    )
 
 
 def _usage_history_fingerprint(
-    history: list[dict[str, Any]], tz: str | None = None
+    history: list[dict[str, Any]],
+    tz: str | None = None,
+    session_version: str | None = None,
 ) -> tuple[Any, ...]:
     # 指纹包含当天日期：进程跨过午夜后「近 7 天」窗口要向前滚动，
     # 历史没变也必须重新汇总（否则会把第 8 天的 bucket 继续算进 7 天合计）
@@ -5147,7 +5175,7 @@ def _usage_history_fingerprint(
     # naive 时间戳按进程本地时区分桶：进程时区世代变化后旧桶必须失效
     # （与会话列表缓存 _sessions_base_fingerprint 同口径）
     if not history:
-        return (today, zone_key, 0, _tz_epoch())
+        return (today, zone_key, 0, _tz_epoch(), (), session_version)
     first = history[0]
     last = history[-1]
     return (
@@ -5159,21 +5187,31 @@ def _usage_history_fingerprint(
         str(last.get("timestamp") or ""),
         len(str(last.get("content") or "")),
         _tz_epoch(),
+        _history_window_signature(history),
+        session_version,
     )
 
 
 def _usage_summary_for_user(
-    user_id: str, history: list[dict[str, Any]], tz: str | None = None
+    user_id: str,
+    history: list[dict[str, Any]],
+    tz: str | None = None,
+    session_version: str | None = None,
 ) -> dict[str, Any]:
     """带缓存的用量汇总（/api/status 专用；导出路径仍走实时计算）。"""
-    fingerprint = _usage_history_fingerprint(history, tz)
+    fingerprint = _usage_history_fingerprint(history, tz, session_version)
     zone = _usage_zone(tz)
     tz_key = zone.key if zone is not None else ""
+    now = time.monotonic()
     with _usage_summary_cache_lock:
         per_user = _USAGE_SUMMARY_CACHE.get(user_id)
         if per_user is not None:
             cached = per_user.get(tz_key)
-            if cached is not None and cached[0] == fingerprint:
+            if (
+                cached is not None
+                and cached[0] == fingerprint
+                and now - cached[2] <= _USAGE_SUMMARY_CACHE_TTL_SEC
+            ):
                 # 最近使用移到表尾：只来一次的新用户不能把最热的用户挤出
                 _USAGE_SUMMARY_CACHE.move_to_end(user_id)
                 per_user.move_to_end(tz_key)
@@ -5192,9 +5230,20 @@ def _usage_summary_for_user(
         if tz_key not in per_user and len(per_user) >= _USAGE_SUMMARY_TZ_PER_USER:
             # 时区别名切换 / 多设备使用：每个用户只保留最近几个时区槽位
             per_user.popitem(last=False)
-        per_user[tz_key] = (fingerprint, summary)
+        per_user[tz_key] = (fingerprint, summary, time.monotonic())
         per_user.move_to_end(tz_key)
     return summary
+
+
+def _invalidate_usage_summary_cache(user_id: str) -> None:
+    """丢弃用户的用量汇总缓存（导入 + 迟到删除回滚的净零场景）。
+
+    与 ``_invalidate_sessions_base_cache`` 同因：条数与首尾可能回到原值，
+    指纹判等会让 /api/status 继续返回导入前的汇总（多算已删会话、
+    漏算恢复消息），而 chat_count 是实时值，同响应自相矛盾。
+    """
+    with _usage_summary_cache_lock:
+        _USAGE_SUMMARY_CACHE.pop(str(user_id), None)
 
 
 # /api/sessions 每次请求都对整段历史重新聚合（q 为空时是 O(消息数) 的
@@ -5214,6 +5263,10 @@ _SESSIONS_BASE_CACHE_MAX = 32
 _SESSIONS_BASE_CACHE_BUDGET_BYTES = 128 * 1024 * 1024
 _SESSIONS_BASE_CACHE_TTL_SEC = 30 * 60.0
 _sessions_base_cache_lock = threading.Lock()
+# 失效代数：重算在缓存锁外进行，期间可能发生导入失效；回锁写回时必须
+# 确认代数未变，否则会以旧快照覆盖「失效后应当重算」的结果（与
+# MemoryManager 偏好缓存的 generation 模式一致）
+_sessions_base_cache_generation = 0
 
 
 def _sessions_base_entry_bytes(sessions: list[dict[str, Any]]) -> int:
@@ -5222,7 +5275,9 @@ def _sessions_base_entry_bytes(sessions: list[dict[str, Any]]) -> int:
 
 
 def _sessions_base_fingerprint(
-    data: dict[str, Any], archived_mode: str
+    data: dict[str, Any],
+    archived_mode: str,
+    session_version: str | None = None,
 ) -> tuple[Any, ...]:
     history = data.get("chat_history") or []
     first = history[0] if history else {}
@@ -5237,16 +5292,21 @@ def _sessions_base_fingerprint(
         tuple(sorted((str(key), str(value)) for key, value in titles.items())),
         tuple(str(item) for item in data.get("pinned_sessions") or []),
         tuple(str(item) for item in data.get("archived_sessions") or []),
+        _history_window_signature(history),
         _tz_epoch(),
         archived_mode,
+        session_version,
     )
 
 
 def _sessions_base_for_user(
-    user_id: str, data: dict[str, Any], archived_mode: str
+    user_id: str,
+    data: dict[str, Any],
+    archived_mode: str,
+    session_version: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """带缓存的会话聚合（/api/sessions 无查询词路径专用）。"""
-    fingerprint = _sessions_base_fingerprint(data, archived_mode)
+    fingerprint = _sessions_base_fingerprint(data, archived_mode, session_version)
     now = time.monotonic()
     with _sessions_base_cache_lock:
         cached = _SESSIONS_BASE_CACHE.get(user_id)
@@ -5260,6 +5320,7 @@ def _sessions_base_for_user(
         if cached is not None:
             # 指纹不符 / 空闲过期：旧条目随本次重算替换
             del _SESSIONS_BASE_CACHE[user_id]
+        generation = _sessions_base_cache_generation
     live_ids: set[str] = set()
     sessions = _group_sessions(
         data["chat_history"],
@@ -5274,6 +5335,10 @@ def _sessions_base_for_user(
     archived_count = _archived_count(data, live_ids)
     entry_bytes = _sessions_base_entry_bytes(sessions)
     with _sessions_base_cache_lock:
+        if _sessions_base_cache_generation != generation:
+            # 计算期间发生过显式失效（导入 + 迟到回滚的净零场景）：这份
+            # 基于旧快照的聚合不能写回，否则会复活刚被失效的旧列表
+            return sessions, archived_count
         _SESSIONS_BASE_CACHE.pop(user_id, None)
         _SESSIONS_BASE_CACHE[user_id] = (
             fingerprint,
@@ -5302,17 +5367,21 @@ def _invalidate_sessions_base_cache(user_id: str) -> None:
     在写库与回滚结束后显式失效。
     """
     with _sessions_base_cache_lock:
+        global _sessions_base_cache_generation
+        _sessions_base_cache_generation += 1
         _SESSIONS_BASE_CACHE.pop(str(user_id), None)
 
 
-def _cached_archived_count(user_id: str, data: dict[str, Any]) -> int:
+def _cached_archived_count(
+    user_id: str, data: dict[str, Any], session_version: str | None = None
+) -> int:
     """status 的归档会话计数：会话聚合缓存命中时复用其已算结果。
 
     未命中（或指纹不符）回退原来的全量扫描——只有存在归档标记时才会
     扫描，输出整数与 ``_archived_count(data)`` 逐项一致。归档视图缓存
     （``archived_mode="only"``）的指纹不同，只会少命中、不会错值。
     """
-    fingerprint = _sessions_base_fingerprint(data, "exclude")
+    fingerprint = _sessions_base_fingerprint(data, "exclude", session_version)
     with _sessions_base_cache_lock:
         cached = _SESSIONS_BASE_CACHE.get(user_id)
         if cached is not None and cached[0] == fingerprint:
@@ -6854,6 +6923,10 @@ def create_app(model: Any = None) -> FastAPI:
         tz: str | None = Query(default=None, max_length=64),
     ) -> dict[str, Any]:
         response.headers.update(_enforce_read_rate_limit(state, request))
+        # 跨进程版本必须先于数据读取：先读数据后读版本会把「导入前数据 +
+        # 导入后版本」的回填进缓存（与偏好快照的读序一致）。无 Redis /
+        # 读取失败返回 None，退回进程内指纹语义
+        session_version = read_session_cache_version(user_id)
         # strict：配置 PostgreSQL 但当前不可用时返回可重试 503，不能把
         # 回退 JSON（陈旧甚至为空）当账号现状展示——详情、元数据写接口与
         # CLI 已是 strict 口径，列表 / 概览曾静默展示降级数据、口径分叉
@@ -6924,10 +6997,14 @@ def create_app(model: Any = None) -> FastAPI:
                 "trips": _aware_trip_views(trips_view),
                 "next_trip": _aware_trip_view(featured_trip),
                 "chat_count": len(data["chat_history"]),
-                "archived_count": _cached_archived_count(user_id, data),
+                "archived_count": _cached_archived_count(
+                    user_id, data, session_version
+                ),
                 "statistics": data["statistics"],
                 "storage": describe_backends(wait_for_create=False),
-                "usage": _usage_summary_for_user(user_id, data["chat_history"], tz),
+                "usage": _usage_summary_for_user(
+                    user_id, data["chat_history"], tz, session_version
+                ),
             }
         )
 
@@ -7117,6 +7194,9 @@ def create_app(model: Any = None) -> FastAPI:
         archived: bool = Query(default=False),
     ) -> dict[str, Any]:
         response.headers.update(_enforce_read_rate_limit(state, request))
+        # 跨进程版本先于数据读取（同 /api/status）：净零导入后其它 worker
+        # 的旧聚合缓存因版本变化立即失效
+        session_version = read_session_cache_version(user_id)
         # strict：与详情 / 写接口 / CLI 同口径——PG 故障期不能把回退 JSON
         # 的会话列表当「当前数据」展示（列表可点开的会话在详情却 503）
         data = _load_user_data(user_id, strict=True)
@@ -7138,7 +7218,7 @@ def create_app(model: Any = None) -> FastAPI:
             # 无查询词：聚合结果只取决于历史与元数据，重复刷新 / 翻页
             # 直接复用上次的聚合，不必每页重扫全量历史
             sessions, archived_count = _sessions_base_for_user(
-                user_id, data, archived_mode
+                user_id, data, archived_mode, session_version
             )
         total = len(sessions)
         # 旧记忆 / 手写文件里的标题与首条消息可能含孤立代理项：列表响应
@@ -9993,8 +10073,11 @@ def create_app(model: Any = None) -> FastAPI:
                     finally:
                         _close_long_term(store)
                         # 导入 / 迟到回滚都可能让「条数 + 首尾」指纹回到
-                        # 原值（净零），必须显式丢弃会话聚合缓存
+                        # 原值（净零），必须显式丢弃会话聚合缓存与用量
+                        # 汇总缓存，并推进跨进程版本让其它 worker 一起失效
                         _invalidate_sessions_base_cache(user_id)
+                        _invalidate_usage_summary_cache(user_id)
+                        bump_session_cache_version(user_id)
 
                 emptied_after_skip = False
                 try:
