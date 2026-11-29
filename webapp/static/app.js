@@ -618,7 +618,13 @@ function clearFieldError(input) {
   input.removeAttribute("aria-invalid");
   input.removeAttribute("aria-describedby");
   const err = fieldErrorNodes.get(input);
-  if (err && err.parentNode) err.parentNode.removeChild(err);
+  if (
+    err &&
+    err.parentNode &&
+    typeof err.parentNode.removeChild === "function"
+  ) {
+    err.parentNode.removeChild(err);
+  }
 }
 
 async function copyText(text, message = "已复制") {  try {
@@ -6257,6 +6263,11 @@ async function loadUpcomingWeather(city, startDate) {
 
 const LIST_PREF_TYPES = new Set(["hotel_brands", "airlines"]);
 
+// 同类型偏好的在途写集合（添加 / 行内编辑 / 删除）。三条路径都会发出整值
+// PUT / DELETE，服务端按到达顺序落库：同一类型两条写在途时互相覆盖 / 复活，
+// 双方却都提示成功。登记后同类型第二条写直接拒绝，等待第一条收尾。
+const prefWritesInFlight = new Set();
+
 // 偏好值序列化后的字符上限：与 PUT /api/preferences 的
 // _PREFERENCE_VALUE_MAX_JSON、utils.preference_values.PREFERENCE_VALUE_MAX_CHARS
 // 及存储 / CLI / 导入同一口径（此前前端硬编码 500，长偏好能看不能改）。
@@ -6322,58 +6333,33 @@ async function addPreference(event) {
     return;
   }
   let value = newPreferenceValue(type, text);
-  // 响应返回前可能已切换用户：请求体与写回都按发起时的用户（合并基线
-  // 刷新也可能异步等待，必须先固定归属）
+  // 响应返回前可能已切换用户：请求体与写回都按发起时的用户
   const requestUserId = state.userId;
-  if (LIST_PREF_TYPES.has(type) && Array.isArray(value)) {
-    // 「添加偏好」对列表型偏好是追加语义：面板唯一的整值覆盖入口是行内
-    // 「编辑」。直接 PUT 覆盖会让既有品牌 / 航司静默丢失（存储层 PUT 是
-    // 整值替换，不合并）
-    // 合并基线以 /api/status 权威快照为准、preferenceLatest 兜底：偏好
-    // 行内编辑期间被跳过的状态刷新不会写回 preferenceLatest，先取缓存
-    // 会让对话侧新增的条目被旧列表覆盖
-    let snapshot = state.status && state.status.preferences;
-    let existing =
-      snapshot && Object.prototype.hasOwnProperty.call(snapshot, type)
-        ? snapshot[type]
-        : preferenceLatest.get(type);
-    if (existing === undefined && !snapshot) {
-      // 无权威快照（切号后 /api/status 失败或超时）：追加没有合并基线，
-      // 直接 PUT 会把账号里已有的品牌 / 航司整值覆盖掉。先刷新一次再
-      // 决定，仍拿不到就拒绝保存，而不是静默退化成覆盖
-      await refreshStatus({ silentFailure: true });
-      if (state.userId !== requestUserId) {
-        toast("已切换用户，本次偏好未保存");
-        return;
-      }
-      snapshot = state.status && state.status.preferences;
-      existing =
-        snapshot && Object.prototype.hasOwnProperty.call(snapshot, type)
-          ? snapshot[type]
-          : preferenceLatest.get(type);
-      if (!snapshot) {
-        toast("无法读取现有偏好，暂不能追加保存，请稍后重试");
-        return;
-      }
-    }
-    const merged = Array.isArray(existing)
-      ? existing.filter(
-          (item) => item !== null && String(item).trim() !== "",
-        )
-      : existing !== undefined &&
-          existing !== null &&
-          String(existing).trim() !== ""
-        ? [existing]
-        : [];
-    for (const item of value) {
-      if (!merged.includes(item)) merged.push(item);
-    }
-    value = merged;
+  // 列表型偏好走服务端原子追加（append:true），其余类型仍是整值替换。
+  // 追加不再用打开面板时的 /api/status 快照在浏览器侧合并：快照在
+  // 另一标签页 / 对话侧写入后不会更新，整值 PUT 会静默覆盖对方的条目、
+  // 复活已删除项。服务端在偏好类型锁内重新读取并合并。
+  const appendMode = LIST_PREF_TYPES.has(type) && Array.isArray(value);
+  // 同类型并发写守卫：添加 / 行内编辑 / 删除都会对同一类型发出写请求，
+  // 按到达顺序落库且双方都提示成功——在途或编辑中时直接拒绝第二条写
+  if (prefWritesInFlight.has(type)) {
+    toast("该偏好正在保存，请稍后重试");
+    return;
+  }
+  const sameTypeEditorOpen = Array.from(
+    els.overview.querySelectorAll(".pref-row"),
+  ).some(
+    (row) => row.dataset.prefType === type && row.querySelector(".pref-input"),
+  );
+  if (sameTypeEditorOpen) {
+    toast("该偏好正在编辑，请先完成或取消编辑");
+    return;
   }
   if (preferenceValueTooLarge(value)) {
     toast(`偏好值过大（序列化后超过 ${PREFERENCE_VALUE_MAX_CHARS} 字符）`);
     return;
   }
+  prefWritesInFlight.add(type);
   const submitLabel = els.prefSubmit.textContent;
   els.prefSubmit.disabled = true;
   els.prefSubmit.setAttribute("aria-busy", "true");
@@ -6388,13 +6374,13 @@ async function addPreference(event) {
         body: JSON.stringify({
           user_id: requestUserId,
           value,
+          ...(appendMode ? { append: true } : {}),
         }),
       },
     );
     toast("偏好已保存");
-    // 把本次保存值写回合并基线与状态缓存：收尾刷新失败时 preferenceLatest
-    // 仍是旧列表，下一次「添加偏好」会以旧值为基线整值覆盖，刚保存的
-    // 条目被静默删除（state.status 会在 renderOverview 时回写缓存，必须同步）
+    // 把服务端返回的合并值写回状态缓存：追加语义下 result.value 是合并
+    // 后的完整列表；收尾刷新失败时下一次编辑仍以该值为基线
     if (state.userId === requestUserId) {
       const saved =
         result && result.value !== undefined ? result.value : value;
@@ -6413,12 +6399,13 @@ async function addPreference(event) {
     const status = Number((error && error.status) || 0);
     if (!status || status >= 500) {
       // 无 HTTP 状态（超时 / 断连）或 5xx：PUT 是 UPSERT，请求可能已被
-      // 服务端执行。不能当作确定失败只提示错误，否则下一次「添加偏好」
-      // 仍以旧基线合并，刚写入的条目会被覆盖（与行内编辑 / 删除同口径）
+      // 服务端执行。整值替换路径把本次值写进基线；追加路径无法得知
+      // 服务端合并后的完整列表，保持基线不动——下一次追加由服务端在
+      // 锁内合并，不依赖这份基线
       toast(
         `保存结果未知：${error.message}；服务端可能已保存，请稍后刷新确认`,
       );
-      if (state.userId === requestUserId) {
+      if (!appendMode && state.userId === requestUserId) {
         preferenceLatest.set(type, value);
         if (state.status && state.status.preferences) {
           state.status.preferences[type] = value;
@@ -6429,6 +6416,7 @@ async function addPreference(event) {
       toast(error.message);
     }
   } finally {
+    prefWritesInFlight.delete(type);
     els.prefSubmit.removeAttribute("aria-busy");
     if (els.prefSubmit.textContent === "保存中…") {
       els.prefSubmit.textContent = submitLabel;
@@ -6656,11 +6644,26 @@ function startEditPreference(row, type, currentValue) {
     // 写回已清空的 preferenceLatest（否则新用户再次追加列表型偏好时会
     // 把它合并进自己的保存请求）
     const requestUserId = state.userId;
+    // 同类型在途写（添加 / 删除）未收尾时拒绝第二次写：两条整值写按
+    // 到达顺序落库，先保存的一方会被后到者静默覆盖或复活
+    if (prefWritesInFlight.has(type)) {
+      settled = false;
+      toast("该偏好正在保存，请稍后重试");
+      input.focus();
+      return;
+    }
+    prefWritesInFlight.add(type);
     try {
       await getJSON(`/api/preferences/${encodeURIComponent(type)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: requestUserId, value }),
+        // expect：打开编辑时的值快照。服务端在类型锁内比对，期间被
+        // 其它标签页 / 对话侧修改时返回 409，绝不静默整值覆盖
+        body: JSON.stringify({
+          user_id: requestUserId,
+          value,
+          expect: currentValue,
+        }),
       });
       toast("偏好已更新");
       // 先把行内显示改成新值再撤掉编辑框：状态请求慢时不能长时间显示旧值，
@@ -6681,6 +6684,17 @@ function startEditPreference(row, type, currentValue) {
       focusRowEdit();
     } catch (error) {
       const status = Number((error && error.status) || 0);
+      if (status === 409) {
+        // 打开编辑期间该偏好在其它标签页 / 对话侧被修改（expect 快照
+        // 已过期）：不整值覆盖，关闭编辑器并刷新，让用户基于最新列表
+        // 重新编辑。保留编辑器会让旧 expect 反复冲突
+        settled = true;
+        toast(`偏好保存未生效：${error.message}（已刷新，请重新编辑）`);
+        closeEditor();
+        await refreshStatus({ silentFailure: true });
+        focusRowEdit();
+        return;
+      }
       if (!status || status >= 500) {
         // 无 HTTP 状态（超时 / 断连）或 5xx：PUT 是 UPSERT，请求可能已被
         // 服务端执行。不能当作确定失败把显示与 preferenceLatest 留在旧值，
@@ -6706,6 +6720,8 @@ function startEditPreference(row, type, currentValue) {
       settled = false;
       toast(`保存失败：${error.message}`);
       input.focus();
+    } finally {
+      prefWritesInFlight.delete(type);
     }
   };
 
@@ -6747,11 +6763,18 @@ async function deletePreference(type, label, row) {
     toast("该偏好正在编辑或保存，请先完成或取消编辑");
     return;
   }
+  // 「添加偏好」同类型 PUT 在途时拒绝删除：慢存储下 DELETE 先到、在途
+  // PUT 后到会把已删除偏好整值写回（UPSERT 复活），两个操作都提示成功
+  if (prefWritesInFlight.has(type)) {
+    toast("该偏好正在保存，请稍后删除");
+    return;
+  }
   if (!window.confirm(`删除偏好「${label}」？`)) return;
   // 行随删除一起消失：焦点原本在该行内时，删除成功后按旧位置就近回补
   const hadFocus = Boolean(row && row.contains(document.activeElement));
   const index = Array.from(els.overview.querySelectorAll(".pref-row")).indexOf(row);
   const requestUserId = state.userId;
+  prefWritesInFlight.add(type);
   try {
     await getJSON(
       `/api/preferences/${encodeURIComponent(type)}?user_id=${encodeURIComponent(
@@ -6804,6 +6827,8 @@ async function deletePreference(type, label, row) {
         );
       }
     }
+  } finally {
+    prefWritesInFlight.delete(type);
   }
 }
 

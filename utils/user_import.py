@@ -2854,13 +2854,75 @@ def import_user_data(
     # 这种不可恢复状态）。重复行按去重语义不计入新增，见 _enforce_import_limits
     _enforce_import_limits(store, sections)
     with _import_exclusion(store):
-        return _import_user_data_locked(
+        result = _import_user_data_locked(
             store,
             sections,
             knowledge_unverified,
             applied_out=applied_out,
             hint_channel=hint_channel,
         )
+    if int(result.get("messages_added") or 0) > 0:
+        # 备份恢复可能把用户删除过的轮次写回长期记忆：删除墓碑只存在于
+        # 短期 Redis，导入不经过它。不解除墓碑，下一次短期为空时的回填
+        # 会被指纹跳过——恢复的轮次只存在于面板 / 长期记忆，模型上下文
+        # 永远缺这一轮
+        _discard_restored_message_tombstones(store, sections)
+    return result
+
+
+def _discard_restored_message_tombstones(
+    store: Any, sections: dict[str, Any]
+) -> None:
+    """解除本次恢复消息的删除墓碑（尽力而为，失败不影响已完成的导入）。
+
+    只解除备份里确实恢复的消息指纹；其它被删除轮次的墓碑保持原样，
+    故障重放 / 回填不会复活用户真正删掉的内容。
+    """
+    try:
+        from config import STORAGE_CONFIG
+
+        if not (STORAGE_CONFIG.get("redis_url") or ""):
+            # 未启用 Redis 时短期记忆没有墓碑
+            return
+    except Exception:  # noqa: BLE001 - 配置不可读时跳过解禁
+        return
+    messages = sections.get("messages") or []
+    if not messages:
+        return
+    try:
+        from context.short_term_memory import (
+            _canonical_timestamp,
+            message_content_id,
+        )
+        from context.storage import discard_short_term_tombstones
+    except Exception:  # noqa: BLE001 - 依赖缺失时跳过解禁
+        return
+    user_id = str(getattr(store, "user_id", "") or "")
+    by_session: dict[str, list[str]] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        session_id = message.get("session_id")
+        role = message.get("role")
+        content = message.get("content")
+        if session_id is None or role not in ("user", "assistant"):
+            continue
+        if not isinstance(content, str):
+            continue
+        fingerprint = message_content_id(
+            {
+                "role": role,
+                "content": content,
+                "timestamp": _canonical_timestamp(message.get("timestamp"))
+                or "",
+            }
+        )
+        by_session.setdefault(str(session_id), []).append(fingerprint)
+    for session_id, fingerprints in by_session.items():
+        try:
+            discard_short_term_tombstones(session_id, user_id, fingerprints)
+        except Exception as exc:  # noqa: BLE001 - 单会话失败不阻断其它
+            logger.warning("解除恢复消息墓碑失败（%s）: %s", session_id, exc)
 
 
 def _partial_commit_error(

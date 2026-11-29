@@ -4088,7 +4088,8 @@ async function scenarioEditorsRound2(source) {
   // 偏好编辑框上限与服务端 10000 字符口径一致
   results.prefMaxChars = run("PREFERENCE_VALUE_MAX_CHARS");
 
-  // 列表型偏好「添加」是追加语义：与现有值合并去重后再 PUT；标量仍覆盖
+  // 列表型偏好「添加」走服务端原子追加：只提交本次新项并带 append:true，
+  // 不再用可能陈旧的 /api/status 快照在浏览器侧合并（并发追加会被整值覆盖）
   run(`
     __toasts = [];
     globalThis.__putBodies = [];
@@ -4096,7 +4097,7 @@ async function scenarioEditorsRound2(source) {
     preferenceLatest.set("hotel_brands", ["汉庭", "如家"]);
     state.status = { preferences: { hotel_brands: ["汉庭", "如家"] } };
     getJSON = async (url, options) => {
-      __putBodies.push(JSON.parse(options.body).value);
+      __putBodies.push(JSON.parse(options.body));
       return {};
     };
     refreshStatus = async () => {};
@@ -4201,8 +4202,8 @@ async function scenarioEditorsRound2(source) {
     plainList: preferenceInputValue(["汉庭", "如家"]),
   })`);
 
-  // 列表型追加以 /api/status 权威快照为准：preferenceLatest 落后（行内编辑
-  // 期间被跳过的刷新）时，不能用旧列表覆盖对话侧新增的条目
+  // 添加偏好不再读取快照做合并：即使缓存与 /api/status 都陈旧，也只提交
+  // 本次输入的新项并带 append:true，由服务端在类型锁内合并
   run(`
     __toasts = [];
     globalThis.__putBodies2 = [];
@@ -4210,7 +4211,7 @@ async function scenarioEditorsRound2(source) {
     preferenceLatest.set("hotel_brands", ["汉庭"]);
     state.status = { preferences: { hotel_brands: ["汉庭", "全季"] } };
     getJSON = async (url, options) => {
-      __putBodies2.push(JSON.parse(options.body).value);
+      __putBodies2.push(JSON.parse(options.body));
       return {};
     };
     refreshStatus = async () => {};
@@ -4220,14 +4221,19 @@ async function scenarioEditorsRound2(source) {
   await run("addPreference({ preventDefault() {} })");
   results.addStatusBaseline = run("__putBodies2[0]");
 
-  // 无权威快照且刷新失败：追加没有合并基线，不得退化成整值覆盖
+  // 无 /api/status 快照也可直接追加：追加不再需要合并基线，也不额外刷新
   run(`
     __toasts = [];
     globalThis.__putCount2 = 0;
+    globalThis.__putBodies4 = [];
     globalThis.__refreshCalls2 = 0;
     preferenceLatest.clear();
     state.status = null;
-    getJSON = async () => { __putCount2 += 1; return {}; };
+    getJSON = async (url, options) => {
+      __putCount2 += 1;
+      __putBodies4.push(JSON.parse(options.body));
+      return {};
+    };
     refreshStatus = async () => { __refreshCalls2 += 1; };
     els.prefValue.value = "全季";
     els.prefType.value = "hotel_brands";
@@ -4236,11 +4242,12 @@ async function scenarioEditorsRound2(source) {
   results.addNoBaseline = run(`({
     puts: __putCount2,
     refreshes: __refreshCalls2,
+    body: __putBodies4[0],
     toasts: __toasts.slice(),
   })`);
 
-  // 保存结果未知（超时 / 断连）：提示未知、写回基线与状态并静默对账，
-  // 下一次追加不会再用旧列表整值覆盖刚写入的值
+  // 保存结果未知（超时 / 断连）：追加语义下服务端合并值未知，不改写本地
+  // 基线（下一次追加仍由服务端锁内合并），只静默对账刷新
   run(`
     __toasts = [];
     globalThis.__refreshes3 = 0;
@@ -4259,6 +4266,63 @@ async function scenarioEditorsRound2(source) {
     latest: preferenceLatest.get("hotel_brands"),
     status: state.status.preferences.hotel_brands,
   })`);
+
+  // 同类型行内编辑器打开时「添加」被拒绝：两条整值写不能并行
+  run(`
+    __toasts = [];
+    globalThis.__putCount5 = 0;
+    getJSON = async () => { __putCount5 += 1; return {}; };
+    refreshStatus = async () => {};
+    const editorRow = document.createElement("div");
+    editorRow.className = "pref-row";
+    editorRow.dataset.prefType = "hotel_brands";
+    const editorInput = document.createElement("input");
+    editorInput.className = "pref-input";
+    editorRow.appendChild(editorInput);
+    els.overview.appendChild(editorRow);
+    els.overview.querySelectorAll = (selector) =>
+      selector === ".pref-row" ? [editorRow] : [];
+    globalThis.__editRow = editorRow;
+    els.prefValue.value = "全季";
+    els.prefType.value = "hotel_brands";
+  `);
+  await run("addPreference({ preventDefault() {} })");
+  results.addBlockedWhileEditOpen = run(`({
+    puts: __putCount5,
+    toasts: __toasts.slice(),
+  })`);
+  run("__editRow.remove()");
+  run("els.overview.querySelectorAll = () => [];");
+
+  // 同类型写请求在途时「添加」被拒绝
+  run(`
+    __toasts = [];
+    __putCount5 = 0;
+    prefWritesInFlight.add("airlines");
+    els.prefValue.value = "东航";
+    els.prefType.value = "airlines";
+  `);
+  await run("addPreference({ preventDefault() {} })");
+  results.addBlockedWhileInFlight = run(`({
+    puts: __putCount5,
+    toasts: __toasts.slice(),
+  })`);
+  run('prefWritesInFlight.delete("airlines")');
+
+  // 「添加」PUT 在途时删除被拒绝（DELETE 先到、PUT 后到会复活偏好）
+  run(`
+    __toasts = [];
+    globalThis.__deleteCount = 0;
+    window.confirm = () => true;
+    getJSON = async () => { __deleteCount += 1; return {}; };
+    prefWritesInFlight.add("home_location");
+  `);
+  await run('deletePreference("home_location", "常住地", null)');
+  results.deleteBlockedWhileAddInFlight = run(`({
+    deletes: __deleteCount,
+    toasts: __toasts.slice(),
+  })`);
+  run('prefWritesInFlight.delete("home_location")');
 
   // 数值偏好编辑拒绝非有限数（Infinity / 1e999 序列化成 null 会被
   // 服务端按空值拒绝）
@@ -7059,6 +7123,58 @@ async function scenarioPreferenceEditThenDelete(source) {
   return { blocked, after };
 }
 
+async function scenarioPreferenceEditConflict(source) {
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    globalThis.__toasts = [];
+    toast = (message) => __toasts.push(String(message));
+    globalThis.__calls = [];
+    globalThis.__refreshes = 0;
+    getJSON = (url, options) => {
+      const method = (options && options.method) || "GET";
+      __calls.push({ method, url: String(url), body: options && options.body });
+      return Promise.reject(
+        Object.assign(new Error("偏好已在其它会话被修改，请刷新后重试"), {
+          status: 409,
+        })
+      );
+    };
+    refreshStatus = async () => { __refreshes += 1; };
+    state.userId = "u1";
+    state.status = { preferences: { hotel_brands: ["汉庭", "如家"] } };
+    globalThis.__created = [];
+    const origCreate = document.createElement.bind(document);
+    document.createElement = (tag) => {
+      const node = origCreate(tag);
+      __created.push(node);
+      return node;
+    };
+    globalThis.__valueEl = { textContent: "", replaceWith() {}, isConnected: true };
+    globalThis.__row = {
+      isConnected: true,
+      contains() { return false; },
+      querySelector(selector) {
+        if (selector === ".pref-value") return __valueEl;
+        return null;
+      },
+    };
+  `);
+  run('startEditPreference(__row, "hotel_brands", ["汉庭"])');
+  run('__created[__created.length - 1].value = "汉庭、锦江";');
+  run(
+    '__created[__created.length - 1].dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });'
+  );
+  await tick();
+  await tick();
+  return run(`({
+    toasts: __toasts.slice(),
+    refreshes: __refreshes,
+    body: JSON.parse(__calls[0].body),
+    editorOpen: Boolean(__row.querySelector(".pref-input")),
+  })`);
+}
+
 async function scenarioNetworkErrorText(source) {
   const env = buildEnv(source);
   const run = (code) => runIn(env, code);
@@ -7768,6 +7884,8 @@ async function main() {
     payload = await scenarioDeleteRowFocusFallback(source);
   } else if (scenario === "preferenceEditThenDelete") {
     payload = await scenarioPreferenceEditThenDelete(source);
+  } else if (scenario === "preferenceEditConflict") {
+    payload = await scenarioPreferenceEditConflict(source);
   } else if (scenario === "networkErrorText") {
     payload = await scenarioNetworkErrorText(source);
   } else if (scenario === "sessionToggleUnknown") {

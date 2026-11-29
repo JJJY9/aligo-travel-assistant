@@ -221,6 +221,45 @@ def test_recent_summary_accumulates_previous_window():
         shutil.rmtree(storage, ignore_errors=True)
 
 
+def test_cross_process_delete_drops_previous_summary():
+    """其它 worker 删除末轮并推进共享版本后，重算不能把旧摘要当上一版并入。"""
+    import context.memory_manager as mm
+    from config import STORAGE_CONFIG
+
+    version = {"value": "1"}
+    model = _CountingModel(response="预算 9999")
+    manager, storage = _manager(model)
+    # 管理器已按默认（本地 JSON）短期记忆创建；随后伪装「共享 Redis 部署」
+    # 让摘要缓存走跨进程版本判断（直跑清单：手动保存 / 恢复模块属性）
+    original_version_fn = mm.read_session_cache_version
+    had_key = "redis_url" in STORAGE_CONFIG
+    original_url = STORAGE_CONFIG.get("redis_url")
+    mm.read_session_cache_version = lambda user_id: version["value"]
+    STORAGE_CONFIG["redis_url"] = "redis://example.invalid:6379/0"
+    try:
+        for index in range(5):
+            _add_turn(manager, f"第 {index} 轮", "好的")
+        assert asyncio.run(manager.get_recent_summary_async()) == "预算 9999"
+        assert model.calls == 1
+        # 另一 worker 删除末轮（窗口变化）并推进共享版本；本进程未调用
+        # 任何失效钩子——旧摘要含已删内容，不得再作为「上一版」并入
+        del manager.short_term.messages[-2:]
+        version["value"] = "2"
+        assert asyncio.run(manager.get_recent_summary_async()) == "预算 9999"
+        assert model.calls == 2
+        prompt = model.prompts[-1]
+        assert "【上一版摘要" not in prompt
+        assert "预算 9999" not in prompt
+        print("✓ 跨进程删除后不再并入已删内容的旧摘要")
+    finally:
+        mm.read_session_cache_version = original_version_fn
+        if had_key:
+            STORAGE_CONFIG["redis_url"] = original_url
+        else:
+            STORAGE_CONFIG.pop("redis_url", None)
+        shutil.rmtree(storage, ignore_errors=True)
+
+
 def test_long_term_summary_flags_unavailable_on_store_failure():
     """摘要读取失败要区别于「真的没有历史」（last_summary_unavailable）。"""
     from utils.errors import MemoryPersistenceError
@@ -253,7 +292,7 @@ def test_invalidate_all_summary_caches_clears_cooldown_cache():
     manager, storage = _manager(model)
     try:
         manager._summary_cache = ((123,), "已删除会话的旧摘要")
-        manager._recent_summary_cache = (((),), "旧摘要")
+        manager._recent_summary_cache = (((),), None, "旧摘要")
         import time as _time
 
         manager._summary_failure_until = _time.monotonic() + 60
@@ -312,6 +351,7 @@ if __name__ == "__main__":
     test_summary_failure_logs_are_redacted()
     test_recent_summary_fingerprint_covers_full_content()
     test_recent_summary_accumulates_previous_window()
+    test_cross_process_delete_drops_previous_summary()
     test_long_term_summary_flags_unavailable_on_store_failure()
     test_invalidate_all_summary_caches_clears_cooldown_cache()
     test_summary_trip_window_uses_dates_not_insertion_order()

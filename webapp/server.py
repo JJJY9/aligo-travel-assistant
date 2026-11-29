@@ -1446,6 +1446,13 @@ class PreferencePayload(BaseModel):
     # 任意 JSON：与 /api/status 能回显、备份恢复能落库的形状一致（对象 /
     # 数值列表 / 长文本），面板对存量值「未修改直接保存」不能 422
     value: Any
+    # 追加语义（仅列表型偏好使用）：服务端在偏好类型锁内重新读取并合并，
+    # 面板不再拿可能陈旧的 /api/status 快照在浏览器侧合并后整值覆盖
+    append: bool = False
+    # 打开编辑时的值快照（乐观并发）：服务端在写锁内比对当前值，不一致
+    # 返回 409。None 表示不校验（存量偏好值不可能是 None，未携带的旧
+    # 客户端保持整值替换语义）
+    expect: Any = None
 
     @field_validator("value")
     @classmethod
@@ -7167,19 +7174,48 @@ def create_app(model: Any = None) -> FastAPI:
                         "请先删除不用的偏好"
                     ),
                 )
-            store.save_preference(pref_type, payload.value)
+            append_value = None
+            if payload.append:
+                append_fn = getattr(store, "append_preference", None)
+                if callable(append_fn):
+                    # 只存在影子行（首尾空白的存量键）而规范键缺失：先
+                    # 把影子值写入规范键，追加后现有的影子清理才不会把
+                    # 旧值一并删掉
+                    if (
+                        pref_type not in existing
+                        and shadow_type is not None
+                        and has_preference_value(existing.get(shadow_type))
+                    ):
+                        store.save_preference(
+                            pref_type, existing[shadow_type]
+                        )
+                    append_value = append_fn(pref_type, payload.value)
+                else:
+                    # 测试替身 / 旧存储实现没有原子追加：保持整值替换
+                    store.save_preference(pref_type, payload.value)
+            else:
+                # expect 是打开编辑时的值快照：在存储写锁内比对当前值，
+                # 期间被其它标签页 / 对话侧修改时抛 ValueError（映射 409），
+                # 绝不静默整值覆盖并发追加。未携带时不传该关键字参数，
+                # 兼容没有乐观并发接口的旧存储实现 / 测试替身
+                save_kwargs: dict[str, Any] = {}
+                if payload.expect is not None:
+                    save_kwargs["expected_value"] = payload.expect
+                store.save_preference(pref_type, payload.value, **save_kwargs)
             # 写入已提交：立即失效本进程各会话的偏好快照，读回失败也不能
             # 让旧偏好继续服务（此前失效在异常路径被整体跳过）
             _invalidate_preference_caches(payload.user_id)
             try:
                 value = store.get_preference(pref_type)
+                if value is None and append_value is not None:
+                    value = append_value
             except Exception as exc:  # noqa: BLE001 - 写后读回失败≠保存失败
                 # 与 CLI pref-set / 行程 PUT 同一口径：UPSERT 已提交，读回
                 # 失败只降级为警告并回显提交值，不能报 503「保存失败」
                 logger.warning(
                     "保存偏好后读取失败: %s", redact_paths(exc)
                 )
-                value = payload.value
+                value = append_value if payload.append else payload.value
                 read_warning = "偏好已保存，但暂时无法读取，请稍后刷新"
             # 编辑影子行（" home_location" 等首尾空格存量键）时把原键一并
             # 清掉：否则规范键拿到新值、被编辑行仍回显旧值，同一偏好并存
@@ -7853,6 +7889,10 @@ def create_app(model: Any = None) -> FastAPI:
                 )
                 # 被删除轮次仍可能留在摘要缓存里（冷却期不校验窗口）
                 _invalidate_summary_caches(user_id)
+                # 跨进程：其它 worker 的最近摘要缓存仍含被删轮次，重算时
+                # 会把旧摘要当「上一版」并入 prompt。推进共享会话版本后
+                # 各 worker 的摘要缓存随之失效（本进程失效只是补充）
+                await asyncio.to_thread(bump_session_cache_version, user_id)
                 if replay_key is not None:
                     # 必须在 discard_session 之后写入：它按会话清空全部
                     # 条目，会把刚写好的回退记录一并抹掉

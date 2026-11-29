@@ -364,27 +364,54 @@ def test_editor_round2_preferences_and_guards():
     assert "booleansInvalid" not in typed, typed
 
     assert data["prefMaxChars"] == 10000, "偏好编辑框上限须与服务端 10000 一致"
-    assert data["addMerges"] == ["汉庭", "如家", "锦江"], data["addMerges"]
-    assert data["addScalar"] == "上海", data["addScalar"]
+    add_merges = data["addMerges"]
+    assert add_merges["value"] == ["锦江", "汉庭"], (
+        "列表型添加只提交本次新项，由服务端原子追加合并"
+    )
+    assert add_merges.get("append") is True, add_merges
+    add_scalar = data["addScalar"]
+    assert add_scalar["value"] == "上海", add_scalar
+    assert "append" not in add_scalar, "标量偏好仍是整值替换"
 
     obj_input = data["prefObjectArrayInput"]
     assert obj_input["text"] == '[{"name":"汉庭","level":1}]', obj_input
     assert obj_input["roundtrip"] == [{"name": "汉庭", "level": 2}], obj_input
     assert obj_input["plainList"] == "汉庭、如家", obj_input
 
-    assert data["addStatusBaseline"] == ["汉庭", "全季", "如家"], (
-        "/api/status 权威快照必须先于旧缓存作为合并基线"
+    baseline_add = data["addStatusBaseline"]
+    assert baseline_add["value"] == ["如家"], (
+        "添加不再拿 /api/status 快照做浏览器侧合并，只提交新项"
     )
+    assert baseline_add.get("append") is True, baseline_add
     no_base = data["addNoBaseline"]
-    assert no_base["puts"] == 0, "无合并基线不得退化成整值覆盖"
-    assert no_base["refreshes"] == 1, no_base
-    assert any("无法读取现有偏好" in item for item in no_base["toasts"]), no_base
+    assert no_base["puts"] == 1, "没有快照也能直接原子追加"
+    assert no_base["refreshes"] == 1, "只做保存后的常规静默刷新"
+    assert not any("无法读取现有偏好" in item for item in no_base["toasts"]), (
+        no_base
+    )
+    assert no_base["body"]["value"] == ["全季"], no_base
+    assert no_base["body"].get("append") is True, no_base
 
     unknown_add = data["addUnknownOutcome"]
     assert any("保存结果未知" in item for item in unknown_add["toasts"]), unknown_add
     assert unknown_add["refreshes"] == 1, unknown_add
-    assert unknown_add["latest"] == ["汉庭", "全季"], unknown_add
-    assert unknown_add["status"] == ["汉庭", "全季"], unknown_add
+    # 追加结果未知时不改写本地基线（下次追加仍由服务端锁内合并）
+    assert unknown_add.get("latest") is None, unknown_add
+    assert unknown_add["status"] == ["汉庭"], unknown_add
+
+    blocked_edit = data["addBlockedWhileEditOpen"]
+    assert blocked_edit["puts"] == 0, blocked_edit
+    assert any("正在编辑" in item for item in blocked_edit["toasts"]), blocked_edit
+    blocked_flight = data["addBlockedWhileInFlight"]
+    assert blocked_flight["puts"] == 0, blocked_flight
+    assert any("正在保存" in item for item in blocked_flight["toasts"]), (
+        blocked_flight
+    )
+    blocked_delete = data["deleteBlockedWhileAddInFlight"]
+    assert blocked_delete["deletes"] == 0, blocked_delete
+    assert any("正在保存" in item for item in blocked_delete["toasts"]), (
+        blocked_delete
+    )
 
     finite = data["prefScalarFinite"]
     assert "infinity" not in finite, "非有限数必须判为格式无效，不能序列化成 null"
@@ -1993,6 +2020,20 @@ def test_preference_delete_blocked_while_saving():
     print("✓ 偏好行内保存期间不能被并发删除")
 
 
+def test_preference_edit_conflict_does_not_overwrite():
+    """行内编辑携带 expect 快照：服务端 409 时关闭编辑器并刷新，不整值覆盖。"""
+    data = _run_harness("preferenceEditConflict")
+    assert data["body"] == {
+        "user_id": "u1",
+        "value": ["汉庭", "锦江"],
+        "expect": ["汉庭"],
+    }, data
+    assert any("偏好保存未生效" in item for item in data["toasts"]), data
+    assert any("重新编辑" in item for item in data["toasts"]), data
+    assert data["refreshes"] == 1, data
+    print("✓ 偏好编辑 409 冲突不覆盖并刷新")
+
+
 def test_network_error_normalized():
     """浏览器英文网络错误统一中文兜底；HTTP / AbortError / 业务错误不误伤。"""
     data = _run_harness("networkErrorText")
@@ -2281,6 +2322,7 @@ if __name__ == "__main__":
     test_window_batch_button_keeps_keyboard_focus()
     test_delete_row_focus_fallback()
     test_preference_delete_blocked_while_saving()
+    test_preference_edit_conflict_does_not_overwrite()
     test_network_error_normalized()
     test_session_toggle_unknown_outcome_reconciles()
     test_kb_save_keeps_legacy_edit_disabled()

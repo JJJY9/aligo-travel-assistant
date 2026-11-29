@@ -30,6 +30,7 @@ from utils.chat_import import (
 from utils.errors import MemoryPersistenceError, PartialImportError
 from utils.log_redact import redact_secret
 from utils.preference_values import (
+    expand_legacy_preference_wrapper,
     has_preference_value,
     is_manageable_pref_type,
     merge_preference_value,
@@ -169,6 +170,15 @@ _SCHEMA_ADVISORY_LOCK = "aligo:schema_ddl"
 # UndefinedColumn；每个 DSN 首次触碰行程接口时补建一次
 _TRIP_UID_COLUMN_READY: set[str] = set()
 _TRIP_UID_COLUMN_LOCK = threading.Lock()
+# 旧版 preferences 包裹行的进程内懒迁移标记（键：(dsn, user_id)）。PG 读
+# 路径不经过 JSON 加载期展开，历史包裹行会让真实偏好对面板 / 精确认读
+# 不可见；每个账号首次读偏好时展开一次（写回独立类型行并删除包裹行）
+_LEGACY_PREF_WRAPPER_READY: set[tuple[str, str]] = set()
+_LEGACY_PREF_WRAPPER_LOCK = threading.Lock()
+# 迁移写失败（只读副本 / 锁超时）后的进程内退避：读取路径仍按展开口径
+# 兜底，但不能每个请求都重试迁移并刷一条 WARNING
+_LEGACY_PREF_WRAPPER_SKIP_UNTIL: dict[tuple[str, str], float] = {}
+_LEGACY_PREF_WRAPPER_SKIP_SEC = 60.0
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS aligo_preferences (
@@ -833,6 +843,7 @@ class PostgresLongTermMemory:
         value: Any,
         *,
         expected_generation: int | None = None,
+        expected_value: Any = None,
     ) -> None:
         """写入偏好。类型上限在用户级写锁内复核：调用方锁外预检与按类型
         的锁都挡不住不同新类型的并发新增。
@@ -846,7 +857,11 @@ class PostgresLongTermMemory:
         前的连接代次）要求写入期间连接未重建：合并值基于重连前的快照，
         空档里其它实例可能已改动同一偏好（覆盖）或删除该类型（首次
         INSERT 会复活它），按可重试失败上报。直接 replace 的写入值不
-        依赖快照，不传该参数、重连后照常执行。"""
+        依赖快照，不传该参数、重连后照常执行。
+
+        ``expected_value``（面板行内编辑的乐观并发）在偏好类型锁内比对
+        当前值：不一致说明编辑期间被其它标签页 / 对话侧修改，抛 ValueError
+        （Web 映射 409），不能整值覆盖并发追加。"""
         if pref_type == "preferences":
             # 保留类型：JSON 存储层加载时会把列表值展开成独立偏好类型，
             # 两个后端口径一致；Web PUT / CLI pref-set / 导入解析均已拒绝
@@ -865,6 +880,18 @@ class PostgresLongTermMemory:
         if problem:
             raise ValueError(problem)
         with self._preference_lock(pref_type):
+            if expected_value is not None:
+                # 直接查值而不是 get_preference()：后者会触发旧版包裹行
+                # 迁移，而在类型锁 / 用户级锁内重入迁移没有好处；这里只
+                # 需要「当前值」做比对
+                row = self._fetchone(
+                    "SELECT value FROM aligo_preferences"
+                    " WHERE user_id = %s AND pref_type = %s",
+                    (self.user_id, pref_type),
+                )
+                current = row[0] if row is not None else None
+                if current != expected_value:
+                    raise ValueError("偏好已在其它会话被修改，请刷新后重试")
             with self._preference_cap_lock():
                 self._enforce_preference_cap(pref_type)
                 if expected_generation is not None:
@@ -925,15 +952,94 @@ class PostgresLongTermMemory:
                 (self.user_id, hidden),
                 replay_safe=False,
             )
-        current = len(rows) - len(hidden)
+        # 旧版 preferences 包裹行按展开后的类型计数：迁移尚未执行时，
+        # 包裹行里的真实偏好同样占名额，否则恰好满额时新类型会被误拒
+        expanded = expand_legacy_preference_wrapper(
+            {str(item[0]): item[1] for item in rows}
+        )
+        current = len(expanded) - len(hidden)
+        # 与 Web PUT / CLI pref-set 的「编辑影子行 = 替换」预检同口径：与
+        # 规范键仅差首尾空白的存量行会在本次写入后被调用方清理并释放
+        # 名额，恰好满额时不能让该行永远无法编辑
+        shadowed = any(
+            str(row[0]) != pref_type and str(row[0]).strip() == pref_type
+            for row in rows
+        )
         # 只拦「导入前未越限、本次新增会推过上限」：已越限的历史账号
         # 不再被永久拒绝，与导入侧按轴基线豁免一致
-        if current == _MAX_PREFERENCES:
+        if current == _MAX_PREFERENCES and not shadowed:
             raise ValueError(
                 f"偏好条目已达上限（{_MAX_PREFERENCES}），请先删除不用的偏好"
             )
 
+    def _migrate_legacy_preference_wrapper(self) -> None:
+        """懒迁移：把旧版 ``preferences`` 包裹行展开为独立偏好类型。
+
+        与 JSON 后端加载期迁移同口径（``expand_legacy_preference_wrapper``）。
+        只在真实实例（有 DSN）上执行一次；迁移写失败（只读副本 / 锁超时）
+        由读路径的展开兜底，下个请求重试，绝不影响读取本身。
+        """
+        dsn = getattr(self, "dsn", "") or ""
+        if not dsn:
+            # 测试替身 / object.__new__ 实例没有 DSN：无（也不应有）写入
+            return
+        key = (dsn, self.user_id)
+        if key in _LEGACY_PREF_WRAPPER_READY:
+            return
+        if _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
+            return
+        with _LEGACY_PREF_WRAPPER_LOCK:
+            if key in _LEGACY_PREF_WRAPPER_READY:
+                return
+            if _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
+                return
+            try:
+                wrapper = self._fetchone(
+                    "SELECT value FROM aligo_preferences"
+                    " WHERE user_id = %s AND pref_type = 'preferences'",
+                    (self.user_id,),
+                )
+                if wrapper is None or not isinstance(wrapper[0], list):
+                    _LEGACY_PREF_WRAPPER_READY.add(key)
+                    return
+                rows = self._fetchall(
+                    "SELECT pref_type, value FROM aligo_preferences"
+                    " WHERE user_id = %s",
+                    (self.user_id,),
+                )
+                existing = {str(row[0]): row[1] for row in rows}
+                expanded = expand_legacy_preference_wrapper(existing)
+                for name, value in expanded.items():
+                    if name == "preferences" or name in existing:
+                        # 显式顶层行优先；包裹行最后统一删除
+                        continue
+                    self._execute(
+                        "INSERT INTO aligo_preferences (user_id, pref_type, value)"
+                        " VALUES (%s, %s, %s)"
+                        " ON CONFLICT (user_id, pref_type) DO NOTHING",
+                        (self.user_id, name, self._json(value)),
+                    )
+                self._execute(
+                    "DELETE FROM aligo_preferences"
+                    " WHERE user_id = %s AND pref_type = 'preferences'",
+                    (self.user_id,),
+                )
+            except Exception as exc:  # noqa: BLE001 - 迁移失败由读路径兜底
+                logger.warning(
+                    "展开旧版 preferences 包裹行失败（%s）: %s",
+                    self.user_id,
+                    exc,
+                )
+                _LEGACY_PREF_WRAPPER_SKIP_UNTIL[key] = (
+                    time.monotonic() + _LEGACY_PREF_WRAPPER_SKIP_SEC
+                )
+                return
+            _LEGACY_PREF_WRAPPER_READY.add(key)
+        # 其它实例的快照缓存需要立刻看到展开后的类型
+        self._bump_shared_preference_version()
+
     def get_preference(self, pref_type: str | None = None) -> Any:
+        self._migrate_legacy_preference_wrapper()
         if pref_type is None:
             # ORDER BY：无排序时行序未定义（UPDATE 会挪行版本），面板行序
             # 每次编辑后跳动、备份 diff 出噪声；COLLATE "C" 让排序按 UTF-8
@@ -944,12 +1050,37 @@ class PostgresLongTermMemory:
                 ' WHERE user_id = %s ORDER BY pref_type COLLATE "C"',
                 (self.user_id,),
             )
-            return {row[0]: row[1] for row in rows}
+            return expand_legacy_preference_wrapper(
+                {row[0]: row[1] for row in rows}
+            )
         row = self._fetchone(
             "SELECT value FROM aligo_preferences WHERE user_id = %s AND pref_type = %s",
             (self.user_id, pref_type),
         )
-        return row[0] if row else None
+        if row is not None:
+            return row[0]
+        if pref_type == "preferences":
+            # 迁移未完成时该行本身不是可用偏好：不能把它当类型回显
+            return None
+        if (
+            (getattr(self, "dsn", "") or "", self.user_id)
+            in _LEGACY_PREF_WRAPPER_READY
+        ):
+            # 已确认没有包裹行（或已展开）：精确键缺失就是真的没有该偏好
+            return None
+        # 迁移写失败（只读副本 / 锁超时）时的读路径兜底：精确键按同一
+        # 展开口径取嵌套值，plan-trip 的酒店 / 航司偏好与 JSON 后端一致
+        wrapper = self._fetchone(
+            "SELECT value FROM aligo_preferences"
+            " WHERE user_id = %s AND pref_type = 'preferences'",
+            (self.user_id,),
+        )
+        if wrapper is not None:
+            expanded = expand_legacy_preference_wrapper(
+                {"preferences": wrapper[0]}
+            )
+            return expanded.get(pref_type)
+        return None
 
     def delete_preference(self, pref_type: str) -> bool:
         """删除指定类型的偏好，返回是否确实删除。"""
