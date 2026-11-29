@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import time
 
 from agentscope.agent import AgentBase
 from agentscope.message import Msg
@@ -525,6 +526,23 @@ def _plan_repair_settings() -> tuple[bool, int]:
     except Exception:  # noqa: BLE001 - 配置不可用按默认值
         return True, 1
     return enabled, max(0, min(3, attempts))
+
+
+def _repair_deadline_exceeded(started: float) -> bool:
+    """单次 reply 已被逐智能体执行上限包裹：剩余时间不够一轮调用时停止修复。
+
+    修复轮是串行模型调用，单次耗时按 LLM_REQUEST_TIMEOUT_SEC（HTTP read
+    超时）保守估计；已耗时 + 一次调用超过上限时再发起，只会让整份 reply
+    被 wait_for 取消、丢弃已生成（且已计费）的行程。
+    """
+    try:
+        from config import AGENT_EXEC_TIMEOUT_SEC, SYSTEM_CONFIG
+
+        limit = float(AGENT_EXEC_TIMEOUT_SEC)
+        per_call = float(SYSTEM_CONFIG.get("timeout", 120))
+    except Exception:  # noqa: BLE001 - 配置异常按默认上限
+        limit, per_call = 300.0, 120.0
+    return time.monotonic() - started + per_call >= limit
 
 
 def _clip_plan_strings(value: object, limit: int = 240) -> object:
@@ -1140,6 +1158,7 @@ class ItineraryPlanningAgent(AgentBase):
 
         try:
             # 调用模型 - 使用消息列表格式
+            started = time.monotonic()
             response = await self.model([
                 {"role": "user", "content": prompt}
             ])
@@ -1185,6 +1204,18 @@ class ItineraryPlanningAgent(AgentBase):
                 latest_result = result
                 latest_issues = plan_issues
                 for _attempt in range(repair_attempts):
+                    if _repair_deadline_exceeded(started):
+                        # 剩余预算不够再发起一轮模型调用：整个 reply 被
+                        # 逐智能体执行上限包裹，硬跑只会让 wait_for 取消
+                        # 后丢弃已生成（且已计费）的行程。提前停止修复，
+                        # 按契约保留原行程 + 问题列表返回。
+                        logger.warning(
+                            "行程修复剩余时间不足一轮模型调用，提前结束修复"
+                            "（第 %s/%s 轮），保留原行程与校验问题",
+                            _attempt + 1,
+                            repair_attempts,
+                        )
+                        break
                     # 后续重试基于「最近一次修复版 + 它自己的问题」，而不是
                     # 每轮都拿最初版本与同一份问题重发相同提示
                     repaired = await self._repair_plan(

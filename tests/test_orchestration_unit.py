@@ -4625,6 +4625,41 @@ def test_agent_timeout_ceiling_warns_when_llm_timeout_budget_exceeds(caplog):
     assert caplog.text == "", caplog.text
 
 
+def test_agent_timeout_ceiling_counts_plan_repair_calls(caplog):
+    """PLAN_REPAIR_ATTEMPTS>=2 时修复轮也计入最坏耗时告警。"""
+    import logging
+
+    from agents import orchestration_agent
+    from config import PLAN_CONFIG, SYSTEM_CONFIG
+
+    old_timeout = SYSTEM_CONFIG["timeout"]
+    old_plan = dict(PLAN_CONFIG)
+    try:
+        SYSTEM_CONFIG["timeout"] = 120
+        PLAN_CONFIG["repair_enabled"] = True
+        PLAN_CONFIG["max_repair_attempts"] = 2
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="agents.orchestration_agent"
+        ):
+            orchestration_agent._warn_agent_timeout_ceiling()
+        assert "360" in caplog.text, caplog.text
+
+        # 默认 attempts=1 时最坏仍是 240 秒，不告警
+        caplog.clear()
+        PLAN_CONFIG["max_repair_attempts"] = 1
+        with caplog.at_level(
+            logging.WARNING, logger="agents.orchestration_agent"
+        ):
+            orchestration_agent._warn_agent_timeout_ceiling()
+        assert caplog.text == "", caplog.text
+    finally:
+        SYSTEM_CONFIG["timeout"] = old_timeout
+        PLAN_CONFIG.clear()
+        PLAN_CONFIG.update(old_plan)
+    print("✓ 修复轮计入逐智能体超时告警")
+
+
 def test_trip_duration_days_rejects_dates_negatives_and_fractional():
     """日期 / 负数 / 4 位数字不是时长；礼拜按周；小数向上取整。"""
     from agents.orchestration_agent import _trip_duration_days

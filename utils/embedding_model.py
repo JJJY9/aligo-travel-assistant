@@ -160,14 +160,16 @@ def default_embedding_model_dir() -> Path:
             return resolved
     # 都不存在：源码 checkout 返回技能安装根口径（历史行为，路径形如
     # <仓库>/data/models/...）；wheel / ALIGO_DATA_DIR 下返回数据根口径
-    # <数据根>/models/...，与上面的搜索位置一致，doctor 提示的路径才是
-    # 用户应当放置模型的位置
+    # <数据根>/models/...（任意相对路径，不再只认 data/ 前缀——否则
+    # ``./models/x`` 这类配置的「未下载」提示会指向安装前缀，用户把模型
+    # 放进去后 pipx reinstall / 重建 venv 即丢失），与上面的搜索位置一致
     try:
         from utils.paths import default_data_root, is_source_checkout
 
-        stripped = _strip_data_prefix(candidate)
-        if stripped is not None and not is_source_checkout():
-            return default_data_root() / stripped
+        if not is_source_checkout():
+            stripped = _strip_data_prefix(candidate)
+            relative = stripped if stripped is not None else candidate
+            return default_data_root() / relative
     except Exception:  # noqa: BLE001 - 旧版本无 utils.paths
         pass
     return anchor / candidate

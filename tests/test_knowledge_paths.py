@@ -128,6 +128,9 @@ def test_knowledge_path_encoding_hint_detects_windows_ansi_paths():
         source_checkout=False,
     )
     assert hint and "ALIGO_DATA_DIR" in hint, hint
+    # wheel 安装下 ALIGO_SKILLS_DIR 不移动知识库：文案必须写成「不移动」，
+    # 不能再把它列为规避方式（照着设置后重跑仍会失败）
+    assert "ALIGO_SKILLS_DIR 不移动" in hint, hint
     assert knowledge_path_encoding_hint(
         r"C:\Users\alice\aligo", windows=True, acp=936
     ) is None

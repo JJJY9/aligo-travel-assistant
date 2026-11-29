@@ -647,6 +647,217 @@ def test_system_config_only_has_consumed_keys():
     assert lines[-1] == "3", lines
 
 
+def _run_script_with_env(env_overrides: dict, script: str):
+    """子进程跑内联脚本（UTF-8 输出），env_overrides 中 None 表示移除。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    for key, value in env_overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+
+
+def test_rag_numeric_config_out_of_range_warns():
+    """RAG / PLAN 数值项的越界钳制必须告警（含 RAG_MIN_SCORE 全拒答提示）。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config;"
+        "print(config.RAG_CONFIG['min_score']);"
+        "print(config.RAG_CONFIG['hybrid_candidates']);"
+        "print(config.RAG_CONFIG['rerank_candidates']);"
+        "print(config.RAG_CONFIG['bm25_over_limit_ttl_sec']);"
+        "print(config.PLAN_CONFIG['max_repair_attempts'])"
+    )
+    base = {
+        "RAG_MIN_SCORE": None,
+        "RAG_HYBRID_CANDIDATES": None,
+        "RAG_RERANK_CANDIDATES": None,
+        "RAG_BM25_OVER_LIMIT_TTL_SEC": None,
+        "PLAN_REPAIR_ATTEMPTS": None,
+    }
+    result = _run_script_with_env(base, script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines() == ["0.5", "20", "20", "600", "1"]
+    for name in base:
+        assert name not in result.stderr, (name, result.stderr)
+
+    env = dict(base)
+    env.update(
+        {
+            "RAG_MIN_SCORE": "50",
+            "RAG_HYBRID_CANDIDATES": "0",
+            "RAG_RERANK_CANDIDATES": "999",
+            "RAG_BM25_OVER_LIMIT_TTL_SEC": "9999",
+            "PLAN_REPAIR_ATTEMPTS": "9",
+        }
+    )
+    result = _run_script_with_env(env, script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines() == ["1.0", "1", "200", "3600", "3"]
+    for name in env:
+        assert name in result.stderr, (name, result.stderr)
+    # 百分比写法被钳到 1.0 时必须提示「全部拒答」，否则排障会误判成空库
+    assert "拒答" in result.stderr, result.stderr
+
+    env["RAG_MIN_SCORE"] = "-2"
+    result = _run_script_with_env(env, script)
+    assert result.stdout.strip().splitlines()[0] == "0.0"
+    assert "不过滤" in result.stderr, result.stderr
+    print("✓ RAG / PLAN 数值越界钳制告警")
+
+
+def test_empty_numeric_env_treated_as_unset():
+    """空字符串数值注入按未设置处理，不再打出误导性的「不是整数」告警。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config;"
+        "print(config.RAG_CONFIG['bm25_ttl_sec']);"
+        "print(config.RATE_LIMIT_CONFIG['window_sec']);"
+        "print(config.RAG_CONFIG['min_score']);"
+        "print(config.RAG_CONFIG['rrf_k'])"
+    )
+    env = {
+        "RAG_BM25_TTL_SEC": "",
+        "CHAT_RATE_WINDOW_SEC": "",
+        "RAG_MIN_SCORE": "",
+        "RAG_RRF_K": "",
+    }
+    result = _run_script_with_env(env, script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines() == ["60", "60", "0.5", "60"]
+    assert "不是整数" not in result.stderr, result.stderr
+    assert "不是数字" not in result.stderr, result.stderr
+    print("✓ 空数值环境变量按未设置处理")
+
+
+def test_trusted_proxy_cidrs_validated_at_startup():
+    """TRUSTED_PROXY_CIDRS 非法项在启动期告警，且不改写配置值。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config;"
+        "print(config.RATE_LIMIT_CONFIG['trusted_proxy_cidrs'])"
+    )
+    result = _run_script_with_env(
+        {
+            "TRUST_PROXY_HEADERS": "1",
+            "TRUSTED_PROXY_CIDRS": "10.0.0.0/33,a-b",
+        },
+        script,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "10.0.0.0/33,a-b"
+    assert "TRUSTED_PROXY_CIDRS" in result.stderr, result.stderr
+    assert "非法" in result.stderr, result.stderr
+    assert "没有有效网段" in result.stderr, result.stderr
+
+    result = _run_script_with_env(
+        {
+            "TRUST_PROXY_HEADERS": "1",
+            "TRUSTED_PROXY_CIDRS": "127.0.0.1/32,10.0.0.0/8",
+        },
+        script,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "TRUSTED_PROXY_CIDRS" not in result.stderr, result.stderr
+    assert "没有有效网段" not in result.stderr, result.stderr
+
+    # 未开启代理信任时非法项仍逐项告警，但不打「没有有效网段」
+    result = _run_script_with_env(
+        {
+            "TRUST_PROXY_HEADERS": "0",
+            "TRUSTED_PROXY_CIDRS": "10.0.0.0/33",
+        },
+        script,
+    )
+    assert "非法" in result.stderr, result.stderr
+    assert "没有有效网段" not in result.stderr, result.stderr
+    print("✓ TRUSTED_PROXY_CIDRS 启动期校验")
+
+
+def test_broken_config_local_syntax_error_does_not_echo_source():
+    """config_local.py 语法错误 / NameError 的 traceback 不得回显密钥源码行。"""
+    secret = "sk-regression-secret-1234567890"
+    env = dict(os.environ)
+    env.pop("LLM_API_KEY", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    script_with_cwd = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config"
+    )
+    cases = [
+        # 语法错误：提示带行号
+        ('API_KEY = "' + secret + "\n", script_with_cwd, True),
+        # 缺引号 → NameError：不带行号，但同样不得回显源码行
+        ("API_KEY = " + secret + "\n", script_with_cwd, False),
+    ]
+    for content, script, expect_lineno in cases:
+        tmp = tempfile.mkdtemp(prefix="chailv_cfg_")
+        Path(tmp, "config_local.py").write_text(content, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        assert result.returncode != 0, result.stdout
+        combined = result.stdout + result.stderr
+        assert secret not in combined, combined
+        assert "config_local.py" in result.stderr, result.stderr
+        if expect_lineno:
+            assert "第 1 行" in result.stderr, result.stderr
+
+    # console script 回退路径：sys.path 中没有 config_local 时按 cwd 显式
+    # 加载。单独拷一份 config.py 到隔离目录，避免命中仓库根的 config_local
+    import shutil
+
+    isolated = tempfile.mkdtemp(prefix="chailv_cfg_iso_")
+    shutil.copyfile(Path(project_root, "config.py"), Path(isolated, "config.py"))
+    run_dir = tempfile.mkdtemp(prefix="chailv_cfg_run_")
+    Path(run_dir, "config_local.py").write_text(
+        'API_KEY = "' + secret + "\n", encoding="utf-8"
+    )
+    script_fallback = (
+        "import sys;"
+        f"sys.path.insert(0, r'{isolated}');"
+        "import config"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script_fallback],
+        cwd=run_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert result.returncode != 0, result.stdout
+    combined = result.stdout + result.stderr
+    assert secret not in combined, combined
+    assert "config_local.py" in result.stderr, result.stderr
+    assert "第 1 行" in result.stderr, result.stderr
+    print("✓ config_local.py 加载失败不回显源码行")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -676,5 +887,9 @@ if __name__ == "__main__":
     test_oversized_redis_ttl_clamped()
     test_resolved_timeout_rejects_non_finite()
     test_rag_config_env_overrides()
+    test_rag_numeric_config_out_of_range_warns()
+    test_empty_numeric_env_treated_as_unset()
+    test_trusted_proxy_cidrs_validated_at_startup()
+    test_broken_config_local_syntax_error_does_not_echo_source()
     test_system_config_only_has_consumed_keys()
     print("\n全部通过")

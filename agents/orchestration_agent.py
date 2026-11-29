@@ -59,8 +59,15 @@ logger = logging.getLogger(__name__)
 _PREF_EXPLANATORY_KEYS = EXPLANATORY_PREF_KEYS
 
 # 单个子智能体的执行上限与瞬时错误重试：防止一个卡住的智能体让整轮对话
-# （以及该用户的会话锁）无限等待；重试只针对可重试的 LLM / 网络错误
-_AGENT_TIMEOUT_SEC = 300.0
+# （以及该用户的会话锁）无限等待；重试只针对可重试的 LLM / 网络错误。
+# 上限值由 config 共享（plan-trip 等单次 reply 内串行多轮模型调用的技能
+# 据此提前停止「注定来不及」的修复轮，避免整份结果被取消丢弃）
+try:
+    from config import AGENT_EXEC_TIMEOUT_SEC
+
+    _AGENT_TIMEOUT_SEC = AGENT_EXEC_TIMEOUT_SEC
+except Exception:  # noqa: BLE001 - 配置不可用时按默认上限
+    _AGENT_TIMEOUT_SEC = 300.0
 _AGENT_RETRY_MAX = 1
 _AGENT_RETRY_BASE_DELAY = 1.0
 _AGENT_RETRY_MAX_DELAY = 5.0
@@ -81,6 +88,19 @@ def _warn_agent_timeout_ceiling() -> None:
     except Exception:  # noqa: BLE001 - 配置异常由读取方负责报错
         return
     attempts = _AGENT_RETRY_MAX + 1
+    try:
+        from config import PLAN_CONFIG
+
+        if PLAN_CONFIG.get("repair_enabled", True):
+            # plan-trip 单次 reply 内串行 1+attempts 次模型调用（初始 +
+            # 修复轮），同样被逐智能体执行上限包裹：修复轮越多，最坏
+            # 耗时越可能越界，必须一起计入告警估算
+            attempts = max(
+                attempts,
+                1 + int(PLAN_CONFIG.get("max_repair_attempts", 1) or 0),
+            )
+    except Exception:  # noqa: BLE001 - 配置异常由读取方负责报错
+        pass
     if configured * attempts > _AGENT_TIMEOUT_SEC:
         logger.warning(
             "LLM_REQUEST_TIMEOUT_SEC=%s 秒：单智能体最多 %s 次尝试，最坏可达"
