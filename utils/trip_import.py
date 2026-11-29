@@ -19,6 +19,7 @@ from utils.trip_export import (
     _MAX_ICS_X_ATTR_CHARS,
     _needs_quote_guard,
     normalize_identity_date,
+    normalize_identity_end,
     normalize_identity_text,
     unescape_ics_machine_field,
 )
@@ -69,13 +70,13 @@ def _normalize_trip_text(value: Any) -> str:
 
 
 def trip_identity(row: dict[str, Any]) -> tuple[str, str, str, str]:
-    """存储层「同路线 + 同起止日期」去重键（返程为空视为与出发同日）。"""
+    """存储层「同路线 + 同起止日期」去重键（返程为空/9999 占位视为出发同日）。"""
     start = normalize_identity_date(row.get("start_date"))
     return (
         _normalize_trip_text(row.get("destination")),
         _normalize_trip_text(row.get("origin")),
         start,
-        normalize_identity_date(row.get("end_date")) or start,
+        normalize_identity_end(row.get("end_date"), start),
     )
 
 

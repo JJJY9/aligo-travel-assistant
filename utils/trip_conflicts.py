@@ -4,7 +4,8 @@ import hashlib
 import heapq
 import logging
 import re
-from collections import Counter
+import unicodedata
+from collections import Counter, OrderedDict
 from datetime import date, datetime
 from itertools import islice
 from typing import Any
@@ -65,8 +66,10 @@ def _start_sort_value(trip: dict[str, Any]) -> tuple[datetime, str]:
 # 去重集合：定长哈希 token 的有序集合（插入顺序即淘汰顺序）。上限必须
 # 显著大于单账号行程上限（utils.trip_import.MAX_TOTAL_TRIPS = 5000，每条
 # 行程每轮最多产生一个 token）——此前到 256 就整体 clear()，脏值种类超过
-# 上限时在「清空 → 重新刷屏」间循环，去重失效
-_WARNED_TRIP_ISSUES: dict[bytes, None] = {}
+# 上限时在「清空 → 重新刷屏」间循环，去重失效。用 OrderedDict 才能在
+# 满额时以单次 C 调用原子地逐出最旧一条：旧写法 next(iter()) + pop 是
+# 两步，并发线程间会被 GIL 切换打断而抛 KeyError / RuntimeError
+_WARNED_TRIP_ISSUES: OrderedDict[bytes, None] = OrderedDict()
 _WARNED_TRIP_ISSUES_MAX = 8192
 
 
@@ -87,8 +90,10 @@ def _warn_trip_issue_once(
         return
     if len(_WARNED_TRIP_ISSUES) >= _WARNED_TRIP_ISSUES_MAX:
         # 逐出最早插入的一条（而不是整体清空）：工作集大于上限时顺序扫描
-        # 仍能维持有界去重，不会每次刷新都把整批警告重打一遍
-        _WARNED_TRIP_ISSUES.pop(next(iter(_WARNED_TRIP_ISSUES)))
+        # 仍能维持有界去重，不会每次刷新都把整批警告重打一遍。
+        # popitem(last=False) 是单次 C 调用：并发下不会在取键与删除之间
+        # 被切换，也不会在迭代中被另一线程改动
+        _WARNED_TRIP_ISSUES.popitem(last=False)
     _WARNED_TRIP_ISSUES[token] = None
     logger.warning(message, *args)
 
@@ -161,19 +166,21 @@ def find_saved_trip(
     同一口径归一（未补零日期 / CRLF 换行），否则命中未补零的历史行时定位
     不到本次记录，刚保存的行程会被报成与自己重叠。
     """
-    from utils.trip_export import normalize_identity_date, normalize_identity_text
+    from utils.trip_export import (
+        normalize_identity_date,
+        normalize_identity_end,
+        normalize_identity_text,
+    )
 
     want_start = normalize_identity_date(record.get("start_date"))
-    want_end = (
-        normalize_identity_date(record.get("end_date")) or want_start
-    )
+    want_end = normalize_identity_end(record.get("end_date"), want_start)
     want_destination = normalize_identity_text(record.get("destination"))
     want_origin = normalize_identity_text(record.get("origin"))
     for trip in trips:
         if str(trip.get("trip_id")) != str(trip_id):
             continue
         trip_start = normalize_identity_date(trip.get("start_date"))
-        trip_end = normalize_identity_date(trip.get("end_date")) or trip_start
+        trip_end = normalize_identity_end(trip.get("end_date"), trip_start)
         if (
             trip_start != want_start
             or trip_end != want_end
@@ -238,25 +245,31 @@ def filter_trips_by_query(
     """按关键词过滤行程（面板 / Web API / CLI 同一口径）。
 
     五个展示字段（origin / destination / purpose / start_date / end_date）
-    用空格拼接后做包含匹配（大小写不敏感）；查询按任意空白（含全角空格）
-    拆成多个词，所有词都出现在拼接文本中即命中（词序与字段顺序无关，
-    如「上海 北京」与「北京 上海」等价）；空关键词原样返回。
+    用空格拼接后做 NFKC（全角转半角）归一 + 大小写不敏感的包含匹配；查询
+    按任意空白（含全角空格）拆成多个词，所有词都出现在拼接文本中即命中
+    （词序与字段顺序无关，如「上海 北京」与「北京 上海」等价）；空关键词
+    原样返回。NFKC 让备份恢复保真保留的全角日期（２０２６-０３-１２）与
+    中文输入法全角模式的字段能被 ASCII 关键词搜到，与状态徽标 / 统计按
+    等价日期处理的口径一致。
     """
-    needle = str(query or "").strip().casefold()
+    needle = unicodedata.normalize("NFKC", str(query or "")).strip().casefold()
     if not needle:
         return list(trips)
     terms = [term for term in re.split(r"[\s　]+", needle) if term]
     matched = []
     for trip in trips:
-        haystack = " ".join(
-            str(trip.get(key) or "")
-            for key in (
-                "origin",
-                "destination",
-                "purpose",
-                "start_date",
-                "end_date",
-            )
+        haystack = unicodedata.normalize(
+            "NFKC",
+            " ".join(
+                str(trip.get(key) or "")
+                for key in (
+                    "origin",
+                    "destination",
+                    "purpose",
+                    "start_date",
+                    "end_date",
+                )
+            ),
         ).casefold()
         if all(term in haystack for term in terms):
             matched.append(trip)

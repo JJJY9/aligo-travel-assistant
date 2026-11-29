@@ -2886,7 +2886,11 @@ class LongTermMemory:
         重载之后判断）：调用方不能在锁外按陈旧快照预填默认目的——那会把
         并发期间用户刚设置的 purpose 当成显式更新覆盖掉。
         """
-        from utils.trip_import import normalize_identity_date, normalize_identity_text
+        from utils.trip_import import (
+            normalize_identity_date,
+            normalize_identity_end,
+            normalize_identity_text,
+        )
 
         def _identity(trip: dict[str, Any]) -> tuple[str, str, str, str] | None:
             destination = trip.get("destination")
@@ -2894,7 +2898,7 @@ class LongTermMemory:
             if not destination or not start:
                 return None
             origin = normalize_identity_text(trip.get("origin"))
-            end = normalize_identity_date(trip.get("end_date")) or start
+            end = normalize_identity_end(trip.get("end_date"), start)
             return (normalize_identity_text(destination), origin, start, end)
 
         history = self.data.setdefault("trip_history", [])
@@ -3014,7 +3018,11 @@ class LongTermMemory:
 
     def _find_same_trip(self, trip_info: dict[str, Any]) -> dict[str, Any] | None:
         """查找同路线、同起止日期的既有行程（无出发日期时不参与去重）。"""
-        from utils.trip_import import normalize_identity_date, normalize_identity_text
+        from utils.trip_import import (
+            normalize_identity_date,
+            normalize_identity_end,
+            normalize_identity_text,
+        )
 
         destination = trip_info.get("destination")
         start_date = normalize_identity_date(trip_info.get("start_date"))
@@ -3022,15 +3030,15 @@ class LongTermMemory:
             return None
         destination_key = normalize_identity_text(destination)
         origin = normalize_identity_text(trip_info.get("origin"))
-        end_date = normalize_identity_date(trip_info.get("end_date")) or start_date
+        end_date = normalize_identity_end(trip_info.get("end_date"), start_date)
         for trip in self.data.get("trip_history", []):
             if (
                 normalize_identity_text(trip.get("destination")) == destination_key
                 and normalize_identity_text(trip.get("origin")) == origin
                 and normalize_identity_date(trip.get("start_date")) == start_date
-                and (
-                    normalize_identity_date(trip.get("end_date"))
-                    or normalize_identity_date(trip.get("start_date"))
+                and normalize_identity_end(
+                    trip.get("end_date"),
+                    normalize_identity_date(trip.get("start_date")),
                 )
                 == end_date
             ):

@@ -80,8 +80,23 @@ def normalize_identity_date(value: Any) -> str:
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
+def normalize_identity_end(end_value: Any, start_value: Any) -> str:
+    """身份键里的返程日期：缺失、或 9999 年「返程未定」占位按出发日计算。
+
+    与 utils.trip_conflicts.trip_interval（end.year == 9999 → start）及
+    对话编排丢弃 9999 返程的口径一致；存储 / 导出 / ICS 的字面值仍保真，
+    只统一去重与导入预览使用的身份键——否则同一趟「返程未定」行程会以
+    9999-12-31 与空返程两种身份各插一条，互相报日期重叠且去重命令清不掉。
+    """
+    start = normalize_identity_date(start_value)
+    end = normalize_identity_date(end_value)
+    if not end or end.startswith("9999-"):
+        return start
+    return end
+
+
 def normalize_identity_text(value: Any) -> str:
-    """行程文本字段的身份归一：与导出清洗使用同一投影。
+    """行程文本字段的身份归一：导出清洗投影 + 城市行政后缀折叠。
 
     ICS 往返会把换行还原成 LF，而 CSV 与手动录入可能保留 CRLF；导出还会
     剥离控制字符 / 把 U+2028 / U+2029 换成空格。存储去重、导入预览与去重
@@ -91,8 +106,17 @@ def normalize_identity_text(value: Any) -> str:
     首尾空白只在身份键上折叠：CSV / 备份按保真保留原文（前后带空格的
     「 上海」是真实存量形态），而 Web / CLI 写入会 strip——身份不 strip
     的话同一趟行程永远不会被存储去重命中、trips-dedupe 也清不掉。
+
+    城市行政后缀（「杭州市」→「杭州」）同样只在身份键上折叠：对话路径
+    写前已 normalize_city，面板 / CLI / 导入按原文落库；身份层不归一的话
+    同一趟行程经不同入口保存就会重复建档（互报日期重叠、统计拆分）。
     """
-    return _identity_projection(str(value or "")).strip()
+    text = _identity_projection(str(value or "")).strip()
+    if not text:
+        return text
+    from utils.entity_normalize import normalize_city
+
+    return normalize_city(text)
 
 
 def _needs_quote_guard(text: str) -> bool:

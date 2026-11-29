@@ -125,6 +125,23 @@ def _trip_route_key_sql(column: str) -> str:
     return _TRIP_ROUTE_KEY_SQL_TEMPLATE.format(column=column)
 
 
+# SQL 投影不折叠城市行政后缀，而 Python 身份层（normalize_identity_text）
+# 会（「杭州市」→「杭州」）：候选查询按身份键等价形态 IN 覆盖带后缀的
+# 存量行，否则面板 / 对话交叉写入的同一趟行程永远命中不了（重复建档）
+_TRIP_CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
+
+
+def _trip_route_key_candidates(key: str) -> tuple[str, ...]:
+    if not key:
+        return (key,)
+    variants = [key]
+    for suffix in _TRIP_CITY_SUFFIXES:
+        candidate = f"{key}{suffix}"
+        if candidate not in variants:
+            variants.append(candidate)
+    return tuple(variants)
+
+
 _TRIP_DESTINATION_KEY = "destination"
 _TRIP_ORIGIN_KEY = "COALESCE(origin, '')"
 
@@ -1627,7 +1644,11 @@ class PostgresLongTermMemory:
         if not count:
             return 0, 0
         self._ensure_trip_uid_column()
-        from utils.trip_import import normalize_identity_date, normalize_identity_text
+        from utils.trip_import import (
+            normalize_identity_date,
+            normalize_identity_end,
+            normalize_identity_text,
+        )
 
         def _key(
             destination: Any, origin: Any, start_date: Any, end_date: Any
@@ -1635,7 +1656,7 @@ class PostgresLongTermMemory:
             if not destination or not start_date:
                 return None
             start_key = normalize_identity_date(start_date)
-            end_key = normalize_identity_date(end_date) or start_key
+            end_key = normalize_identity_end(end_date, start_key)
             return (
                 normalize_identity_text(destination),
                 normalize_identity_text(origin),
@@ -2174,7 +2195,11 @@ class PostgresLongTermMemory:
         """在 advisory lock 内按「去重命中的算更新」口径检查新增上限。"""
         start_date = str(trip_info.get("start_date") or "")
         if destination and start_date:
-            from utils.trip_import import normalize_identity_date, normalize_identity_text
+            from utils.trip_import import (
+                normalize_identity_date,
+                normalize_identity_end,
+                normalize_identity_text,
+            )
 
             origin = normalize_identity_text(
                 str(trip_info.get("origin") or "")
@@ -2182,25 +2207,28 @@ class PostgresLongTermMemory:
             candidates = self._fetchall(
                 "SELECT start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
-                f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} = %s "
-                f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} = %s",
+                f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
+                "IN (%s, %s, %s, %s, %s) "
+                f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
+                "IN (%s, %s, %s, %s, %s)",
                 (
                     self.user_id,
                     _TRIP_ROUTE_CONTROL_CHARS,
-                    normalize_identity_text(destination),
+                    *_trip_route_key_candidates(
+                        normalize_identity_text(destination)
+                    ),
                     _TRIP_ROUTE_CONTROL_CHARS,
-                    origin,
+                    *_trip_route_key_candidates(origin),
                 ),
             )
             want_start = normalize_identity_date(start_date)
-            want_end = normalize_identity_date(
-                str(trip_info.get("end_date") or start_date)
+            want_end = normalize_identity_end(
+                str(trip_info.get("end_date") or start_date), want_start
             )
             for row in candidates:
                 if (
                     normalize_identity_date(row[0]) == want_start
-                    and (normalize_identity_date(row[1]) or normalize_identity_date(row[0]))
-                    == want_end
+                    and normalize_identity_end(row[1], row[0]) == want_end
                 ):
                     # 本行程将按去重更新写入，不增加条数
                     return
@@ -2227,39 +2255,47 @@ class PostgresLongTermMemory:
         origin = str(trip_info.get("origin") or "")
         end_date = str(trip_info.get("end_date") or start_date)
         if destination and start_date:
-            from utils.trip_import import normalize_identity_date, normalize_identity_text
+            from utils.trip_import import (
+                normalize_identity_date,
+                normalize_identity_end,
+                normalize_identity_text,
+            )
 
             # 历史行可能是未补零日期（2026-1-5），SQL 等值比较会把补零后的
             # 导入当成新行程：按路线取出候选行，在 Python 侧归一日期再比对。
             # 路线字段同样按存储身份口径（CRLF / CR → LF）归一后比较，否则
-            # 换行写法不同的同一趟行程会被重复插入
+            # 换行写法不同的同一趟行程会被重复插入；城市行政后缀由
+            # _trip_route_key_candidates 以 IN 变体覆盖存量行
             candidates = self._fetchall(
                 "SELECT id, trip_id, start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
-                f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} = %s "
-                f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} = %s",
+                f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
+                "IN (%s, %s, %s, %s, %s) "
+                f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
+                "IN (%s, %s, %s, %s, %s)",
                 (
                     self.user_id,
                     _TRIP_ROUTE_CONTROL_CHARS,
-                    normalize_identity_text(destination),
+                    *_trip_route_key_candidates(
+                        normalize_identity_text(destination)
+                    ),
                     _TRIP_ROUTE_CONTROL_CHARS,
-                    normalize_identity_text(origin),
+                    *_trip_route_key_candidates(
+                        normalize_identity_text(origin)
+                    ),
                 ),
             )
             # 候选快照跨连接重建即失效：空档里其它实例可能已插入同行程 /
             # 删掉候选行，按旧快照更新或插入会造出重复
             self._abort_if_reconnected(start_conn)
             want_start = normalize_identity_date(start_date)
-            want_end = normalize_identity_date(end_date)
+            want_end = normalize_identity_end(end_date, want_start)
             existing = next(
                 (
                     row
                     for row in candidates
                     if normalize_identity_date(row[2]) == want_start
-                    and (
-                        normalize_identity_date(row[3]) or normalize_identity_date(row[2])
-                    )
-                    == want_end
+                    and normalize_identity_end(row[3], row[2]) == want_end
                 ),
                 None,
             )
@@ -2527,7 +2563,11 @@ class PostgresLongTermMemory:
             if not row:
                 return False
 
-            from utils.trip_import import normalize_identity_date, normalize_identity_text
+            from utils.trip_import import (
+                normalize_identity_date,
+                normalize_identity_end,
+                normalize_identity_text,
+            )
             from utils.trip_export import legacy_uid_inputs
 
             current = {
@@ -2562,29 +2602,32 @@ class PostgresLongTermMemory:
                 candidates = self._fetchall(
                     "SELECT id, start_date, end_date FROM aligo_trips "
                     "WHERE user_id = %s "
-                    f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} = %s "
-                    f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} = %s",
+                    f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
+                    "IN (%s, %s, %s, %s, %s) "
+                    f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
+                    "IN (%s, %s, %s, %s, %s)",
                     (
                         self.user_id,
                         _TRIP_ROUTE_CONTROL_CHARS,
-                        normalize_identity_text(destination),
+                        *_trip_route_key_candidates(
+                            normalize_identity_text(destination)
+                        ),
                         _TRIP_ROUTE_CONTROL_CHARS,
-                        normalize_identity_text(
-                            str(merged.get("origin") or "")
+                        *_trip_route_key_candidates(
+                            normalize_identity_text(
+                                str(merged.get("origin") or "")
+                            )
                         ),
                     ),
                 )
                 want_start = normalize_identity_date(start_date)
-                want_end = normalize_identity_date(
-                    str(merged.get("end_date") or start_date)
+                want_end = normalize_identity_end(
+                    str(merged.get("end_date") or start_date), want_start
                 )
                 duplicate = any(
                     candidate[0] != row[0]
                     and normalize_identity_date(candidate[1]) == want_start
-                    and (
-                        normalize_identity_date(candidate[2])
-                        or normalize_identity_date(candidate[1])
-                    )
+                    and normalize_identity_end(candidate[2], candidate[1])
                     == want_end
                     for candidate in candidates
                 )

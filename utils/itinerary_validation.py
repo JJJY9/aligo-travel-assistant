@@ -13,13 +13,16 @@ from __future__ import annotations
 import math
 import re
 from datetime import date as _date
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from utils.entity_normalize import normalize_event_data
 
 _MUST_SEE_TRIGGERS = (
     "必去|一定要去|必须去|想去|打卡|别错过|不能错过|非去不可"
 )
+# 后置触发词里不重复 _MUST_SEE_TRIGGERS 已覆盖的「必须去 / 一定要去 /
+# 不能错过 / 非去不可」：这些在捕获的终止 lookahead 里已有分支
+_MUST_SEE_SUFFIX_TRIGGERS = "必须都要去|都必须去|都要去|都得去|都去"
 _BUDGET_RE = re.compile(
     r"(?P<kind>预算|总预算|花费|费用)"
     # 冒号后必须紧跟金额（「费用：交通500」是分项不是总预算）；
@@ -31,10 +34,15 @@ _BUDGET_RE = re.compile(
     # 金额支持千分位与小数、中文数字（一万 / 三千 / 五千元）
     r"(?P<amount>\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)"
     r"\s*(?P<unit>万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
+    # 「1万5 / 2万3 / 1万5千」的尾数：只认紧邻万/千/k/w 的单个数字，
+    # 其后不能再接数字（「1万2000」保持原值），与 _cn_number 的
+    # 「一万五 = 15000」同口径
+    r"(?:(?<=[万千kKwW])(?P<tail>[0-9])(?P<tail_unit>千|百)?(?![0-9]))?"
     # 区间「5000-8000 元」按上限理解（用户可接受到更高一档）
     r"(?:\s*[-~—–至到]\s*"
     r"(?P<amount2>\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)"
     r"\s*(?P<unit2>万元|万|千元|千|元|块)?"
+    r"(?:(?<=[万千kKwW])(?P<tail2>[0-9])(?P<tail_unit2>千|百)?(?![0-9]))?"
     r")?"
     # 「花费2小时」「预算3天」不是金额
     r"(?!\s*(?:个?(?:半)?(?:小时|钟头)|分钟|天|日|周|月))"
@@ -47,6 +55,17 @@ _ITEM_COST_PREFIXES = (
     "交通", "打车", "出租", "地铁", "公交", "租车", "油费", "燃油",
     "门票", "餐饮", "伙食", "餐费", "吃饭", "人均", "每人",
 )
+# 「机票费预算 / 住宿费用预算」与「机票预算」同口径：名词后的 费/费用
+# 仍是分项开销修饰语
+_ITEM_COST_PREFIX_RE = re.compile(
+    "(?:" + "|".join(_ITEM_COST_PREFIXES) + r")(?:费用?)?\s*$"
+)
+# 人均口径：金额后的「/人、每人、一人」与夹在预算与金额之间的「每人」
+# 都不是整趟总预算（与前置「人均预算800」同口径按分项处理）
+_BUDGET_PER_PERSON_SUFFIX_RE = re.compile(
+    r"\s*(?:左右|上下|以内)?\s*(?:[/／]\s*(?:人|位)|每个人|每位|每人|一人|人均)"
+)
+_BUDGET_PER_PERSON_MIDDLE_RE = re.compile(r"(?:每个人|每人|每位|人均|一人)")
 _MUST_SEE_RE = re.compile(
     r"(?:" + _MUST_SEE_TRIGGERS + r")[：:\s]*"
     # 捕获串允许顿号 / 逗号分隔符（交给 _split_must_see 拆分），但惰性
@@ -57,7 +76,8 @@ _MUST_SEE_RE = re.compile(
     r"("
     r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,200}?"
     r"(?=(?:也不|也都|还|也|就|再|顺便|然后|接着)?"
-    r"(?:" + _MUST_SEE_TRIGGERS + r")|[。！？；;\n]|$)"
+    r"(?:(?:" + _MUST_SEE_SUFFIX_TRIGGERS + r")|"
+    r"(?:" + _MUST_SEE_TRIGGERS + r"))|[。！？；;\n]|$)"
     r"|"
     r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,24}(?=[、，,；;/ ]|$)"
     r")"
@@ -67,12 +87,14 @@ _MUST_SEE_RE = re.compile(
 _MUST_SEE_ENUM_TAIL_RE = re.compile(
     r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,}?"
     r"(?=(?:也不|也都|还|也|就|再|顺便|然后|接着)?"
-    r"(?:" + _MUST_SEE_TRIGGERS + r")|[。！？；;\n]|$)"
+    r"(?:(?:" + _MUST_SEE_SUFFIX_TRIGGERS + r")|"
+    r"(?:" + _MUST_SEE_TRIGGERS + r"))|[。！？；;\n]|$)"
 )
 # 后置触发词：「西湖、灵隐寺都要去 / 故宫必须去 / 外滩不能错过」
 _MUST_SEE_SUFFIX_RE = re.compile(
     r"(?:^|[。！？；;\n，,])\s*([一-鿿A-Za-z0-9·、；;/ ]{2,48}?)"
-    r"\s*(?:必须都要去|都必须去|必须去|都要去|都得去|都去|一定要去|不能错过|非去不可)"
+    r"\s*(?:必须都要去|都必须去|必须去|必打卡|必去|都要去|都得去|都去"
+    r"|一定要去|不能错过|非去不可)"
     r"(?=[。！？；;\n，,]|$)"
 )
 # 否定语境（不想去 / 不太想去 / 不一定要去 / 不必去 / 无需去）：触发词
@@ -80,7 +102,9 @@ _MUST_SEE_SUFFIX_RE = re.compile(
 # 「别」须是独立否定词（特别 / 分别 / 别人 / 个别 / 级别 / 告别 不是），
 # 「不」前面是「迫 / 得」时是肯定（迫不及待 / 不得不）
 _MUST_SEE_NEGATION_RE = re.compile(
-    r"(?:(?<![迫得])不|无需|无须|不用|不要|不必|未必"
+    # 「不但 / 不光 / 不单 / 不止 / 不仅 / 不只」是 not-only 肯定连词，
+    # 不是否定；真正的否定由后续「不」（不仅不想去）等命中
+    r"(?:(?<![迫得])不(?!仅|但|只|单|光|止)|无需|无须|不用|不要|不必|未必"
     r"|(?<![特分个告级类性别派区识])别(?!人|的|处))"
     r"[^，。！？；\n]{0,2}$"
 )
@@ -107,7 +131,7 @@ _MUST_SEE_DURATION_RE = re.compile(
 _MUST_SEE_BUDGET_RE = re.compile(r"(?:预算|花费|费用|人均|总价|左右|以内).*$")
 # 「和 / 与 / 及 / 或」既可能是并列连接词，也可能是地名的一部分（颐和园、
 # 和平饭店）：只在两侧都像完整名称时才拆
-_MUST_SEE_CONNECTOR_RE = re.compile(r"(?:或者|或|和|与|及)")
+_MUST_SEE_CONNECTOR_RE = re.compile(r"(?:或者|以及|或|和|与|及)")
 _MUST_SEE_GENERIC = frozenset(
     {
         "景点",
@@ -278,6 +302,13 @@ def _clean_must_see(value: str) -> list[str]:
     """把「西湖和灵隐寺」拆成多个必去项，并去掉尾随动词 / 助词。"""
     parts = _split_must_see(value)
     trailing = (
+        # 后置触发词若被前置触发词的捕获段粘住（「灵隐寺都要去」），按
+        # 后缀剥离；长词在前，避免先剥「都去」留下「灵隐寺都」
+        "必须都要去",
+        "都必须去",
+        "都要去",
+        "都得去",
+        "都去",
         # 枚举收尾词（「必去西湖、灵隐寺等」）：不是地名的一部分。
         # 「等」放最后，先剥「等等 / 等地 / 等著名」再剥裸「等」
         "等等",
@@ -441,6 +472,12 @@ def _text_duration(text: str) -> int | None:
     """
     preferred: int | None = None
     fallback: int | None = None
+    # 省月写法里第二个日期的日号（「3月4日出发，5日返回」）是日期不是
+    # 时长：记录句内已出现的完整「N月N日」span 供裸「N日」消歧
+    month_day_spans = [
+        (match.start(), match.end())
+        for match in re.finditer(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]?", text)
+    ]
     for match in _DURATION_RE.finditer(text):
         prefix = text[: match.start()].rstrip()
         if prefix.endswith(("月", "第", "到", "至", "~", "—", "-")):
@@ -458,6 +495,24 @@ def _text_duration(text: str) -> int | None:
         if prefix.endswith(("玩", "待", "住", "停留", "游玩", "旅游", "行程")):
             preferred = number
             break
+        # 日期语义的裸「N日」：句内已有「N月N日」，且前缀是句读 / 空格 /
+        # 并列连接词、后缀是返回 / 出发等日期动词时，不是行程天数
+        if (
+            match.group(0).strip().endswith("日")
+            and any(end <= match.start() for _start, end in month_day_spans)
+            and text[: match.start()]
+            and text[: match.start()][-1] in "，,、；;。. \t\n和与及"
+            and (
+                not suffix
+                or suffix.startswith(
+                    (
+                        "返回", "回程", "返程", "回到", "回来", "回",
+                        "出发", "抵达", "到", "至", "去", "飞", "离",
+                    )
+                )
+            )
+        ):
+            continue
         if fallback is None:
             fallback = number
     if preferred is not None:
@@ -503,6 +558,33 @@ def _budget_amount(raw: object, unit: object) -> float | None:
     return amount if math.isfinite(amount) else None
 
 
+def _budget_tail_value(
+    raw: object, unit: object, tail: object, tail_unit: object
+) -> float:
+    """「1万5 / 2万3 / 1万5千」尾数的面值：万后取千位、千后取百位。
+
+    与 ``_cn_number`` 的「一万五 = 15000、两千五 = 2500」同口径；尾数
+    后显式带 千/百 时按显式单位（「1万5千」= 15000）。
+    """
+    marker = str(unit or "").strip()
+    if not marker:
+        text = str(raw or "").strip()
+        if text and text[-1] in "万千":
+            marker = text[-1]
+    if marker.startswith(("万", "w", "W")):
+        next_unit = 1000
+    elif marker.startswith(("千", "k", "K")):
+        next_unit = 100
+    else:
+        return 0.0
+    explicit = str(tail_unit or "").strip()
+    scale = 1000 if explicit == "千" else 100 if explicit == "百" else next_unit
+    try:
+        return float(int(str(tail)) * scale)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def extract_requirements(
     user_query: object, event_data: object = None
 ) -> dict[str, Any]:
@@ -517,12 +599,15 @@ def extract_requirements(
             duration = int(stripped)
         else:
             duration = _text_duration(stripped)
-    if (
-        isinstance(duration, (int, float))
-        and not isinstance(duration, bool)
-        and 0 < int(duration) <= 366
-    ):
-        requirements["duration_days"] = int(duration)
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        # 小数天数向上取整（1.5 天跨两个日历日），与 _duration_number /
+        # 落库路径 _trip_duration_days 同口径；NaN/inf 不能穿出
+        try:
+            days = math.ceil(duration)
+        except (ValueError, OverflowError):
+            days = None
+        if days is not None and 0 < days <= 366:
+            requirements["duration_days"] = days
     for key in ("start_date", "end_date"):
         value = event.get(key)
         # 只接受能被解析成 ISO 日期的值：归一失败的原串不能当合法需求
@@ -546,9 +631,15 @@ def extract_requirements(
         kind = candidate.group("kind")
         # 「酒店费用800 / 机票花费2000 / 酒店预算800 / 人均预算800」是
         # 分项开销；只有「总花费 / 全程费用 / 裸费用」这类整体表述才退化
-        # 作为总预算
-        prefix = text[max(0, candidate.start() - 4) : candidate.start()]
-        if prefix.endswith(_ITEM_COST_PREFIXES):
+        # 作为总预算。名词后的 费/费用 同样是分项（机票费预算 != 总预算）
+        if _ITEM_COST_PREFIX_RE.search(text[: candidate.start()]):
+            continue
+        # 人均口径不是整趟总预算（与前置「人均预算」一致按分项处理）：
+        # 否则多人出行的正常合计费用会被误判 budget_exceeded
+        middle = text[candidate.start() + len(kind) : candidate.start("amount")]
+        if _BUDGET_PER_PERSON_MIDDLE_RE.search(middle):
+            continue
+        if _BUDGET_PER_PERSON_SUFFIX_RE.match(text, candidate.end()):
             continue
         if kind == "总预算":
             total_match = candidate
@@ -565,12 +656,26 @@ def extract_requirements(
         amounts = [
             _budget_amount(budget_match.group("amount"), budget_match.group("unit"))
         ]
+        if budget_match.group("tail") and amounts[0] is not None:
+            amounts[0] += _budget_tail_value(
+                budget_match.group("amount"),
+                budget_match.group("unit"),
+                budget_match.group("tail"),
+                budget_match.group("tail_unit"),
+            )
         if budget_match.group("amount2"):
             amounts.append(
                 _budget_amount(
                     budget_match.group("amount2"), budget_match.group("unit2")
                 )
             )
+            if budget_match.group("tail2") and amounts[-1] is not None:
+                amounts[-1] += _budget_tail_value(
+                    budget_match.group("amount2"),
+                    budget_match.group("unit2"),
+                    budget_match.group("tail2"),
+                    budget_match.group("tail_unit2"),
+                )
         amount = max((value for value in amounts if value is not None), default=None)
         if amount is not None and amount > 0:
             requirements["budget"] = amount
@@ -618,7 +723,15 @@ def extract_requirements(
                 form
                 for base in (destination, dest_core)
                 if base
-                for form in (base, f"到{base}后", f"到{base}", f"去{base}后")
+                for form in (
+                    base,
+                    f"{base}的",
+                    f"到{base}后",
+                    f"到{base}的",
+                    f"到{base}",
+                    f"去{base}后",
+                    f"去{base}的",
+                )
             },
             key=len,
             reverse=True,
@@ -659,7 +772,7 @@ def _daily_plans(itinerary: object) -> list[dict]:
         return [plan for plan in plans if isinstance(plan, dict)]
     if isinstance(plans, dict):
         ordered: list[dict] = []
-        for key in sorted(plans, key=lambda item: str(item)):
+        for key in sorted(plans, key=_day_key):
             value = plans[key]
             if isinstance(value, dict):
                 ordered.append(value)
@@ -667,16 +780,45 @@ def _daily_plans(itinerary: object) -> list[dict]:
     return []
 
 
-def _activities(plan: dict) -> list[dict]:
+_DAY_KEY_RE = re.compile(r"(?:day\s*|第\s*)?(\d+)\s*(?:天|日)?", re.IGNORECASE)
+
+
+def _day_key(item: object) -> tuple[int, int, str]:
+    """字典形态 daily_plans 的日历序键：数字 / Day N / 第N天按数值排序。
+
+    纯字符串序把 10 排到 2 前面，10 天以上行程的「第 N 天」编号与跨午夜
+    相邻日比较全部错位；非数字键（ISO 日期、morning 等标签）保持字符串序。
+    """
+    text = str(item).strip()
+    match = _DAY_KEY_RE.fullmatch(text)
+    if match:
+        return (0, int(match.group(1)), "")
+    return (1, 0, text)
+
+
+_ACTIVITY_KEYS = ("activities", "schedule", "安排", "计划")
+# 渲染层额外兼容历史键 time_slots；校验层保持原键集不变
+RENDER_ACTIVITY_KEYS = _ACTIVITY_KEYS + ("time_slots",)
+
+
+def day_activities(
+    plan: dict, keys: Sequence[str] = _ACTIVITY_KEYS, *, keep_raw: bool = False
+) -> list[Any]:
     """一天的活动列表：支持列表、「键→活动」字典与 schedule 等别名键。
 
     LLM 输出偶尔把 activities 写成 ``{"09:00": {...}, "14:00": {...}}``，
     或把安排放在 schedule 键下——只认 list / 单个 dict 会让时间冲突与
-    费用检查整体静默跳过。
+    费用检查整体静默跳过，渲染层也会输出空行程。校验与渲染共用本函数，
+    渲染传 ``RENDER_ACTIVITY_KEYS``（额外兼容 time_slots）且
+    ``keep_raw=True``（保留纯文本条目按原样渲染；校验只处理 dict）。
     """
-    for key in ("activities", "schedule", "安排", "计划"):
+    for key in keys:
         items = plan.get(key)
         if isinstance(items, list):
+            if keep_raw:
+                if items:
+                    return list(items)
+                continue
             activities = [item for item in items if isinstance(item, dict)]
             if activities:
                 return activities
@@ -699,6 +841,10 @@ def _activities(plan: dict) -> list[dict]:
                 nested.append(value)
             return nested or [items]
     return []
+
+
+# 校验层的既有内部名（调用点不变）
+_activities = day_activities
 
 
 def _parse_time_ranges(value: object) -> tuple[list[tuple[int, int]], bool]:

@@ -189,6 +189,47 @@ def test_trips_status_filter_text_and_json(monkeypatch):
     print("✓ trips --status 过滤（进行中 / 即将 / 已结束 / 无日期排除）")
 
 
+def test_trips_json_state_honors_today(monkeypatch):
+    """--today 同时作用于 --json 的 state（含 conflicts 子项）。"""
+    from datetime import date
+
+    store = _FakeStore(
+        [
+            {
+                "destination": "出行",
+                "start_date": "2026-12-10",
+                "end_date": "2026-12-12",
+            },
+            {
+                "destination": "重叠行",
+                "start_date": "2026-12-11",
+                "end_date": "2026-12-13",
+            },
+        ]
+    )
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *a, **k: store)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli.run_trips_list_standalone(
+            "u-json-today",
+            as_json=True,
+            status_filter="past",
+            today=date(2026, 12, 15),
+        )
+    payload = json.loads(buf.getvalue())
+    assert code == 0
+    assert payload["count"] == 2
+    # 系统本地今天是 2026-11-29：缺少 today 时它们会是「即将出行」；
+    # --status 已按 12-15 判为已结束，JSON 的 state 必须同口径
+    assert all(trip["state"] == "已结束" for trip in payload["trips"])
+    assert all(
+        item["state"] == "已结束"
+        for trip in payload["trips"]
+        for item in trip.get("conflicts") or []
+    )
+    print("✓ trips --json state 遵循 --today")
+
+
 def test_filter_trips_by_query_helper(monkeypatch):
     """面板 / API / CLI 共用的关键词过滤口径。"""
     from utils.trip_conflicts import filter_trips_by_query
@@ -1477,6 +1518,7 @@ if __name__ == "__main__":
         test_trip_interval_and_state,
         test_filter_trips_by_query_helper,
         test_trips_status_filter_text_and_json,
+        test_trips_json_state_honors_today,
         test_trips_with_conflicts_uses_pool_without_mutation,
         test_trips_list_json,
         test_trips_list_output,

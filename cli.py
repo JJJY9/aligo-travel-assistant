@@ -1002,6 +1002,63 @@ class AligoCLI:
                                 + _markup_safe("、".join(labels))
                                 + "），可在面板核对或重试[/dim yellow]"
                             )
+                        # 本轮落库行程与既有行程重叠：与 Web POST/PUT 保存
+                        # 响应同口径提示（对话路径此前静默入库）
+                        conflicts = [
+                            item
+                            for item in (
+                                getattr(
+                                    self.orchestrator,
+                                    "_last_trip_conflicts",
+                                    None,
+                                )
+                                or []
+                            )
+                            if isinstance(item, dict)
+                        ]
+                        if conflicts:
+                            def _conflict_label(value: object) -> str:
+                                return (
+                                    str(value or "")
+                                    .replace("\r", " ")
+                                    .replace("\n", " ")
+                                )
+
+                            total = int(
+                                getattr(
+                                    self.orchestrator,
+                                    "_last_trip_conflict_total",
+                                    len(conflicts),
+                                )
+                                or len(conflicts)
+                            )
+                            routes = "、".join(
+                                "#"
+                                + _conflict_label(item.get("trip_id"))
+                                + " "
+                                + _conflict_label(item.get("destination"))
+                                + "（"
+                                + _conflict_label(item.get("start_date"))
+                                + "~"
+                                + _conflict_label(
+                                    item.get("end_date")
+                                    or item.get("start_date")
+                                )
+                                + "）"
+                                for item in conflicts
+                            )
+                            more = (
+                                f"等 {total} 条"
+                                if total > len(conflicts)
+                                else ""
+                            )
+                            self.console.print(
+                                "[dim yellow]⚠️ 新保存的行程与"
+                                + _markup_safe(more)
+                                + "已有行程日期重叠："
+                                + _markup_safe(routes)
+                                + "（可在面板查看，必要时调整日期）[/dim yellow]"
+                            )
                     if pending_cancel:
                         raise asyncio.CancelledError()
         finally:
@@ -1322,21 +1379,31 @@ class AligoCLI:
                         day_num = _markup_safe(str(day_plan.get("day", 1)))
                         self.console.print(f"[bold yellow]第 {day_num} 天[/bold yellow]")
 
-                        # 兼容 activities 和 time_slots
-                        activities = (
-                            day_plan.get("activities") or day_plan.get("time_slots") or []
+                        # 与校验层同一归一：activities / schedule / 安排 /
+                        # 计划 / time_slots 与时间区间键字典都要渲染，否则
+                        # 校验通过的行在 CLI 只显示「第 N 天」空标题
+                        from utils.itinerary_validation import (
+                            RENDER_ACTIVITY_KEYS,
+                            day_activities,
                         )
-                        if isinstance(activities, dict):
-                            activities = list(activities.values())
-                        if not isinstance(activities, list):
-                            activities = []
+
+                        activities = day_activities(
+                            day_plan, RENDER_ACTIVITY_KEYS, keep_raw=True
+                        )
                         for slot in activities:
                             if not isinstance(slot, dict):
                                 self.console.print(_markup_safe(str(slot)))
                                 continue
                             time_text = _markup_safe(str(slot.get("time", "")))
                             activity = _markup_safe(
-                                str(slot.get("activity") or slot.get("location") or "")
+                                str(
+                                    slot.get("activity")
+                                    or slot.get("location")
+                                    or slot.get("title")
+                                    or slot.get("name")
+                                    or slot.get("place")
+                                    or ""
+                                )
                             )
                             description = slot.get("description", "")
                             transport = slot.get("transport", "")
@@ -5323,15 +5390,17 @@ def _json_timestamp_text(value: str) -> str:
     return aware.isoformat() if aware is not None else text
 
 
-def _json_trip_view(trip: dict) -> dict:
+def _json_trip_view(trip: dict, today: date | None = None) -> dict:
     """``trips --json`` 的行程视图：timestamp（含 conflicts 子项）归一。
 
     与 sessions --json 同口径：JSON 后端存 naive 本地时间、PG 存带偏移
     时间，原样输出会让脚本在迁移后端后解析失败 / 按字符串比较错序。
+    ``today`` 与 --status 过滤 / 文本输出的状态口径一致（--today 对齐
+    面板日期），缺省时按进程本地今天。
     """
     from utils.trip_conflicts import trip_state_label
 
-    view = {"state": trip_state_label(trip), **trip}
+    view = {"state": trip_state_label(trip, today), **trip}
     if "timestamp" in view:
         view["timestamp"] = _json_timestamp_text(
             str(view.get("timestamp") or "")
@@ -5339,7 +5408,7 @@ def _json_trip_view(trip: dict) -> dict:
     conflicts = view.get("conflicts")
     if isinstance(conflicts, list):
         view["conflicts"] = [
-            _json_trip_view(item) if isinstance(item, dict) else item
+            _json_trip_view(item, today) if isinstance(item, dict) else item
             for item in conflicts
         ]
     return view
@@ -7628,7 +7697,7 @@ def run_trips_list_standalone(
                         "query": query.strip(),
                         "status": status_label,
                         "count": len(views),
-                        "trips": [_json_trip_view(trip) for trip in views],
+                        "trips": [_json_trip_view(trip, today) for trip in views],
                     }
                 ),
                 ensure_ascii=False,
