@@ -449,8 +449,11 @@ let sessionsMoreInFlight = false;
 const SESSION_REFRESH_LIMIT_MAX = 1000;
 let statusRequestId = 0;
 // 健康检查也存在并发（启动 / 回合结束 / 页面重新可见）：只应用最新一次
-// 结果，切换用户后旧响应不能覆盖新用户的服务状态
+// 结果。/api/health 是进程级全局数据，不按用户区分，响应仍可写入
 let healthRequestId = 0;
+// 运行指标同样会被重复打开面板的结果重叠：只应用最新一次请求
+// （迟到的旧响应 / 失败不能覆盖或清空刚渲染的新指标）
+let metricsRequestId = 0;
 // 行程列表（展开全部 / 状态刷新时的二次请求）共用序号：只应用最新一次结果，
 // 防止切换用户后旧用户的数据被渲染（行内删除按当前用户执行，会误删同名 trip_id）
 let tripsRequestId = 0;
@@ -552,6 +555,15 @@ function capAtCodePointBoundary(text, max) {
     end -= 1;
   }
   return source.slice(0, end);
+}
+
+// 提问长度按码点计数（服务端同口径）。先做 O(1) 上界：UTF-16 长度超过
+// 两倍上限时码点数必然超限，无需把整段（重新生成时可能来自备份恢复的
+// 超大历史提问）展开成码点数组
+function exceedsChatMessageLimit(text) {
+  const source = String(text == null ? "" : text);
+  if (source.length > CHAT_MESSAGE_MAX * 2) return true;
+  return Array.from(source).length > CHAT_MESSAGE_MAX;
 }
 
 function clockNow() {
@@ -1066,8 +1078,12 @@ function messageHead(timestamp) {
 function copyAnswerLabel(markdown) {
   // 「复制」按钮多轮并存时读屏只听到一列同名按钮：名称带上回答摘要
   // （可见文本仍以「复制」开头，满足 SC 2.5.3）
+  // 摘要只需前 20 个可见字符：先按码点边界截出小前缀再正则 / 展开。
+  // 入参是未经 MAX_MARKDOWN_CHARS 截断的完整回答（备份恢复允许单条
+  // 接近 50MB），整段正则 + Array.from 会把渲染阶段的主线程冻结
+  const source = capAtCodePointBoundary(String(markdown || ""), 4000);
   const context = Array.from(
-    String(markdown || "")
+    source
       .replace(/[`*_#>]+/g, " ")
       .replace(/\s+/g, " ")
       .trim(),
@@ -1251,7 +1267,7 @@ function startEditUserNode(node, originalText) {
       input.focus();
       return;
     }
-    if ([...text].length > CHAT_MESSAGE_MAX) {
+    if (exceedsChatMessageLimit(text)) {
       // 先删上一轮再重发时超限必 422：删除成功、发送失败会让这一轮消失
       toast(`提问超过 ${CHAT_MESSAGE_MAX} 字，无法重新发送；请先精简后再试`);
       input.focus();
@@ -1270,7 +1286,11 @@ function startEditUserNode(node, originalText) {
     setBusy(true);
     let mismatch = false;
     try {
-      const assistants = els.messages.querySelectorAll(".msg.assistant");
+      // 持久错误块（.turn-error）没有对应的服务端回合，它的 turnId 是
+      // 失败请求的随机值：按它删除上一轮只会 mismatch，跳过取真正的末轮
+      const assistants = [...els.messages.querySelectorAll(".msg.assistant")].filter(
+        (item) => !(item.classList?.contains?.("turn-error")),
+      );
       const lastAssistant = assistants[assistants.length - 1];
       const turnId =
         (lastAssistant && lastAssistant.dataset && lastAssistant.dataset.turnId) ||
@@ -1435,7 +1455,9 @@ function renderAssistantNode(markdown, options = {}) {
       foot.appendChild(usage);
     }
   }
-  if (regenText) {
+  if (regenText && String(regenText).length <= MAX_MARKDOWN_CHARS) {
+    // 超过渲染上限的提问只显示截断串：重发时服务端必 422，且「重新生成」
+    // 入口与「编辑」同口径不提供必然失败的入口
     const regen = chipButton("refresh", "重新生成", () => regenerate(node, regenText));
     regen.dataset.action = "regen";
     foot.appendChild(regen);
@@ -1603,7 +1625,7 @@ async function regenerate(node, text) {
   // deleteLastTurn + node.remove 是破坏性的
   if (!confirmDiscardPendingEdit("重新生成")) return;
   trimRegenButtons();
-  if ([...text].length > CHAT_MESSAGE_MAX) {
+  if (exceedsChatMessageLimit(text)) {
     toast(`提问超过 ${CHAT_MESSAGE_MAX} 字，无法重新发送；请先精简后再试`);
     return;
   }
@@ -2178,6 +2200,9 @@ function resetTripForm() {
   state.tripEditingId = null;
   state.tripEditBaseline = null;
   els.tripForm.reset();
+  // form.reset 不发 input/change：字段级错误标记不会自己消失
+  clearFieldError(els.tripDestination);
+  clearFieldError(els.tripStart);
   els.tripEnd.dataset.hadInvalid = "";
   els.tripSubmit.textContent = "保存行程";
 }
@@ -2249,6 +2274,9 @@ function startEditTrip(trip) {
   els.tripStart.value = startDate || "";
   els.tripEnd.value = endDate || "";
   els.tripPurpose.value = trip.purpose || "";
+  // 程序化回填不发 input/change：上一次提交留下的字段错误必须显式清掉
+  clearFieldError(els.tripDestination);
+  clearFieldError(els.tripStart);
   // 回填后的快照：保存时只提交改动字段、跨行切换时判断是否真有草稿
   state.tripEditBaseline = {
     origin: els.tripOrigin.value,
@@ -3516,6 +3544,10 @@ function leaveArchivedViewForNewConversation() {
 async function loadSessions(query = state.searchQuery, options = {}) {
   const previousQuery = state.searchQuery;
   state.searchQuery = String(query || "").trim();
+  // 本次请求自身的过滤条件：失败回滚前确认它仍是当前状态，避免把
+  // 请求期间「新对话离开搜索视图」等有心清除又恢复回旧查询
+  const requestedQuery = state.searchQuery;
+  const requestedArchived = state.showArchived;
   const requestId = (sessionsRequestId += 1);
   state.sessionsLoading = true;
   // 重置（搜索 / 切换用户）取第一页；其它刷新（重命名 / 置顶 / 删除）
@@ -3604,7 +3636,19 @@ async function loadSessions(query = state.searchQuery, options = {}) {
   } catch (error) {
     if (requestId !== sessionsRequestId) return;
     state.sessionsLoading = false;
-    if (options.reset) {
+    // 非 reset 刷新（回合结束 / 重命名 / 置顶后）也可能带着与已渲染列表
+    // 不同的查询失败：此时同样要回滚到快照，否则搜索框与侧栏列表长期
+    // 分叉——列表是旧查询的快照、状态词是新词，「加载更多」被对齐检查
+    // 永久拦截、高亮也命中不了任何 snippet
+    const drifted =
+      state.sessionsLoadedQuery !== null &&
+      (state.searchQuery !== state.sessionsLoadedQuery ||
+        state.showArchived !== Boolean(state.sessionsLoadedArchived));
+    if (
+      (options.reset || drifted) &&
+      requestedQuery === state.searchQuery &&
+      requestedArchived === state.showArchived
+    ) {
       // 失败不能把查询词留成新词：列表与分页游标仍是旧查询的。回滚目标
       // 必须是「当前列表实际渲染的查询」（快照），而不是「上一次请求的
       // 查询词」——请求被后一次取代时 previousQuery 从未渲染过，状态与
@@ -4303,7 +4347,7 @@ async function sendMessage(text, options = {}) {
   // 程序化合并的草稿（停止 / 中断回填）可绕过 textarea 的 maxlength：
   // 超限时必须在清空输入、渲染、请求之前拦下，否则服务端 422 后原文
   // 只剩在必然失败的「重试」节点里
-  if ([...message].length > CHAT_MESSAGE_MAX) {
+  if (exceedsChatMessageLimit(message)) {
     toast(`提问超过 ${CHAT_MESSAGE_MAX} 字，无法发送；请精简后再试`);
     els.input.focus();
     return;
@@ -4512,7 +4556,23 @@ async function sendMessage(text, options = {}) {
       if (error.status !== 404) {
         turnCleared = true;
         mutate(() => {
-          if (turnUserNode) turnUserNode.remove();
+          let userNode = turnUserNode;
+          if (!userNode && options.echo === false) {
+            // 重新生成 / 重试不新建提问气泡，但本次请求必然未落库：
+            // 上一轮气泡（重新生成场景下服务端轮次已被删除）同样要移除，
+            // 否则它会留下没有回答的孤立提问，并被挂上必然 mismatch 的
+            // 「编辑」入口、或诱导用户回车重发产生第二条相同提问
+            const users = els.messages.querySelectorAll(".msg.user");
+            const candidate = users[users.length - 1] || null;
+            const bubble = candidate ? candidate.querySelector(".bubble") : null;
+            if (
+              bubble &&
+              bubble.textContent === capRenderText(message)
+            ) {
+              userNode = candidate;
+            }
+          }
+          if (userNode) userNode.remove();
           // 保留持久的错误块：toast 2 秒即消失，限流 / 校验原因需要可回看、
           // 可被 role=log 播报；下次发送或重建会话时清除
           assistant.root.classList.add("turn-error");
@@ -5145,8 +5205,12 @@ function formatUptime(seconds) {
 
 async function refreshMetrics() {
   if (!els.metricsStats) return;
+  // 面板反复打开 / 关闭会让多次请求重叠：只应用最新一次，迟到的旧响应
+  // 不能覆盖或清掉已经渲染的新指标（status / health / 知识库同口径）
+  const requestId = (metricsRequestId += 1);
   try {
     const data = await getJSON("/api/metrics");
+    if (requestId !== metricsRequestId) return;
     const requests = data.requests || {};
     const total = Number(requests.requests_total || 0);
     // 耗时磁贴以计时样本数为准：SSE 长连接只计入请求数、不进耗时统计，
@@ -5200,6 +5264,10 @@ async function refreshMetrics() {
       )} · 缓存会话 ${cached} 个 · 限流 ${rateBackend} · 请求指标按进程统计`;
     }
   } catch {
+    if (requestId !== metricsRequestId) return;
+    // 已有渲染结果时保留（瞬时失败不应把上一次有效指标清空）；只有从未
+    // 成功加载过才显示不可用，与数据概览 / 知识库的失败口径一致
+    if (els.metricsStats.firstElementChild) return;
     els.metricsStats.innerHTML = "";
     if (els.metricsNote) {
       els.metricsNote.hidden = false;
@@ -5297,14 +5365,17 @@ async function refreshStatus(options = {}) {
       if (!options.silentFailure) {
         toast("刷新数据概览失败，已保留上次结果");
       }
-      updateUserCard();
-      return;
+    } else {
+      state.status = null;
+      state.statusLoading = false;
+      // 首次加载失败在面板里只有一行静态文案：用 toast（role=status）
+      // 让读屏用户也能感知；静默刷新失败保持无声
+      if (!options.silentFailure) toast("数据概览加载失败");
     }
-    state.status = null;
-    state.statusLoading = false;
-    // 首次加载失败在面板里只有一行静态文案：用 toast（role=status）
-    // 让读屏用户也能感知；静默刷新失败保持无声
-    if (!options.silentFailure) toast("数据概览加载失败");
+    // 不能在这里 return：首次打开面板时 state.status 可能来自启动时的
+    // 后台刷新但面板从未渲染过（隐藏期间 renderOverview 提前返回），
+    // 提前 return 会让面板永久停在「加载中…」且没有重试入口。
+    // 落到下面用缓存数据渲染，面板才有内容
   }
   updateUserCard();
   // 记忆面板里正在编辑的偏好输入框会随 renderOverview 重建被销毁：
@@ -5323,6 +5394,48 @@ async function refreshStatus(options = {}) {
 function preferenceEditActive() {
   const input = document.querySelector(".pref-input");
   return Boolean(input && input.getClientRects().length > 0);
+}
+
+// 行程删除成功后同步本地数据源：收尾刷新失败会按「保留旧数据」策略
+// 重渲染，不同步就会把服务端已删除的行程画回来（与偏好 / 知识删除同口径）
+function forgetTripInLocalState(tripId) {
+  const id = String(tripId);
+  if (Array.isArray(state.tripsAll)) {
+    const before = state.tripsAll.length;
+    state.tripsAll = state.tripsAll.filter(
+      (item) => String(item && item.trip_id) !== id,
+    );
+    if (state.tripsAll.length < before) {
+      state.tripsAllTotal = Math.max(0, Number(state.tripsAllTotal || 0) - 1);
+    }
+  }
+  if (state.status && Array.isArray(state.status.trips)) {
+    state.status.trips = state.status.trips.filter(
+      (item) => String(item && item.trip_id) !== id,
+    );
+  }
+  // 总行程数与该行是否落在「最近 5 条」窗口无关：删除成功即减一
+  if (state.status && Number(state.status.trip_count || 0) > 0) {
+    state.status.trip_count = Math.max(0, Number(state.status.trip_count) - 1);
+  }
+  if (state.tripLatest && typeof state.tripLatest.delete === "function") {
+    state.tripLatest.delete(id);
+  }
+}
+
+function tripKnownLocally(tripId) {
+  const id = String(tripId);
+  if (
+    state.status &&
+    Array.isArray(state.status.trips) &&
+    state.status.trips.some((item) => String(item && item.trip_id) === id)
+  ) {
+    return true;
+  }
+  return (
+    Array.isArray(state.tripsAll) &&
+    state.tripsAll.some((item) => String(item && item.trip_id) === id)
+  );
 }
 
 function renderOverviewUnlessEditing() {
@@ -5613,6 +5726,7 @@ function renderOverview() {
             // 正在编辑的就是这条行程：先退出编辑态，否则「保存修改」
             // 永远 404 且表单没有取消入口
             if (state.tripEditingId === trip.trip_id) resetTripForm();
+            forgetTripInLocalState(trip.trip_id);
           }
           // 先移除本地行：随后刷新若失败（旧数据保留策略），不能留下
           // 一条删除按钮永久禁用的幽灵行程
@@ -5632,6 +5746,7 @@ function renderOverview() {
             if (state.userId === requestUserId) {
               toast("行程不存在，已刷新列表");
               if (state.tripEditingId === trip.trip_id) resetTripForm();
+              forgetTripInLocalState(trip.trip_id);
             }
             row.remove();
             await refreshStatus({ silentFailure: true });
@@ -5645,9 +5760,27 @@ function renderOverview() {
               );
             }
           } else {
-            if (state.userId === requestUserId) toast(error.message);
-            remove.disabled = false;
-            if (hadFocus) remove.focus();
+            const status = Number((error && error.status) || 0);
+            if (status >= 100 && status < 500) {
+              // 4xx（非 404）是确定失败：服务端未执行删除
+              if (state.userId === requestUserId) toast(error.message);
+              remove.disabled = false;
+              if (hadFocus) remove.focus();
+            } else if (state.userId === requestUserId) {
+              // 超时 / 断连 / 5xx：DELETE 可能已在服务端执行（PG 提交后
+              // 断连、网关应答丢失都会返回结果未知）。与删除会话 / 偏好 /
+              // 去重同口径：刷新对账，而不是让用户对着可能已删的行重试
+              toast(`删除结果未知：${error.message}（已刷新，请确认行程是否仍在）`);
+              await refreshStatus({ silentFailure: true });
+              if (tripKnownLocally(trip.trip_id)) {
+                remove.disabled = false;
+                if (hadFocus) remove.focus();
+              } else if (state.tripEditingId === trip.trip_id) {
+                resetTripForm();
+              }
+            } else {
+              remove.disabled = false;
+            }
           }
         }
       });
@@ -6113,6 +6246,7 @@ function resetPreferenceForm() {
   setPrefFormOpen(false);
   els.prefForm.reset();
   els.prefType.value = "home_location";
+  clearFieldError(els.prefValue);
   focusAfterFormHidden(els.prefForm, els.addPrefBtn);
 }
 
@@ -6379,6 +6513,12 @@ function startEditPreference(row, type, currentValue) {
   valueEl.replaceWith(input);
   input.focus();
   input.select();
+  // 关闭编辑器时同时清掉字段级错误：replaceWith 后错误节点仍是行内
+  // 兄弟节点，会留在已还原 / 已保存的行上（clear 只由 input/change 触发）
+  const closeEditor = () => {
+    clearFieldError(input);
+    if (input.isConnected) input.replaceWith(valueEl);
+  };
   let settled = false;
 
   const focusRowEdit = () => {
@@ -6402,7 +6542,7 @@ function startEditPreference(row, type, currentValue) {
   const cancel = () => {
     if (settled) return;
     settled = true;
-    if (input.isConnected) input.replaceWith(valueEl);
+    closeEditor();
     focusRowEdit();
     // 不在 blur（mousedown 阶段）里重建列表：那会把本次点击的目标节点
     // 换掉、吞掉 click。标记为过期，面板关闭时统一补一次刷新。
@@ -6420,7 +6560,7 @@ function startEditPreference(row, type, currentValue) {
       // <input> 赋值会做 HTML 值清洗、保存又 trim——继续 PUT 会把清洗后
       // 的派生值写回，未修改的偏好被静默改写
       settled = true;
-      if (input.isConnected) input.replaceWith(valueEl);
+      closeEditor();
       // 编辑期间被 refreshStatus 跳过的渲染不会自己补：未修改回车不发
       // 请求也不刷新，结束时按过期标记重建一次，否则本轮新增的偏好 /
       // 行程在面板上一直不可见
@@ -6483,7 +6623,7 @@ function startEditPreference(row, type, currentValue) {
           state.status.preferences[type] = value;
         }
       }
-      if (input.isConnected) input.replaceWith(valueEl);
+      closeEditor();
       // 静默：失败时「刷新数据概览失败」不能覆盖刚显示的保存成功提示
       await refreshStatus({ silentFailure: true });
       focusRowEdit();
@@ -6506,7 +6646,7 @@ function startEditPreference(row, type, currentValue) {
             state.status.preferences[type] = value;
           }
         }
-        if (input.isConnected) input.replaceWith(valueEl);
+        closeEditor();
         await refreshStatus({ silentFailure: true });
         focusRowEdit();
         return;
@@ -6625,10 +6765,11 @@ function setHealthState(className, text, title) {
 
 async function refreshHealth() {
   const requestId = (healthRequestId += 1);
-  const userId = state.userId;
   try {
     const data = await getJSON("/api/health", undefined, 30000);
-    if (requestId !== healthRequestId || userId !== state.userId) return;
+    // /api/health 是进程级全局数据（模型 / 存储 / 熔断器），不按用户区分：
+    // 切换用户不应丢弃一次仍然有效的响应，否则顶栏会长期停在「连接中」
+    if (requestId !== healthRequestId) return;
     state.health = data;
     const breaker = String(data.circuit_breaker || "closed");
     if (data.status === "degraded" || breaker === "open" || breaker === "half_open") {
@@ -6652,7 +6793,7 @@ async function refreshHealth() {
     }
     if (data.model) els.modelChip.textContent = data.model;
   } catch {
-    if (requestId !== healthRequestId || userId !== state.userId) return;
+    if (requestId !== healthRequestId) return;
     state.health = null;
     setHealthState("health err", "服务未连接", "无法连接后端服务");
   }
@@ -7732,7 +7873,20 @@ async function removeKnowledgeDocument(doc) {
       toast(`${error.message}（已刷新列表）`);
       refreshKnowledgeDocuments({ silentFailure: true });
     } else {
-      toast(error.message);
+      const status = Number((error && error.status) || 0);
+      // 超时 / 断连 / 网关 5xx：DELETE 可能已在服务端执行（整组删除尤其
+      // 不可回滚），不能当成确定失败——刷新列表对账，与删除会话 / 偏好 /
+      // 去重的「结果未知」口径一致；503（写锁 / 服务不可用）是明确拒绝
+      const unknownOutcome = !status || (status >= 500 && status !== 503);
+      if (unknownOutcome) {
+        toast(`${error.message}（删除结果未知：服务端可能已删除，已刷新列表）`);
+        await Promise.all([
+          refreshKnowledge(),
+          refreshKnowledgeDocuments({ silentFailure: true }),
+        ]);
+      } else {
+        toast(error.message);
+      }
     }
   } finally {
     state.kbDeleting.delete(docId);
@@ -7882,6 +8036,9 @@ async function startEditKnowledge(doc) {
       ? `正在编辑整份文档（${groupParts} 片），保存后整组替换`
       : "新增知识片段，例如：一线城市住宿标准为每晚 600 元";
   els.kbContent.value = content;
+  // 程序化回填不发 input/change：上一次空提交留下的错误标记不能挂在
+  // 已填好正文的字段上
+  clearFieldError(els.kbContent);
   // textarea 赋值会把 CRLF 归一为 LF：基线记录归一后的实际值，
   // 否则含 \r\n 的片段每次点同一行「编辑」都会误弹覆盖确认
   state.kbEditBaseline = els.kbContent.value;
@@ -7916,6 +8073,7 @@ function resetKnowledgeForm({ clear = true } = {}) {
     els.kbContent.value = "";
     els.kbCategory.value = "";
   }
+  clearFieldError(els.kbContent);
 }
 
 function kbFormDirty() {

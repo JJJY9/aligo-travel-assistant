@@ -2035,6 +2035,92 @@ def test_knowledge_refresh_race_and_busy_chip():
     print("✓ 知识库 chip / 分类刷新竞态守卫")
 
 
+_R60_CACHE = None
+
+
+def _r60() -> dict:
+    """第 60 轮逻辑复审场景只跑一次 node（多组断言共用）。"""
+    global _R60_CACHE
+    if _R60_CACHE is None:
+        _R60_CACHE = _run_harness("webappjsLogicR60")
+    return _R60_CACHE
+
+
+def test_copy_label_and_regenerate_prefix_limits():
+    """超长回答 / 提问只处理前缀：读屏标签与重新生成不对全文做展开。"""
+    data = _r60()
+    copy = data["copy"]
+    assert copy["normal"] == "复制回答：北京 出差计划", copy["normal"]
+    assert copy["label"] == "复制回答：" + "a" * 20, copy["label"]
+    # 前 4000 字符都是空白：截断后摘要为空，证明没有扫描整段 5000+ 文本
+    assert copy["whitespace"] == "复制回答", copy["whitespace"]
+    assert copy["elapsed"] < 3000, copy["elapsed"]
+    regen = data["regenerate"]
+    assert any("无法重新发送" in item for item in regen["toasts"]), regen["toasts"]
+    assert regen["chip"]["long"] is False, "超长提问不应渲染注定 422 的重新生成入口"
+    assert regen["chip"]["short"] is True, regen["chip"]
+    print("✓ 复制标签 / 重新生成只处理前缀")
+
+
+def test_echo_false_http_error_removes_previous_user_bubble():
+    """重新生成 / 重试收到 HTTP 错误：上一轮提问气泡不留下孤立行。"""
+    data = _r60()["echoFalseHttpError"]
+    assert data["removed"] is True, "echo:false 失败后旧提问气泡必须一并移除"
+    assert data["draft"] == "你好", data["draft"]
+    assert any("请求过于频繁" in item for item in data["toasts"]), data["toasts"]
+    print("✓ echo:false HTTP 错误的孤立提问清理")
+
+
+def test_metrics_late_response_and_failure_do_not_override():
+    """refreshMetrics 只应用最新请求：迟到成功 / 迟到失败都不覆盖已渲染指标。"""
+    metrics = _r60()["metrics"]
+    assert metrics["afterLate"]["values"][0] == "20", metrics["afterLate"]
+    assert "缓存会话 2 个" in metrics["afterLate"]["note"], metrics["afterLate"]
+    assert metrics["afterLateFailure"]["values"][-5] == "30", metrics["afterLateFailure"]
+    assert "缓存会话 3 个" in metrics["afterLateFailure"]["note"], metrics["afterLateFailure"]
+    assert "无法获取运行指标" not in metrics["afterLateFailure"]["note"]
+    print("✓ 运行指标并发守卫（迟到响应 / 迟到失败）")
+
+
+def test_health_response_survives_user_switch():
+    """/api/health 是全局数据：切换用户后迟到响应仍要应用。"""
+    health = _r60()["health"]
+    assert health["hasHealth"] is True, health
+    assert health["text"] == "在线", health
+    print("✓ 全局健康响应在切号后仍然生效")
+
+
+def test_status_cached_failure_renders_overview():
+    """首次打开面板刷新失败：用缓存渲染，不停在「加载中」。"""
+    data = _r60()["statusCachedFailure"]
+    assert data["renders"] >= 1, data
+    assert any("已保留上次结果" in item for item in data["toasts"]), data["toasts"]
+    print("✓ 数据概览失败回退到缓存渲染")
+
+
+def test_kb_delete_unknown_outcome_refreshes():
+    """知识片段删除结果未知（无状态码）：刷新列表对账。"""
+    data = _r60()["kbDeleteUnknown"]
+    assert any("删除结果未知" in item for item in data["toasts"]), data["toasts"]
+    assert data["queued"] >= 2, "结果未知后应同时刷新 chip 与片段列表"
+    print("✓ 知识删除结果未知时刷新对账")
+
+
+def test_sessions_non_reset_failure_rolls_back_query():
+    """非 reset 刷新失败按已渲染快照回滚；本地清除不被回滚。"""
+    data = _r60()["sessionsRollback"]
+    assert data["drifted"] == "old", data
+    assert data["cleared"] == "", data
+    print("✓ 会话列表查询词快照回滚")
+
+
+def test_trip_form_reset_clears_field_errors():
+    """form.reset 程序化清空后，字段错误标记必须显式清除。"""
+    cleared = _r60()["fieldErrors"]
+    assert "destination" in cleared and "start" in cleared, cleared
+    print("✓ 行程表单重置清除字段错误")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -2165,4 +2251,12 @@ if __name__ == "__main__":
     test_kb_save_keeps_legacy_edit_disabled()
     test_leave_filtered_view_on_first_send()
     test_knowledge_refresh_race_and_busy_chip()
+    test_copy_label_and_regenerate_prefix_limits()
+    test_echo_false_http_error_removes_previous_user_bubble()
+    test_metrics_late_response_and_failure_do_not_override()
+    test_health_response_survives_user_switch()
+    test_status_cached_failure_renders_overview()
+    test_kb_delete_unknown_outcome_refreshes()
+    test_sessions_non_reset_failure_rolls_back_query()
+    test_trip_form_reset_clears_field_errors()
     print("\n全部通过")
