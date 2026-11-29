@@ -360,8 +360,11 @@ def test_preferences_table_keeps_zero_and_lists():
     instance.memory_manager = _Memory()
     instance.show_preferences()
     output = instance._buffer.getvalue()
-    assert "budget_level" in output and "0" in output, "0 是合法偏好值"
-    assert "seat_preference" in output, "False 是合法偏好值"
+    assert "预算等级" in output and "0" in output, "0 是合法偏好值"
+    assert "座位偏好" in output and "否" in output, "False 渲染为「否」"
+    assert "seat_preference" not in output and "False" not in output, (
+        "REPL 与一次性 preferences 同口径：中文类型名、布尔是 / 否"
+    )
     assert "汉庭" in output and "['汉庭']" not in output, "列表值按「、」拼接"
     print("✓ preferences 命令保留 0/False 并拼接列表")
 

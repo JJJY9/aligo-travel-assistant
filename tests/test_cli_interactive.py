@@ -1058,6 +1058,24 @@ def test_process_query_unparsable_intention_returns():
     print("✓ 意图解析失败友好提示且不编排")
 
 
+def test_process_query_unparsable_orchestration_not_persisted():
+    """编排结果不是 JSON：置失败标志、不落库，管道模式退出码非 0。"""
+    agent, events = _make_cli_stub()
+
+    class _BadOrchestrator:
+        async def reply(self, intention, on_event=None):
+            return _TextMessage("这不是 JSON")
+
+    agent.orchestrator = _BadOrchestrator()
+    agent._user_id_from_stdin = True
+    agent._command_failed = False
+    asyncio.run(agent.process_query("帮我查天气"))
+    assert events["persisted"] == [], "内部错误对象不能当助手回答落库"
+    assert agent._command_failed is True
+    assert agent._pipeline_exit_code() == 1
+    print("✓ 编排结果解析失败不落库且退出码非 0")
+
+
 def test_process_query_memory_failure_not_counted_by_breaker():
     """记忆写盘失败不计入熔断器（与 ConversationRuntime 一致）。"""
     from utils.circuit_breaker import CircuitBreaker
@@ -1332,7 +1350,49 @@ def test_prompt_oserror_exits_instead_of_hot_loop(monkeypatch):
     asyncio.run(agent.run())
     assert calls["n"] == 1, "读失败必须退出而不是无退避热循环"
     assert "无法读取输入" in buffer.getvalue()
+    assert agent._command_failed is True, (
+        "命令流被截断：管道模式不能以 0 退出"
+    )
     print("✓ stdin OSError 干净退出（不热循环）")
+
+
+def test_history_prefers_recent_by_date_and_renders_null_fields():
+    """历史行程按出发日期取最近 10 条新→旧；PG NULL 字段不显示字面量 None。"""
+    import types
+
+    agent = cli.AligoCLI()
+    buffer = io.StringIO()
+    agent.console = Console(file=buffer, force_terminal=False, width=200)
+    newest = {
+        "trip_id": "t2",
+        "origin": "北京",
+        "destination": "上海",
+        "start_date": "2026-10-15",
+        "purpose": None,
+    }
+    older = {
+        "trip_id": "t1",
+        "origin": "北京",
+        "destination": "广州",
+        "start_date": "2018-05-01",
+        "purpose": "出差",
+    }
+    calls = []
+
+    def by_date(limit):
+        calls.append(limit)
+        return [older, newest]
+
+    agent.memory_manager = types.SimpleNamespace(
+        reload_long_term=lambda: None,
+        long_term=types.SimpleNamespace(get_recent_trips_by_date=by_date),
+    )
+    agent.show_history()
+    text = buffer.getvalue()
+    assert calls == [10], "优先按出发日期取最近窗口"
+    assert "None" not in text, "NULL 字段按占位符展示"
+    assert text.index("2026-10-15") < text.index("2018-05-01"), "新→旧"
+    print("✓ 历史行程按日期取数并处理 NULL 字段")
 
 
 def test_cli_module_imports_without_runtime_deps():
@@ -1856,6 +1916,7 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_history_table_strips_terminal_controls()
+    test_history_prefers_recent_by_date_and_renders_null_fields()
     _mp = pytest.MonkeyPatch()
     try:
         test_main_keyboard_interrupt_exits_130(_mp)
@@ -1877,6 +1938,7 @@ if __name__ == "__main__":
     test_process_query_strips_assistant_turn_meta()
     test_process_query_open_breaker_returns_quickly()
     test_process_query_unparsable_intention_returns()
+    test_process_query_unparsable_orchestration_not_persisted()
     _mp = pytest.MonkeyPatch()
     try:
         test_prompt_oserror_exits_instead_of_hot_loop(_mp)

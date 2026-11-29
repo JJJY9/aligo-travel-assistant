@@ -969,6 +969,26 @@ def test_preferences_list_hides_unmanageable_keys(monkeypatch):
     print("✓ pref-list 按可见口径隐藏不可寻址键")
 
 
+def test_preferences_text_dict_and_nan_render_json(monkeypatch):
+    """顶层对象偏好按 JSON 展示、NaN 不显示 nan / None（与 --json 同口径）。"""
+    store = _FakeStore(
+        {"seat_preference": {"row": 12}, "budget_level": float("nan")}
+    )
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *a, **k: store
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_preferences_list_standalone("u1")
+    text = out.getvalue()
+    assert code == 0
+    assert '{"row": 12}' in text and "'row'" not in text, (
+        "对象按 JSON 展示（Python repr 无法回填 --json-value）"
+    )
+    assert "nan" not in text.lower() and "None" not in text
+    print("✓ 对象偏好按 JSON 展示、NaN 显示占位符")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -986,6 +1006,7 @@ if __name__ == "__main__":
         pass
     for case in (
         test_preferences_list_output,
+        test_preferences_text_dict_and_nan_render_json,
         test_preferences_list_empty,
         test_preferences_list_read_failure,
         test_preferences_list_open_failure,

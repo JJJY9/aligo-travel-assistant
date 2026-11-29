@@ -150,7 +150,17 @@ def test_main_dispatch_usage(monkeypatch):
     with contextlib.redirect_stdout(io.StringIO()), pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
-    print("✓ 缺少城市 → 退出码 2")
+    # 显式空 / 纯空白城市（脚本变量未设置）同样是用法错误（2），
+    # 不能落到运行期报「城市不能为空」exit 1
+    for city in ("", "   "):
+        monkeypatch.setattr(sys, "argv", ["cli.py", "weather", city, "--json"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2, city
+        payload = json.loads(out.getvalue())
+        assert payload["ok"] is False and "用法" in payload["error"], city
+    print("✓ 缺少 / 空城市 → 退出码 2")
 
 
 if __name__ == "__main__":

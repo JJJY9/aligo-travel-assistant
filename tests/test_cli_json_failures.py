@@ -77,6 +77,9 @@ def test_dispatch_usage_errors_honor_json():
         ["cli.py", "session-show", "u1", "--json"],
         ["cli.py", "kb-import", "b.json", "extra", "--json"],
         ["cli.py", "kb-dedupe", "--bogus", "--json"],
+        # 未知子命令同样遵守 --json 契约（探测 / 包装脚本按 JSON 解析）
+        ["cli.py", "frobnicate", "--json"],
+        ["cli.py", "--json", "frobnicate"],
     ]
     for argv in cases:
         mp = pytest.MonkeyPatch()
@@ -89,10 +92,10 @@ def test_dispatch_usage_errors_honor_json():
             mp.undo()
         assert exc.value.code == 2, argv
         payload = json.loads(out.getvalue())
-        assert payload["ok"] is False and "用法" in payload["error"], (
-            argv,
-            out.getvalue(),
-        )
+        assert payload["ok"] is False, (argv, out.getvalue())
+        assert (
+            "用法" in payload["error"] or "未知命令" in payload["error"]
+        ), (argv, out.getvalue())
     print("✓ dispatch 参数错误遵守 --json 契约")
 
 

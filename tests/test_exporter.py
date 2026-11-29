@@ -422,6 +422,21 @@ def test_write_export_files_matches_export_files_bytes():
     print("✓ 预清洗字节写盘与 export_files 产物一致")
 
 
+def test_export_files_cleans_orphan_crash_temp(tmp_path):
+    """导出目录里上次硬崩溃的一次性目标名临时文件（含用户数据）会被清扫。"""
+    import utils.atomic_write as aw
+
+    old_target = tmp_path / "alice_20260101T000000.00000.json"
+    orphan = tmp_path / f"{aw._temp_prefix(old_target)}crash01.tmp"
+    orphan.write_text("chat history", encoding="utf-8")
+    os.utime(orphan, (1_000_000.0, 1_000_000.0))
+
+    export_files(_base_data(), tmp_path)
+
+    assert not orphan.exists(), "一次性目标名的崩溃残留不会命中同前缀清理"
+    assert any(path.suffix == ".json" for path in tmp_path.iterdir())
+
+
 def test_claim_failure_leaves_no_placeholder(monkeypatch, tmp_path):
     """md 占名失败（ENOSPC 等）不能在正式备份名下留 0 字节 json 占位。"""
     import utils.exporter as exporter
@@ -524,6 +539,11 @@ if __name__ == "__main__":
     test_markdown_chat_body_escapes_html_and_backslash_cells()
     import shutil
 
+    _tmp_orphan = Path(tempfile.mkdtemp())
+    try:
+        test_export_files_cleans_orphan_crash_temp(_tmp_orphan)
+    finally:
+        shutil.rmtree(_tmp_orphan, ignore_errors=True)
     _tmp = Path(tempfile.mkdtemp())
     try:
         _mp = pytest.MonkeyPatch()

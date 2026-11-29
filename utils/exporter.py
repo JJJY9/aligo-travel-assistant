@@ -10,7 +10,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from utils.atomic_write import write_bytes_atomic, write_text_atomic
+from utils.atomic_write import (
+    cleanup_orphan_temp_files,
+    write_bytes_atomic,
+    write_text_atomic,
+)
 from utils.console import strip_terminal_controls
 from utils.json_safe import sanitize_json
 from utils.session_markdown import sanitize_body
@@ -326,6 +330,10 @@ def write_export_files(
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # 导出目标名带时间戳、每次不同：原子写的「同前缀清理」命中不到上次
+    # 硬崩溃（SIGKILL / 断电）留下的 .tmp-<哈希>.<随机>.tmp（含完整
+    # 用户数据），这里按本模块临时名形状清扫过期残留
+    cleanup_orphan_temp_files(out)
     if stem is None:
         json_path, md_path = _claim_export_paths(out, _export_stem(cleaned))
         try:

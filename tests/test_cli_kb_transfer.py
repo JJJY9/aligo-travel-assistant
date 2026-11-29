@@ -142,11 +142,20 @@ def test_kb_export_dispatch_strict(monkeypatch):
         ["cli.py", "kb-export", "a.json", "--stdout"],
     ):
         monkeypatch.setattr(sys, "argv", argv)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), pytest.raises(SystemExit) as exc:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            pytest.raises(SystemExit) as exc,
+        ):
             cli.main()
         assert exc.value.code == 2, argv
-        assert "用法：python cli.py kb-export" in out.getvalue()
+        if "--stdout" in argv:
+            # --stdout 是数据通道：用法错误不能写进重定向产物
+            assert out.getvalue() == "", argv
+            assert "用法：python cli.py kb-export" in err.getvalue()
+        else:
+            assert "用法：python cli.py kb-export" in out.getvalue()
     print("✓ kb-export 严格参数解析（含 --stdout 互斥）")
 
 
@@ -240,16 +249,17 @@ def test_export_to_stdout_writes_no_file(monkeypatch):
 
 
 def test_export_to_stdout_failure_is_json(monkeypatch):
-    """--stdout 失败时也输出 JSON，管道下游不会拿到人类可读文本。"""
+    """--stdout 失败：stdout 保持为空，结构化错误走 stderr，不污染重定向产物。"""
     monkeypatch.setattr(
         knowledge_stats,
         "knowledge_status",
         lambda: _status(False, "知识库未初始化"),
     )
-    code, out = _capture(
-        cli.run_knowledge_export_standalone, None, to_stdout=True
-    )
-    payload = json.loads(out)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.run_knowledge_export_standalone(None, to_stdout=True)
+    assert out.getvalue() == ""
+    payload = json.loads(err.getvalue())
     assert code == 1 and payload["ok"] is False
     assert "不可用" in payload["error"]
 
@@ -259,12 +269,13 @@ def test_export_to_stdout_failure_is_json(monkeypatch):
         raise RuntimeError("Milvus 故障")
 
     monkeypatch.setattr(knowledge_admin, "export_documents", boom)
-    code, out = _capture(
-        cli.run_knowledge_export_standalone, None, to_stdout=True
-    )
-    payload = json.loads(out)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.run_knowledge_export_standalone(None, to_stdout=True)
+    assert out.getvalue() == ""
+    payload = json.loads(err.getvalue())
     assert code == 1 and "Milvus" in payload["error"]
-    print("✓ kb-export --stdout 失败输出 JSON")
+    print("✓ kb-export --stdout 失败输出 JSON 到 stderr")
 
 
 def test_import_rejects_non_utf8_file(monkeypatch):

@@ -177,6 +177,28 @@ def test_cleanup_stale_temp_files_cleans_hashed_prefix(tmp_path):
     assert other.exists(), "不同目标前缀的临时文件不能删"
 
 
+def test_cleanup_orphan_temp_files_scans_one_shot_targets(tmp_path):
+    """一次性目标名（时间戳导出）的崩溃残留：按本模块临时名形状清扫。"""
+    import utils.atomic_write as aw
+
+    old_target = tmp_path / "alice_20260101T000000.00000.json"
+    orphan = tmp_path / f"{aw._temp_prefix(old_target)}abcdefgh.tmp"
+    orphan.write_text("crashed export", encoding="utf-8")
+    os.utime(orphan, (1_000_000.0, 1_000_000.0))
+    fresh = tmp_path / f"{aw._temp_prefix(tmp_path / 'b.json')}fresh123.tmp"
+    fresh.write_text("active", encoding="utf-8")
+    foreign = tmp_path / ".tmp-deadbeef.tmp"  # 不匹配本模块完整名字形状
+    foreign.write_text("other program", encoding="utf-8")
+    os.utime(foreign, (1_000_000.0, 1_000_000.0))
+
+    removed = aw.cleanup_orphan_temp_files(tmp_path)
+
+    assert removed == 1
+    assert not orphan.exists(), "一次性目标名的过期残留应被清扫"
+    assert fresh.exists(), "新鲜临时文件可能是活跃写者，不能删"
+    assert foreign.exists(), "非本模块形状的文件不能删"
+
+
 def test_temp_prefix_length_is_independent_of_target_name(tmp_path):
     """临时前缀用哈希：超长目标名不会把临时文件名推过 NAME_MAX。"""
     import utils.atomic_write as aw

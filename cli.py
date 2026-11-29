@@ -348,8 +348,39 @@ def _pref_display_item(item: Any) -> str:
     与 Web 的 ``JSON.stringify`` 口径不同，复制回面板时还得手改引号。
     """
     if isinstance(item, (dict, list, tuple)):
-        return json.dumps(item, ensure_ascii=False)
+        from utils.json_safe import sanitize_json
+
+        safe = sanitize_json(item)
+        return json.dumps(
+            item if safe is None else safe, ensure_ascii=False
+        )
+    if isinstance(item, float) and not math.isfinite(item):
+        # NaN / Infinity 不是 JSON 字面量：文本侧与 --json（sanitize 后为
+        # null）同口径显示占位符，避免复制回 --json-value 解析失败
+        return "—"
     return str(item)
+
+
+def _preference_value_text(value: Any) -> str:
+    """单个偏好值的展示文本（REPL 表格与一次性 preferences 共用口径）：
+
+    中文类型名之外的取值规则——列表逐项剔除空项，布尔显示是 / 否，
+    对象按 JSON，空值显示占位符。
+    """
+    if isinstance(value, list):
+        return (
+            "、".join(
+                _pref_display_item(item)
+                for item in value
+                if not is_blank_pref_item(item)
+            )
+            or "—"
+        )
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    return _pref_display_item(value)
 
 
 class AligoCLI:
@@ -583,8 +614,11 @@ class AligoCLI:
             try:
                 self.model = create_chat_model(timeout=timeout_sec)
             except Exception as exc:  # noqa: BLE001 - 配置/网络问题给出清晰提示
+                # 异常文本可能回显上游 URL / 配置内容：先剥控制字符并转义
+                # rich 标记，`[/...]` 之类的文本否则会让 print 抛 MarkupError，
+                # 启动以原始 traceback 结束而不是这条清晰提示
                 self.console.print(
-                    f"[bold red]❌ 模型初始化失败：{exc}[/bold red]"
+                    f"[bold red]❌ 模型初始化失败：{_terminal_safe(exc)}[/bold red]"
                 )
                 raise SystemExit(1) from None
 
@@ -852,7 +886,14 @@ class AligoCLI:
             try:
                 result_data = json.loads(orchestration_result.content)
             except json.JSONDecodeError:
-                result_data = {"error": "解析结果失败"}
+                # 与意图解析失败 / 非对象结果 / Web ConversationRuntime 同
+                # 口径：没有有效回答的回合不能把内部错误对象当助手回答
+                # 落入长期记忆，管道模式也不能以 0 退出
+                self._command_failed = True
+                self.console.print(
+                    "❌ 编排结果解析失败，请重试", style="bold red"
+                )
+                return
             # 同上：先转义孤立代理项，再做显示与落库
             result_data = sanitize_json(result_data)
             if not isinstance(result_data, dict):
@@ -1879,16 +1920,45 @@ class AligoCLI:
         self.console.print()
 
     def show_history(self):
-        """显示历史行程"""
+        """显示历史行程（最近 10 条，按出发日期新→旧）"""
         if not self._reload_long_term_checked():
             return
-        history = self.memory_manager.long_term.get_trip_history(10)
+        long_term = self.memory_manager.long_term
+        # 存储按插入序保存，备份恢复会把旧行程追加到表尾：按插入序截尾
+        # 展示的会是旧行程、真实近期行程被挤出窗口（/api/status 与跨会话
+        # 摘要同款修复）。优先走按出发日期取数的存储方法；测试替身没有
+        # 该方法时退回全量取数再按日期排序
+        by_date = getattr(long_term, "get_recent_trips_by_date", None)
+        if callable(by_date):
+            history = by_date(10)
+        elif _trip_sort_key is not None:
+            try:
+                everything = long_term.get_trip_history(limit=None)
+            except TypeError:
+                # 测试替身可能只实现单参形态（get_trip_history(n)）
+                everything = long_term.get_trip_history(10)
+            history = sorted(
+                (
+                    trip
+                    for trip in everything
+                    if isinstance(trip, dict)
+                ),
+                key=_trip_sort_key,
+            )[-10:]
+        else:
+            history = long_term.get_trip_history(10)
+        if _trip_sort_key is not None:
+            history = sorted(history, key=_trip_sort_key, reverse=True)
 
         if not history:
             self.console.print("暂无历史行程", style="yellow")
             return
 
-        table = Table(title="历史行程", show_header=True, header_style="bold magenta")
+        table = Table(
+            title="历史行程（最近 10 条，最近在前）",
+            show_header=True,
+            header_style="bold magenta",
+        )
         table.add_column("ID", style="cyan")
         table.add_column("出发地", style="white")
         table.add_column("目的地", style="white")
@@ -1898,13 +1968,14 @@ class AligoCLI:
         for trip in history:
             # Table 单元格按 markup 解析：存储内容里的 ESC 序列（OSC 52 /
             # OSC 8）必须剥掉，`[/x]` 之类的文本还必须转义——否则 Rich 抛
-            # MarkupError 崩溃或渲染出伪造链接
+            # MarkupError 崩溃或渲染出伪造链接。PostgreSQL 存量行未写的
+            # 字段是 NULL（键存在、值为 None），需与 trips 列表同口径兜底
             table.add_row(
                 _table_cell(trip.get("trip_id", "")),
-                _table_cell(trip.get("origin", "")),
-                _table_cell(trip.get("destination", "")),
-                _table_cell(trip.get("start_date", "")),
-                _table_cell(trip.get("purpose", "")),
+                _table_cell(trip.get("origin") or "—"),
+                _table_cell(trip.get("destination") or "—"),
+                _table_cell(trip.get("start_date") or "—"),
+                _table_cell(trip.get("purpose") or "出行"),
             )
 
         self.console.print(table)
@@ -1913,6 +1984,8 @@ class AligoCLI:
         """显示用户偏好"""
         if not self._reload_long_term_checked():
             return
+        from utils.result_formatter import preference_label
+
         prefs = self.memory_manager.long_term.get_preference()
 
         table = Table(title="用户偏好", show_header=True, header_style="bold magenta")
@@ -1922,10 +1995,11 @@ class AligoCLI:
         for key, value in visible_preferences(prefs).items():
             # 0 / False 是合法偏好值（预算为 0、不要靠窗）：真值判断会把
             # 整行藏掉，与 standalone preferences 和 Web 面板不一致；
-            # PG 存量不可寻址脏键同样不渲染（与面板同一可见口径）
+            # 类型名与取值渲染也复用一次性命令的口径（中文标签、是 / 否），
+            # 同一命令两个入口不能给出不同格式
             table.add_row(
-                _table_cell(key),
-                _table_cell(self._format_result_value(value)),
+                _table_cell(preference_label(key)),
+                _table_cell(_preference_value_text(value)),
             )
 
         self.console.print(table)
@@ -2170,7 +2244,9 @@ class AligoCLI:
                             interrupt["at_prompt"] = False
                     except (RuntimeError, ValueError, OSError) as exc:
                         # stdin 读取失败（控制台句柄失效 / pty 断开）不能
-                        # 立即重试：无退避会刷屏并打满 CPU，永远到不了 EOF
+                        # 立即重试：无退避会刷屏并打满 CPU，永远到不了 EOF。
+                        # 管道模式下命令流被截断，退出码不能仍报成功
+                        self._command_failed = True
                         self.console.print(
                             f"\n无法读取输入（{_markup_safe(str(exc))}），已退出",
                             style="dim",
@@ -3312,14 +3388,17 @@ def run_knowledge_export_standalone(
     from utils.knowledge_stats import knowledge_status
 
     def _fail(message: str) -> int:
-        # --stdout 是机器可读通道：失败也用 JSON，避免下游拿到非 JSON 文本
+        # --stdout 是数据通道：失败提示一律走 stderr，stdout 留空，避免
+        # `kb-export --stdout > kb.json` 的产物变成错误对象被下游误当
+        # 导出结果（与其它导出命令及 README 的 --stdout 契约一致）
         if to_stdout:
-            _print_stdout(
+            print(
                 json.dumps(
                     {"ok": False, "error": message},
                     ensure_ascii=False,
                     indent=2,
-                )
+                ),
+                file=sys.stderr,
             )
         else:
             print(_plain_safe(message))
@@ -3599,11 +3678,15 @@ def run_knowledge_list_standalone(
             )
         )
         return 0
-    suffix = f"（关键词：{query}）" if query else ""
+    suffix = (
+        f"（关键词：{_single_line_safe(query)}）" if query else ""
+    )
     print(f"共 {total} 条{suffix}，显示前 {len(items)} 条（按 id 倒序）")
     for item in items:
         meta = item.get("metadata") or {}
-        category = _plain_safe(
+        # 分类 / 标题来自知识元数据（备份导入可携带换行）：单行化，
+        # 否则换行会把一条列表行拆成两条、伪造出条目
+        category = _single_line_safe(
             meta.get("category") or meta.get("title") or ""
         )
         preview = _plain_safe(
@@ -3680,8 +3763,11 @@ def run_knowledge_categories_standalone(as_json: bool = False) -> int:
         return 0
     print(f"知识分类：{len(categories)} 个分类，共 {total} 片")
     for item in categories:
-        # 分类名来自知识正文 / 元数据：ESC / OSC 序列不能直达终端
-        print(f"  · {_plain_safe(item['category'])}  {item['count']} 片")
+        # 分类名来自知识正文 / 元数据：ESC / OSC 序列不能直达终端，
+        # 换行还会把一条分类行拆成两条
+        print(
+            f"  · {_single_line_safe(item['category'])}  {item['count']} 片"
+        )
     return 0
 
 
@@ -3735,15 +3821,16 @@ def run_knowledge_search_standalone(
         )
         return 0
     if not results:
-        print(f"没有与「{_plain_safe(query)}」相关的内容")
+        print(f"没有与「{_single_line_safe(query)}」相关的内容")
         return 0
     print(
-        f"语义检索「{_plain_safe(query)}」：{len(results)} 条结果"
+        f"语义检索「{_single_line_safe(query)}」：{len(results)} 条结果"
         "（按相似度排序）"
     )
     for item in results:
         metadata = item.get("metadata") or {}
-        category = _plain_safe(
+        # 与 kb-list 同口径：元数据里的换行会把结果行拆开
+        category = _single_line_safe(
             metadata.get("category") or metadata.get("title") or ""
         )
         preview = _plain_safe(
@@ -3825,7 +3912,7 @@ def run_knowledge_show_standalone(doc_id: int, as_json: bool = False) -> int:
             label = f"分片 {part_no}/{parts}" if part_no else f"分片（共 {parts} 片）"
             meta.append(f"{label}（旧数据无 group，无法拼接整篇）")
     if group:
-        meta.append(f"group {_plain_safe(group)}")
+        meta.append(f"group {_single_line_safe(group)}")
     meta.append(f"{size} 字")
     print(" · ".join(meta))
     print()
@@ -4265,6 +4352,7 @@ def run_user_import_standalone(
     from utils.user_import import (
         _store_export_snapshot,
         drop_sessions,
+        knowledge_only_limit_hint,
         sections_limit_problem,
     )
 
@@ -4357,6 +4445,11 @@ def run_user_import_standalone(
                     knowledge_unverified=knowledge_unverified,
                 )
                 if merged_problem:
+                    hint = knowledge_only_limit_hint(
+                        store, sections, existing=snapshot
+                    )
+                    if hint:
+                        return _fail(f"恢复中止：{merged_problem}{hint}")
                     return _fail(
                         f"恢复中止：{merged_problem}"
                         "（恢复后账号导出的备份将超过导入上限，"
@@ -5561,7 +5654,7 @@ def run_sessions_list_standalone(
         # 与 Web 侧栏一致：置顶会话排在前面
         visible.sort(key=lambda item: not item["pinned"])
 
-    keyword = f"（关键词：{query.strip()}）" if needle else ""
+    keyword = f"（关键词：{_single_line_safe(needle)}）" if needle else ""
     if as_json:
         print(
             json.dumps(
@@ -5632,9 +5725,12 @@ def run_sessions_list_standalone(
         title = _truncate_display(_single_line_safe(item["title"]), 30)
         session_cell = _single_line_safe(item["session_id"])
         # 中文 / emoji 每个占 2 列：按码点补空格会让消息数、时间列随
-        # 标题语种漂移（默认中文提问派生的标题即触发）
+        # 标题语种漂移（默认中文提问派生的标题即触发）。状态列同样要
+        # 定宽：置顶 / 归档（4 显示列）与「—」（1 列）混排时整行后续
+        # 列会左移 3 列
+        status_cell = _pad_display(f"[{status}]", 6)
         print(
-            f"  [{status}] {_pad_display(session_cell, session_width)}"
+            f"  {status_cell} {_pad_display(session_cell, session_width)}"
             f" {_pad_display(title, 32)}"
             f" {item['messages']:>3} 条  {updated}"
         )
@@ -6056,8 +6152,14 @@ def run_session_show_standalone(
 
     if not _valid_web_id(user_id):
         return _fail("用户 ID 只能包含中文、字母、数字、下划线和短横线")
-    if not _valid_session_id(session_id):
-        return _fail("会话 ID 只能包含中文、字母、数字、下划线和短横线")
+    if not _deletable_session_id(session_id):
+        # 与 session-delete 同口径放宽：README 承诺可按完整 ID 打捞端点
+        # 不可寻址的会话（含空格 / 超长 / 上标类字符），只读路径必须
+        # 同样可达，否则旧备份脏会话「可删不可看」。读取经存储层精确
+        # 相等匹配，不会误读其它会话
+        return _fail(
+            "会话 ID 不能为空、不能以短横线开头，长度不超过 512 且不含控制字符"
+        )
 
     try:
         store = _open_cli_store(user_id)
@@ -6599,7 +6701,9 @@ def run_trips_export_standalone(
     if rc:
         return rc
     suffix = "（iCalendar）" if ics else ("（HTML）" if html else "")
-    filter_note = f"，筛选「{needle}」" if needle else ""
+    filter_note = (
+        f"，筛选「{_single_line_safe(needle)}」" if needle else ""
+    )
     if status_label:
         filter_note += f"，状态「{status_label}」"
     print(f"已导出 {exported} 条行程到 {path}{suffix}{filter_note}")
@@ -6638,11 +6742,13 @@ def _trip_export_notes(
     if roundtrip_total:
         if roundtrip_unit == "行":
             reasons = "；".join(
-                f"第{row}行：{reason}" for row, reason in roundtrip_errors[:3]
+                f"第{row}行：{_single_line_safe(reason)}"
+                for row, reason in roundtrip_errors[:3]
             )
         else:
             reasons = "；".join(
-                f"事件{row}：{reason}" for row, reason in roundtrip_errors[:3]
+                f"事件{row}：{_single_line_safe(reason)}"
+                for row, reason in roundtrip_errors[:3]
             )
         notes.append(
             f"导出文件回导时有 {roundtrip_total} {roundtrip_unit}会被跳过（{reasons}）"
@@ -7685,7 +7791,7 @@ def run_trips_list_standalone(
             if status_label:
                 notes.append(f"状态为「{status_label}」")
             if needle:
-                notes.append(f"匹配「{needle}」")
+                notes.append(f"匹配「{_single_line_safe(needle)}」")
             print(f"用户 {user_id}：没有{'且'.join(notes)}的行程")
             return 0
     if as_json:
@@ -7710,7 +7816,7 @@ def run_trips_list_standalone(
         if status_label:
             notes.append(f"状态为「{status_label}」")
         if needle:
-            notes.append(f"匹配「{needle}」")
+            notes.append(f"匹配「{_single_line_safe(needle)}」")
         header = (
             f"用户 {user_id}：共 {len(views)} 条{'且'.join(notes)}的行程（新→旧）"
         )
@@ -7787,13 +7893,6 @@ def run_preferences_list_standalone(user_id: str, as_json: bool = False) -> int:
     # 不列出，列表内的 null 与空白项逐项剔除（此前渲染成「东航、None」）
     visible = visible_preferences(preferences)
 
-    def _list_items(value: list) -> list[str]:
-        return [
-            _pref_display_item(item)
-            for item in value
-            if not is_blank_pref_item(item)
-        ]
-
     # --json 与文本同口径：列表里的 null / 空白项 / 空容器逐项剔除（机器
     # 消费方不应拿到空项，模型 prompt 也不会把 None 拼进偏好值）
     payload_preferences = {
@@ -7833,14 +7932,7 @@ def run_preferences_list_standalone(user_id: str, as_json: bool = False) -> int:
     print(f"用户 {user_id}：{len(visible)} 条偏好")
     for pref_type in sorted(visible, key=preference_label):
         value = visible[pref_type]
-        if isinstance(value, list):
-            text = "、".join(_list_items(value)) or "—"
-        elif value is None or value == "":
-            text = "—"
-        elif isinstance(value, bool):
-            text = "是" if value else "否"
-        else:
-            text = str(value)
+        text = _preference_value_text(value)
         print(
             f"  {_single_line_safe(preference_label(pref_type))}："
             f"{_single_line_safe(text)}"
@@ -8057,7 +8149,9 @@ def run_preference_set_standalone(
     elif saved is None or saved == "":
         display = "—"
     else:
-        display = str(saved)
+        # 顶层对象偏好按 JSON 展示（与 preferences / --json 同口径），
+        # str() 会给出 Python repr，复制回 --json-value 解析失败
+        display = _pref_display_item(saved)
     print(
         f"已设置偏好 {_single_line_safe(preference_label(pref_type))}："
         f"{_single_line_safe(display)}"
@@ -8379,7 +8473,23 @@ def _write_export_target(
     """
     try:
         if not _claim_export_target(path, force):
-            print(f"文件已存在：{path}（使用 --force 覆盖或指定其它路径）")
+            # 硬杀（SIGKILL / 断电 / 关终端）发生在上次占名与原子替换之间
+            # 时会留下 0 字节占位：提示与真实备份区分开，否则默认名导出
+            # 会一直被「文件已存在」挡住，备份脚本也可能把它当有效备份。
+            # 不自动删除：与并发写者的 os.replace 存在竞态
+            hint = ""
+            try:
+                if path.stat().st_size == 0:
+                    hint = (
+                        "；该文件为 0 字节，可能是上次导出异常中断"
+                        "（强杀进程 / 断电）留下的占位文件，"
+                        "确认后可删除或使用 --force"
+                    )
+            except OSError:
+                pass
+            print(
+                f"文件已存在：{path}（使用 --force 覆盖或指定其它路径）{hint}"
+            )
             return 1
     except (OSError, UnicodeEncodeError) as exc:
         # claim_export_path 占名失败会自清，本次没有占位可删
@@ -8406,6 +8516,20 @@ def _export_fail(message: str, to_stdout: bool) -> int:
     else:
         print(message)
     return 1
+
+
+def _usage_fail(message: str, args: list[str], code: int = 2) -> None:
+    """分派层用法错误：``--stdout`` 是数据通道，用法文案走 stderr。
+
+    导出命令的运行期失败已走 ``_export_fail``，唯独分派层此前无条件
+    ``print(usage)``：`session-export … --stdout > out.md` 出错时中文用法
+    会被写进重定向产物。用法错误发生时 flag 尚未解析，直接看原始参数。
+    """
+    if any(item.lower() == "--stdout" for item in args):
+        print(message, file=sys.stderr)
+    else:
+        print(message)
+    raise SystemExit(code)
 
 
 def _print_stdout(text: str, end: str = "\n") -> None:
@@ -8517,7 +8641,11 @@ def _main_impl():
                 for item, flag in zip(weather_args, lowered)
                 if flag != "--json"
             ]
-            if len(cities) != 1 or cities[0].startswith("-"):
+            if (
+                len(cities) != 1
+                or cities[0].startswith("-")
+                or not cities[0].strip()
+            ):
                 _cli_fail(
                     "用法：python cli.py weather <城市> [--json]",
                     weather_json,
@@ -8624,10 +8752,10 @@ def _main_impl():
         if arg == "kb-export":
             parsed_kb_export = _parse_kb_export_args(sys.argv[2:])
             if parsed_kb_export is None:
-                print(
-                    "用法：python cli.py kb-export [path] [--stdout] [--force]"
+                _usage_fail(
+                    "用法：python cli.py kb-export [path] [--stdout] [--force]",
+                    sys.argv[2:],
                 )
-                sys.exit(2)
             kb_target, kb_force, kb_stdout = parsed_kb_export
             sys.exit(
                 run_knowledge_export_standalone(
@@ -9168,7 +9296,7 @@ def _main_impl():
             if (
                 not valid
                 or len(positional) < 2
-                or (reset and len(positional) == 3)
+                or (reset and len(positional) != 2)
                 or (not reset and len(positional) != 3)
                 or not _valid_user_id(positional[0])
                 or not _valid_session_id(positional[1])
@@ -9235,7 +9363,7 @@ def _main_impl():
                 not valid
                 or len(positional) != 2
                 or not _valid_user_id(positional[0])
-                or not _valid_session_id(positional[1])
+                or not _deletable_session_id(positional[1])
             ):
                 _cli_fail(
                     "用法：python cli.py session-show <user_id> <session_id> [--json]",
@@ -9258,14 +9386,12 @@ def _main_impl():
             if not 2 <= len(calendar_positional) <= 3 or not _valid_user_id(
                 calendar_positional[0]
             ) or not _valid_web_id(calendar_positional[1]):
-                print(usage)
-                sys.exit(2)
+                _usage_fail(usage, sys.argv[2:])
             parsed_calendar = _parse_session_export_args(
                 calendar_positional[2:] + calendar_flags
             )
             if parsed_calendar is None or parsed_calendar[3]:
-                print(usage)
-                sys.exit(2)
+                _usage_fail(usage, sys.argv[2:])
             target, to_stdout, force, _html = parsed_calendar
             sys.exit(
                 run_trip_calendar_standalone(
@@ -9285,14 +9411,12 @@ def _main_impl():
             if not 2 <= len(export_positional) <= 3 or not _valid_user_id(
                 export_positional[0]
             ) or not _valid_session_id(export_positional[1]):
-                print(usage)
-                sys.exit(2)
+                _usage_fail(usage, sys.argv[2:])
             parsed_export = _parse_session_export_args(
                 export_positional[2:] + export_flags
             )
             if parsed_export is None:
-                print(usage)
-                sys.exit(2)
+                _usage_fail(usage, sys.argv[2:])
             target, to_stdout, force, html = parsed_export
             sys.exit(
                 run_session_export_standalone(
@@ -9313,16 +9437,14 @@ def _main_impl():
             if not 1 <= len(batch_positional) <= 2 or not _valid_user_id(
                 batch_positional[0]
             ):
-                print(usage)
-                sys.exit(2)
+                _usage_fail(usage, sys.argv[2:])
             raw_export_args = batch_positional[1:] + batch_flags
             export_args = [
                 item for item in raw_export_args if item.lower() != "--html"
             ]
             parsed_export = _parse_export_args(export_args)
             if parsed_export is None:
-                print(usage)
-                sys.exit(2)
+                _usage_fail(usage, sys.argv[2:])
             target, to_stdout, force, _, _, _, _ = parsed_export
             sys.exit(
                 run_sessions_export_standalone(
@@ -9385,6 +9507,7 @@ def _main_impl():
                 not valid
                 or len(positional) != 2
                 or not _valid_user_id(positional[0])
+                or not positional[1].strip()
             ):
                 _cli_fail(
                     "用法：python cli.py user-import <user_id> <json_path> "
@@ -9413,8 +9536,7 @@ def _main_impl():
             if not 1 <= len(trips_positional) <= 2 or not _valid_user_id(
                 trips_positional[0]
             ):
-                print(trips_usage)
-                sys.exit(2)
+                _usage_fail(trips_usage, sys.argv[2:])
             raw_export_args = trips_positional[1:] + trips_flags
             export_args = [
                 item for item in raw_export_args if item.lower() != "--html"
@@ -9422,8 +9544,7 @@ def _main_impl():
             html_flag = len(export_args) != len(raw_export_args)
             parsed_export = _parse_export_args(export_args, allow_ics=True)
             if parsed_export is None:
-                print(trips_usage)
-                sys.exit(2)
+                _usage_fail(trips_usage, sys.argv[2:])
             (
                 target,
                 to_stdout,
@@ -9435,8 +9556,7 @@ def _main_impl():
             ) = parsed_export
             if html_flag and ics:
                 # 两种格式互斥：同时指定时不能静默只导一种
-                print(trips_usage)
-                sys.exit(2)
+                _usage_fail(trips_usage, sys.argv[2:])
             sys.exit(
                 run_trips_export_standalone(
                     trips_positional[0],
@@ -9464,6 +9584,7 @@ def _main_impl():
                 len(import_args) != 2
                 or not _valid_user_id(import_args[0])
                 or import_args[1].startswith("-")
+                or not import_args[1].strip()
             ):
                 _cli_fail(
                     "用法：python cli.py trips-import <user_id> <csv_path> "
@@ -9484,9 +9605,15 @@ def _main_impl():
             print(_COMMANDS_HINT)
             print("不带参数进入交互模式；--version 查看版本")
             sys.exit(0)
-        print(f"未知命令：{_single_line_safe(sys.argv[1])}")
-        print(_COMMANDS_HINT)
-        print("不带参数进入交互模式；--version 查看版本")
+        unknown_message = f"未知命令：{_single_line_safe(sys.argv[1])}"
+        if _args_have_json(sys.argv[1:]):
+            # 已知子命令的用法错误在 --json 下都输出 {ok:false}：探测 /
+            # 包装脚本对未知子命令也应按同一契约解析
+            _cli_fail(f"{unknown_message}（可用命令见 help）", True)
+        else:
+            print(unknown_message)
+            print(_COMMANDS_HINT)
+            print("不带参数进入交互模式；--version 查看版本")
         sys.exit(2)
     # 交互模式需要完整运行时依赖（agentscope / rich / 模型配置）
     if _RUNTIME_IMPORT_ERROR is not None:

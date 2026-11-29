@@ -85,7 +85,22 @@ def test_export_to_file_and_overwrite_protection(monkeypatch):
         path.write_text("keep", encoding="utf-8")
         code, out = _run(monkeypatch, store, "u-export", str(path))
         assert code == 1 and "文件已存在" in out
+        assert "0 字节" not in out, "真实备份不应被提示为崩溃占位"
         assert path.read_text(encoding="utf-8") == "keep"
+
+        # 硬杀留下的 0 字节占位：提示与真实备份区分（否则备份脚本会
+        # 一直把它当有效备份，同名导出也永被挡住）
+        empty = Path(tmp) / "empty.md"
+        empty.write_text("", encoding="utf-8")
+        code, out = _run(monkeypatch, store, "u-export", str(empty))
+        assert code == 1 and "文件已存在" in out and "0 字节" in out
+        assert empty.stat().st_size == 0
+
+        code, out = _run(
+            monkeypatch, store, "u-export", str(empty), to_stdout=False, force=True
+        )
+        assert code == 0, "--force 可覆盖 0 字节占位"
+        assert empty.stat().st_size > 0
 
         code, out = _run(
             monkeypatch, store, "u-export", str(path), to_stdout=False, force=True
@@ -276,9 +291,16 @@ def test_dispatch_strict(monkeypatch):
     monkeypatch.setattr(
         sys, "argv", ["cli.py", "sessions-export", "u1", "out.md", "--stdout", "--force"]
     )
-    with pytest.raises(SystemExit) as exc:
+    out, err = io.StringIO(), io.StringIO()
+    with (
+        contextlib.redirect_stdout(out),
+        contextlib.redirect_stderr(err),
+        pytest.raises(SystemExit) as exc,
+    ):
         cli.main()
     assert exc.value.code == 2, "--stdout 与 path 冲突应返回用法错误"
+    assert out.getvalue() == "", "--stdout 下用法错误不能污染重定向产物"
+    assert "用法：python cli.py sessions-export" in err.getvalue()
 
     monkeypatch.setattr(sys, "argv", ["cli.py", "sessions-export", "u1", "--stdout"])
     with pytest.raises(SystemExit) as exc:

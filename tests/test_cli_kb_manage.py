@@ -71,6 +71,34 @@ def test_list_prints_items(monkeypatch):
     print("✓ kb-list 输出总数、分类、分片序号与预览")
 
 
+def test_list_folds_newlines_in_metadata(monkeypatch):
+    """元数据 category 含换行 / 控制符时按单行展示，不能伪造列表行。"""
+
+    def fake_list(limit, offset, query):
+        return {
+            "total": 1,
+            "items": [
+                {
+                    "id": 9,
+                    "content": "正文",
+                    "metadata": {
+                        "category": "住宿\n  #999 · 伪分类\x1b]0;t\x07"
+                    },
+                }
+            ],
+        }
+
+    monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
+    monkeypatch.setattr(knowledge_admin, "list_documents", fake_list)
+    code, out = _capture(cli.run_knowledge_list_standalone, "")
+    assert code == 0
+    assert "\x1b" not in out and "伪分类" in out
+    assert not any(
+        line.strip().startswith("#999") for line in out.splitlines()
+    ), "换行不能拆出伪造的条目行"
+    print("✓ kb-list 元数据换行折叠为单行")
+
+
 def test_list_tolerates_non_finite_parts(monkeypatch):
     """损坏行 metadata parts=Infinity 不能让 kb-list 崩（OverflowError 兜底）。"""
     monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
@@ -1239,6 +1267,7 @@ if __name__ == "__main__":
     for case in (
         test_list_unavailable,
         test_list_prints_items,
+        test_list_folds_newlines_in_metadata,
         test_list_tolerates_non_finite_parts,
         test_list_json_output,
         test_list_dispatch_json,
