@@ -132,8 +132,10 @@ _TRIP_CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
 
 
 def _trip_route_key_candidates(key: str) -> tuple[str, ...]:
+    # SQL 固定 5 个占位符：空键（未提供出发地）也必须凑满 5 个同值参数，
+    # 否则候选查询的占位符与参数个数不符（PG 直接报参数不足）
     if not key:
-        return (key,)
+        return (key,) * (len(_TRIP_CITY_SUFFIXES) + 1)
     variants = [key]
     for suffix in _TRIP_CITY_SUFFIXES:
         candidate = f"{key}{suffix}"
