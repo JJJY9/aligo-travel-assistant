@@ -1891,10 +1891,22 @@ class LongTermMemory:
             # 新建类型同样受上限约束（与 save_preference / PG 后端同口径）：
             # 只拦既有类型之外的追加，越限后 /api/export 会永久 413
             cap = _preference_cap()
+            # 与 save_preference 同口径：仅差首尾空白的影子行会在本次
+            # 写入后被清理释放名额，上限复核按替换处理
+            shadow_exists = any(
+                isinstance(pref.get("type"), str)
+                and pref.get("type") != pref_type
+                and pref.get("type").strip() == pref_type
+                for pref in preferences
+            )
             # 只拦「导入前未越限、本次新增会推过上限」：已越限的历史
             # 账号（上限上线前的存量）不再被永久拒绝，与导入侧按轴基线
             # 豁免一致
-            if cap is not None and len(preferences) == cap:
+            if (
+                cap is not None
+                and len(preferences) == cap
+                and not shadow_exists
+            ):
                 raise ValueError(
                     f"偏好条目已达上限（{cap}），请先删除不用的偏好"
                 )
@@ -1905,13 +1917,22 @@ class LongTermMemory:
         return merged
 
     @_locked_mutation
-    def save_preference(self, pref_type: str, value: Any):
+    def save_preference(
+        self,
+        pref_type: str,
+        value: Any,
+        *,
+        expected_value: Any = None,
+    ):
         """
         保存用户偏好（列表格式）
 
         Args:
             pref_type: 偏好类型
             value: 偏好值
+            expected_value: 打开编辑时的值快照（乐观并发）。给定且与
+                锁内重载后的当前值不一致时抛 ValueError（Web 映射 409）：
+                编辑期间被其它标签页 / 对话侧追加的条目不能被整值覆盖
         """
         _reject_reserved_preference_type(pref_type)
         if not is_manageable_pref_type(pref_type):
@@ -1932,16 +1953,38 @@ class LongTermMemory:
 
         for pref in preferences:
             if pref.get("type") == pref_type:
+                if (
+                    expected_value is not None
+                    and pref.get("value") != expected_value
+                ):
+                    raise ValueError("偏好已在其它会话被修改，请刷新后重试")
                 pref["value"] = value
                 found = True
                 break
 
         # 如果不存在，添加新的偏好
         if not found:
+            if expected_value is not None:
+                # 编辑基线存在而规范键已被删除：同样按冲突上报，不能
+                # 把基于已删值的编辑结果重新插回去（复活已删除偏好）
+                raise ValueError("偏好已在其它会话被修改，请刷新后重试")
+            # 与规范键仅差首尾空白的影子行（历史备份导入保留的原始键）
+            # 会在本次写入后被调用方清理、释放名额：上限复核必须把它
+            # 当作替换而非新增，否则恰好满额时影子行永远无法编辑
+            shadow_exists = any(
+                isinstance(pref.get("type"), str)
+                and pref.get("type") != pref_type
+                and pref.get("type").strip() == pref_type
+                for pref in preferences
+            )
             # 只拦「导入前未越限、本次新增会推过上限」：已越限的历史
             # 账号（上限上线前的存量）不再被永久拒绝，与导入侧按轴基线
             # 豁免一致
-            if cap is not None and len(preferences) == cap:
+            if (
+                cap is not None
+                and len(preferences) == cap
+                and not shadow_exists
+            ):
                 raise ValueError(
                     f"偏好条目已达上限（{cap}），请先删除不用的偏好"
                 )

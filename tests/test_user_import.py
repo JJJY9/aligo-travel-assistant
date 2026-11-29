@@ -933,6 +933,56 @@ def test_preview_does_not_write_and_matches_import():
     print("✓ 预览只读且计数与真实恢复一致")
 
 
+def test_import_discards_tombstones_for_restored_messages(monkeypatch):
+    """备份恢复后解除恢复消息的删除墓碑，否则短期回填永远看不到恢复轮次。"""
+    from config import STORAGE_CONFIG
+
+    from context import storage as storage_module
+    from context.short_term_memory import _canonical_timestamp, message_content_id
+    from utils.user_import import import_user_data
+
+    calls: list[tuple[str, str, set[str]]] = []
+    monkeypatch.setitem(
+        STORAGE_CONFIG, "redis_url", "redis://example.invalid:6379/0"
+    )
+    monkeypatch.setattr(
+        storage_module,
+        "discard_short_term_tombstones",
+        lambda session_id, user_id, content_ids: calls.append(
+            (str(session_id), str(user_id), set(content_ids))
+        ),
+    )
+    sections, errors = parse_user_export(
+        json.dumps(_export_payload(), ensure_ascii=False)
+    )
+    assert errors == []
+    store = _real_store("u-tomb-restore")
+    counts = import_user_data(store, sections)
+    assert counts["messages_added"] == 2
+    assert len(calls) == 1, calls
+    session_id, user_id, fingerprints = calls[0]
+    assert user_id == "u-tomb-restore"
+    expected = {
+        message_content_id(
+            {
+                "role": message["role"],
+                "content": message["content"],
+                "timestamp": _canonical_timestamp(message.get("timestamp"))
+                or "",
+            }
+        )
+        for message in sections["messages"]
+        if str(message.get("session_id")) == session_id
+    }
+    assert fingerprints == expected and fingerprints
+    # 幂等重导（0 新增）不再清理墓碑
+    calls.clear()
+    again = import_user_data(store, sections)
+    assert again["messages_added"] == 0
+    assert calls == []
+    print("✓ 备份恢复解除已恢复消息的删除墓碑")
+
+
 def test_preview_matches_import_on_global_knowledge_limit(monkeypatch):
     """恢复前知识库已越限（合并复核按基线豁免）：预览与真实导入同结论。
 

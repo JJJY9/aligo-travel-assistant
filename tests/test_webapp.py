@@ -6420,6 +6420,98 @@ def test_preferences_api():
         _cleanup(user_id)
 
 
+def test_preference_append_merges_with_concurrent_writer():
+    """面板「添加偏好」走服务端原子追加：并发写入的条目不会被整值覆盖。"""
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_pref_append")
+    try:
+        response = client.put(
+            "/api/preferences/hotel_brands",
+            json={"user_id": user_id, "value": ["汉庭"]},
+        )
+        assert response.status_code == 200, response.text
+        # 模拟对话侧 / 其它标签页的原子追加（与 orchestration_agent 同一路径）
+        store = server_module._open_long_term(user_id, strict=True)
+        try:
+            store.append_preference("hotel_brands", "如家")
+        finally:
+            server_module._close_long_term(store)
+        response = client.put(
+            "/api/preferences/hotel_brands",
+            json={"user_id": user_id, "value": ["全季"], "append": True},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["value"] == ["汉庭", "如家", "全季"], response.json()
+        status = client.get("/api/status", params={"user_id": user_id}).json()
+        assert status["preferences"]["hotel_brands"] == ["汉庭", "如家", "全季"]
+        # 重复提交同一新项是幂等的（append 在锁内去重）
+        again = client.put(
+            "/api/preferences/hotel_brands",
+            json={"user_id": user_id, "value": ["全季"], "append": True},
+        )
+        assert again.status_code == 200, again.text
+        assert again.json()["value"] == ["汉庭", "如家", "全季"], again.json()
+        print("✓ 面板追加偏好与并发写入合并且不丢条目")
+    finally:
+        _cleanup(user_id)
+
+
+def test_preference_put_expect_conflict_protects_concurrent_append():
+    """行内编辑携带 expect 快照：期间被并发追加时返回 409，绝不整值覆盖。"""
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_pref_expect")
+    try:
+        response = client.put(
+            "/api/preferences/hotel_brands",
+            json={"user_id": user_id, "value": ["汉庭"]},
+        )
+        assert response.status_code == 200, response.text
+        # 打开编辑后，其它标签页 / 对话侧追加了「如家」
+        store = server_module._open_long_term(user_id, strict=True)
+        try:
+            store.append_preference("hotel_brands", "如家")
+        finally:
+            server_module._close_long_term(store)
+        stale = client.put(
+            "/api/preferences/hotel_brands",
+            json={
+                "user_id": user_id,
+                "value": ["汉庭", "锦江"],
+                "expect": ["汉庭"],
+            },
+        )
+        assert stale.status_code == 409, stale.text
+        status = client.get("/api/status", params={"user_id": user_id}).json()
+        assert status["preferences"]["hotel_brands"] == ["汉庭", "如家"], (
+            "并发追加的条目不能被过期的编辑基线覆盖"
+        )
+        fresh = client.put(
+            "/api/preferences/hotel_brands",
+            json={
+                "user_id": user_id,
+                "value": ["汉庭", "锦江"],
+                "expect": ["汉庭", "如家"],
+            },
+        )
+        assert fresh.status_code == 200, fresh.text
+        final = client.get("/api/status", params={"user_id": user_id}).json()
+        assert final["preferences"]["hotel_brands"] == ["汉庭", "锦江"]
+        # 不携带 expect 的旧客户端保持整值替换语义（向后兼容）
+        legacy = client.put(
+            "/api/preferences/hotel_brands",
+            json={"user_id": user_id, "value": ["亚朵"]},
+        )
+        assert legacy.status_code == 200, legacy.text
+        assert legacy.json()["value"] == ["亚朵"]
+        print("✓ 面板偏好编辑的乐观并发冲突返回 409")
+    finally:
+        _cleanup(user_id)
+
+
 def test_preference_writes_invalidate_all_caches(monkeypatch):
     """面板 PUT / DELETE 偏好与备份导入后清空所有会话的偏好快照缓存。"""
     from webapp import server as server_module

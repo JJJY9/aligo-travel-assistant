@@ -706,3 +706,31 @@ def clear_short_term_session(session_id: str, user_id: str = "") -> None:
         # 删除失败时登记整键删除：墓碑（3600 秒）过期后复用同一
         # session_id 时，下一次访问会先重放它，不会读到旧对话
         queue_clear(replay_key)
+
+
+def discard_short_term_tombstones(
+    session_id: str, user_id: str, content_ids: list[str]
+) -> None:
+    """解除指定消息指纹的删除墓碑（备份恢复后调用；未启用 Redis 时为空操作）。
+
+    只删备份里确实恢复的消息指纹：其它被删除轮次的墓碑保持原样，故障
+    重放 / 回填不会复活用户真正删掉的内容。不做失败重放——这是尽力而为
+    的解禁，失败时下一次导入会再次尝试（墓碑 TTL 内未解除的轮次只是
+    暂时回填不进去，不影响长期记忆与 UI）。
+    """
+    ids = sorted({str(cid) for cid in content_ids if cid})
+    if not ids:
+        return
+    url = STORAGE_CONFIG.get("redis_url") or ""
+    if not url:
+        return
+    key = session_key(session_id, user_id) if user_id else session_key(session_id)
+    client = _get_redis_client(url)
+    if client is None:
+        return
+    try:
+        client.srem(tomb_key(key), *ids)
+    except Exception as exc:  # noqa: BLE001 - 解禁失败不影响已完成的恢复
+        logger.warning("解除短期记忆墓碑失败（%s）: %s", session_id, exc)
+        # 这是一次真实 Redis 操作失败：健康接口的可用性标志必须跟着变
+        note_redis_operation_failure(exc)

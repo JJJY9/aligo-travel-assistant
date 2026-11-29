@@ -8570,6 +8570,159 @@ def test_pg_preference_cap_ignores_hidden_rows(monkeypatch):
     print("✓ PG 偏好上限按可见口径计数并清理脏行")
 
 
+def test_json_save_preference_expected_value_guards_lost_update():
+    """面板行内编辑的 expect 快照：值已被并发修改时拒绝覆盖（乐观并发）。"""
+    from context.long_term_memory import LongTermMemory
+
+    memory = LongTermMemory("u-pref-expect", tempfile.mkdtemp())
+    memory.save_preference("hotel_brands", ["汉庭"])
+    memory.append_preference("hotel_brands", "如家")
+    with pytest.raises(ValueError) as info:
+        memory.save_preference(
+            "hotel_brands", ["汉庭", "锦江"], expected_value=["汉庭"]
+        )
+    assert "偏好已在其它会话被修改" in str(info.value)
+    assert memory.get_preference("hotel_brands") == ["汉庭", "如家"]
+    memory.save_preference(
+        "hotel_brands", ["汉庭", "锦江"], expected_value=["汉庭", "如家"]
+    )
+    assert memory.get_preference("hotel_brands") == ["汉庭", "锦江"]
+    # 编辑基线指向已被删除的类型：不能把基于旧值的编辑重新插回去
+    with pytest.raises(ValueError):
+        memory.save_preference("seat", "靠窗", expected_value="上海")
+    assert "seat" not in memory.get_preference()
+    print("✓ JSON 偏好写入的 expect 乐观并发")
+
+
+def test_json_preference_cap_allows_editing_shadow_key(monkeypatch):
+    """恰好满额时编辑影子键（首尾空白存量键）按替换放行，真新增仍受限。"""
+    import utils.user_import as ui_module
+    from context.long_term_memory import LongTermMemory
+
+    memory = LongTermMemory("u-pref-shadow-cap", tempfile.mkdtemp())
+    memory.save_preference(" home_location", "旧值")
+    memory.save_preference("airlines", ["国航"])
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 2)
+    # 写入规范键后调用方会清理影子键：本次等于替换而非新增，不能 409
+    memory.save_preference("home_location", "上海")
+    assert memory.get_preference("home_location") == "上海"
+    # 存储层不负责清理影子行（Web / CLI / 导入调用方 best-effort 清理）：
+    # 清掉后总数回到上限，真正的新增仍被拒绝
+    assert memory.delete_preference(" home_location") is True
+    with pytest.raises(ValueError) as info:
+        memory.save_preference("seat", "靠窗")
+    assert "偏好条目已达上限" in str(info.value)
+    print("✓ 影子偏好键满额时仍可编辑")
+
+
+def test_pg_save_preference_expected_value_guards_lost_update():
+    """PG 偏好写入的 expect 快照在类型锁内比对，过期基线拒绝覆盖。"""
+    import contextlib
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-pg-expect"
+    store._json = lambda value: value
+    store._preference_lock = lambda pref_type: contextlib.nullcontext()
+    store._preference_cap_lock = lambda: contextlib.nullcontext()
+    store._enforce_preference_cap = lambda pref_type: None
+    store._bump_shared_preference_version = lambda: None
+    written: list[tuple] = []
+    store._execute = (
+        lambda sql, params=None, replay_safe=True: written.append(params)
+    )
+    store._fetchone = lambda sql, params=None: (["汉庭", "如家"],)
+    with pytest.raises(ValueError) as info:
+        store.save_preference(
+            "hotel_brands", ["汉庭", "锦江"], expected_value=["汉庭"]
+        )
+    assert "偏好已在其它会话被修改" in str(info.value)
+    assert written == [], "冲突时不能产生写入"
+    store._fetchone = lambda sql, params=None: (["汉庭"],)
+    store.save_preference(
+        "hotel_brands", ["汉庭", "锦江"], expected_value=["汉庭"]
+    )
+    assert written, "快照一致时正常写入"
+    # 基线非空但当前行不存在（已被删除）：同样按冲突上报，不能复活
+    store._fetchone = lambda sql, params=None: None
+    with pytest.raises(ValueError):
+        store.save_preference("seat", "靠窗", expected_value="上海")
+    print("✓ PG 偏好写入的 expect 乐观并发")
+
+
+def test_pg_expands_legacy_preferences_wrapper():
+    """旧版 preferences 包裹行按 JSON 迁移口径展开，精确认读可见。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-pg-wrapper"
+    memory.dsn = ""  # 替身没有 DSN：只验证读路径展开，不触发懒迁移
+    wrapper = [
+        {"type": "hotel_brands", "value": ["汉庭"]},
+        {"type": "airlines", "value": ["东航"]},
+        {"type": "home_location", "value": "北京"},
+        {"type": "preferences", "value": ["x"]},
+        {"type": "bad/key", "value": "x"},
+        {"type": "seat", "value": ""},
+    ]
+    rows = [("home_location", "上海"), ("preferences", wrapper)]
+
+    def fake_fetchall(sql, params=None):
+        return list(rows)
+
+    def fake_fetchone(sql, params=None):
+        if "pref_type = 'preferences'" in sql:
+            return (wrapper,)
+        return None
+
+    memory._fetchall = fake_fetchall
+    memory._fetchone = fake_fetchone
+    assert memory.get_preference() == {
+        "home_location": "上海",
+        "hotel_brands": ["汉庭"],
+        "airlines": ["东航"],
+    }
+    assert memory.get_preference("hotel_brands") == ["汉庭"]
+    assert memory.get_preference("preferences") is None
+    print("✓ PG 读路径展开旧版 preferences 包裹行")
+
+
+def test_pg_preference_cap_counts_expanded_wrapper(monkeypatch):
+    """上限复核按展开后的真实类型计数：包裹行不额外占名额。"""
+    import utils.user_import as ui_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-pg-wrapper-cap"
+    memory._fetchone = lambda sql, params=None: None
+    executed: list[str] = []
+    memory._execute = lambda sql, params=None, replay_safe=True: executed.append(
+        " ".join(sql.split())
+    )
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 200)
+    rows = [
+        (
+            "preferences",
+            [{"type": f"p{index}", "value": "x"} for index in range(199)],
+        )
+    ]
+    memory._fetchall = lambda sql, params=None: list(rows)
+    memory._enforce_preference_cap("seat")  # 展开后 199 个类型：允许新增
+    rows = [
+        (
+            "preferences",
+            [{"type": f"p{index}", "value": "x"} for index in range(200)],
+        )
+    ]
+    memory._fetchall = lambda sql, params=None: list(rows)
+    with pytest.raises(ValueError) as info:
+        memory._enforce_preference_cap("seat")
+    assert "偏好条目已达上限" in str(info.value)
+    assert not executed, "可见行不需要清理"
+    print("✓ PG 偏好上限按展开后的类型计数")
+
+
 def test_json_preference_enumeration_sorted_like_pg():
     """JSON get_preference(None) 按类型升序，与 PG 的 COLLATE "C" 排序一致。"""
     from context.long_term_memory import LongTermMemory

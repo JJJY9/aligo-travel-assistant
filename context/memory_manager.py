@@ -14,7 +14,11 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .long_term_memory import LongTermMemory
-from .storage import create_long_term_memory, create_short_term_memory
+from .storage import (
+    create_long_term_memory,
+    create_short_term_memory,
+    read_session_cache_version,
+)
 from config import STORAGE_CONFIG
 from utils import tombstones
 from utils.access_log import MAX_LOG_TEXT, _safe_log_text
@@ -136,7 +140,7 @@ class MemoryManager:
         # 没有历史」）：调用方据此提示「暂时不可用」而不是「暂无记录」
         self.last_summary_unavailable = False
         # 当前会话滚动摘要（v2.0）：按最近窗口内容指纹缓存
-        self._recent_summary_cache: tuple[tuple, str] | None = None
+        self._recent_summary_cache: tuple[tuple, str | None, str] | None = None
         self._recent_summary_failure_until = 0.0
         # 偏好快照缓存（v2.0）：(monotonic, preferences)，仅 PG 后端启用
         self._preference_cache: tuple[float, str | None, dict[str, Any]] | None = None
@@ -1018,9 +1022,18 @@ class MemoryManager:
             return ""
         try:
             # Redis 后端的 get_recent_context 会同步 LRANGE：留在事件循环
-            # 线程会冻结同进程所有 SSE 流（与长期总结读取同一约定）
-            messages = await asyncio.to_thread(
-                self.short_term.get_recent_context, int(max_turns)
+            # 线程会冻结同进程所有 SSE 流（与长期总结读取同一约定）。
+            # 共享删除版本与窗口同批读取：删除末轮 / 导入只推进版本，
+            # 其它 worker 的摘要缓存据此丢弃，不会把已删内容当「上一版
+            # 摘要」重新拼进摘要 prompt
+            def _read_window_and_version() -> tuple[list[Any], str | None]:
+                messages = self.short_term.get_recent_context(int(max_turns))
+                return messages, read_session_cache_version(
+                    str(getattr(self, "user_id", "") or "")
+                )
+
+            messages, shared_version = await asyncio.to_thread(
+                _read_window_and_version
             )
         except Exception as exc:  # noqa: BLE001 - 摘要失败不阻断对话
             logger.warning(
@@ -1049,13 +1062,27 @@ class MemoryManager:
             for item in items
         )
         cache = self._recent_summary_cache
-        if cache is not None and cache[0] == fingerprint:
-            return cache[1]
+        if (
+            cache is not None
+            and cache[0] == fingerprint
+            and cache[1] == shared_version
+        ):
+            return cache[2]
         if time.monotonic() < self._recent_summary_failure_until:
             return ""
         # 上一版摘要覆盖已滑出窗口的较早轮次：重算时并入 prompt 让摘要
-        # 跨窗口累积，长会话早期约定（预算 / 地点）不会随窗口一起消失
-        previous_summary = cache[1] if cache is not None else ""
+        # 跨窗口累积，长会话早期约定（预算 / 地点）不会随窗口一起消失。
+        # 仅当删除 / 导入版本未变时才沿用：其它 worker 删除末轮 / 导入
+        # 只推进共享版本，旧摘要可能含已删内容，作为「上一版」重算会把
+        # 删除内容再次喂给模型与上游
+        has_shared_version = bool(STORAGE_CONFIG.get("redis_url") or "")
+        previous_summary = ""
+        if cache is not None:
+            if not has_shared_version:
+                # 单进程 JSON / 内存后端：本进程失效钩子已覆盖删除路径
+                previous_summary = cache[2]
+            elif shared_version is not None and cache[1] == shared_version:
+                previous_summary = cache[2]
 
         lines: list[str] = []
         for item in items:
@@ -1098,7 +1125,7 @@ class MemoryManager:
                 return ""
             if len(summary) > _RECENT_SUMMARY_MAX_CHARS:
                 summary = summary[:_RECENT_SUMMARY_MAX_CHARS]
-            self._recent_summary_cache = (fingerprint, summary)
+            self._recent_summary_cache = (fingerprint, shared_version, summary)
             self._recent_summary_failure_until = 0.0
             logger.info(
                 "Generated recent memory summary (%d chars)", len(summary)

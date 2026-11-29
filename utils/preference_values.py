@@ -133,6 +133,43 @@ def shadow_preference_types(
     ]
 
 
+def expand_legacy_preference_wrapper(
+    preferences: dict[str, Any],
+) -> dict[str, Any]:
+    """展开旧版错误嵌套的 ``preferences`` 包裹行（与 JSON 加载期迁移同口径）。
+
+    历史版本曾把整个偏好列表当成一条 ``preferences`` 偏好写入。JSON 后端
+    在加载期会把它展开成独立类型，PostgreSQL 读路径没有这一步：真实偏好
+    （酒店 / 航司）被包在里面，面板 / 提示词只看到一条无法编辑的伪类型，
+    plan-trip 等精确认读也取不到。展开规则与 ``long_term_memory`` 的加载
+    期迁移一致：嵌套条目逐项校验，显式顶层键优先，嵌套同类型保留最后
+    一条；不是列表的包裹值原样返回。
+    """
+    wrapper = preferences.get("preferences")
+    if not isinstance(wrapper, list):
+        return preferences
+    expanded = {
+        key: value for key, value in preferences.items() if key != "preferences"
+    }
+    nested: dict[str, Any] = {}
+    for item in wrapper:
+        if not isinstance(item, dict):
+            continue
+        nested_type = item.get("type")
+        if not isinstance(nested_type, str) or "value" not in item:
+            continue
+        # 嵌套展开同样不能把不可寻址 / 保留类型的键提升为顶层：面板改不掉
+        # 也删不掉，只能占上限名额
+        if nested_type == "preferences" or not is_manageable_pref_type(nested_type):
+            continue
+        if not has_preference_value(item.get("value")):
+            continue
+        nested[nested_type] = item.get("value")
+    for key, value in nested.items():
+        expanded.setdefault(key, value)
+    return expanded
+
+
 def visible_preferences(preferences: dict[str, Any]) -> dict[str, Any]:
     """面板 / 导出 / 上限预检共用的偏好可见口径。
 
