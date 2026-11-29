@@ -1323,20 +1323,33 @@ class AligoCLI:
 
     def _print_plan_validation_warning(self, data: dict) -> None:
         """行程校验未通过时当场提示（与 Web 实时回复 / 历史渲染同一渲染器）：
-        只在重看历史时才出现警告会让用户按不合约束的行程执行。"""
-        from utils.result_formatter import _render_plan_validation_warning
+        只在重看历史时才出现警告会让用户按不合约束的行程执行。
+
+        行程规划结果顶层的 missing_info 同样在这里提示：只调度行程规划的
+        轮次里，模型给出的补充信息不能在所有出口丢失。"""
+        from utils.result_formatter import (
+            _render_plan_validation_warning,
+            normalize_missing_items,
+        )
 
         nested = data.get("data")
-        validation = data.get("validation") or (
-            nested.get("validation") if isinstance(nested, dict) else None
-        )
+        nested = nested if isinstance(nested, dict) else {}
+        validation = data.get("validation") or nested.get("validation")
         warning = _render_plan_validation_warning(validation)
-        if not warning.strip():
-            return
-        self.console.print()
-        for line in warning.strip().splitlines():
-            text = line[4:] if line.startswith("### ") else line
-            self.console.print(_markup_safe(text), style="yellow")
+        if warning.strip():
+            self.console.print()
+            for line in warning.strip().splitlines():
+                text = line[4:] if line.startswith("### ") else line
+                self.console.print(_markup_safe(text), style="yellow")
+        missing_items = normalize_missing_items(
+            data.get("missing_info") or nested.get("missing_info") or []
+        )
+        if missing_items:
+            self.console.print()
+            self.console.print(
+                f"💡 还需要补充: {_field_safe(', '.join(missing_items))}",
+                style="yellow",
+            )
 
     def _generate_human_response(self, results: list) -> bool:
         """

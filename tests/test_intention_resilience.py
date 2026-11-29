@@ -982,6 +982,196 @@ def test_key_entity_dates_normalized_like_planner():
     print("✓ key_entities 日期与规划侧同口径归一")
 
 
+def test_key_entity_hyphen_invalid_dates_dropped():
+    """横线写法（YYYY-MM-DD）的非法日历日同样丢弃，不能原样进入落库。"""
+    from agents.intention_agent import _clean_key_entities
+
+    for text in ("2026-02-30", "2026-02-29", "2026-13-01", "2026-00-10"):
+        assert _clean_key_entities({"date": text}) == {}, text
+    assert _clean_key_entities({"date": "2026-3-4"})["date"] == "2026-03-04"
+    assert _clean_key_entities({"date": "2026-02-28"})["date"] == "2026-02-28"
+    assert _clean_key_entities({"date": "2028-02-29"})["date"] == "2028-02-29"
+    print("✓ key_entities 横线非法日期被丢弃")
+
+
+def test_preference_collection_alias_fills_schedule():
+    """旧标签 preference_collection 按 preference 技能补全，不能静默 no_agents。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "preference_collection", "confidence": 0.9}],
+                "key_entities": {"home_location": "上海"},
+                "rewritten_query": "我住在上海",
+                "agent_schedule": [],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert [task["agent_name"] for task in data["agent_schedule"]] == [
+        "preference"
+    ], data["agent_schedule"]
+    assert "意图识别出错" not in data["reasoning"], data["reasoning"]
+    print("✓ preference_collection 意图按 preference 补全")
+
+
+def test_preference_collection_schedule_alias_rewritten():
+    """调度条目写成 preference_collection 时改写为 preference，不降级联网查询。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "preference"}],
+                "key_entities": {},
+                "rewritten_query": "我喜欢住汉庭",
+                "agent_schedule": [
+                    {"agent_name": "preference_collection", "priority": 1}
+                ],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert [task["agent_name"] for task in data["agent_schedule"]] == [
+        "preference"
+    ], data["agent_schedule"]
+    assert "意图识别出错" not in data["reasoning"], data["reasoning"]
+    print("✓ preference_collection 调度别名被改写为 preference")
+
+
+def test_all_invalid_schedule_with_actionable_intent_backfills():
+    """调度条目全部未知但 intents 可执行：先按意图补全，不整体降级查询。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "itinerary_planning", "confidence": 0.9}],
+                "key_entities": {"destination": "北京"},
+                "rewritten_query": "规划北京行程",
+                "agent_schedule": [
+                    {"agent_name": "weather_query", "priority": 1}
+                ],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert [task["agent_name"] for task in data["agent_schedule"]] == [
+        "itinerary_planning"
+    ], data["agent_schedule"]
+    assert data["key_entities"]["destination"] == "北京"
+    assert "意图识别出错" not in data["reasoning"], data["reasoning"]
+    print("✓ 全部未知调度按可执行意图补全")
+
+
+def test_all_invalid_schedule_with_placeholder_intents_still_degrades():
+    """调度全未知且 intents 只是模板占位：仍按默认信息查询降级。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "意图类型"}],
+                "key_entities": {},
+                "rewritten_query": "q",
+                "agent_schedule": [
+                    {"agent_name": "子智能体名称", "priority": 1}
+                ],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert [task["agent_name"] for task in data["agent_schedule"]] == [
+        "information_query"
+    ], data["agent_schedule"]
+    assert "意图识别出错" in data["reasoning"], data["reasoning"]
+    print("✓ 占位调度仍降级默认查询")
+
+
+def test_bare_schedule_array_is_wrapped():
+    """顶层直接是调度条目数组时合成结果，规划请求不被降级成信息查询。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            [
+                {"agent_name": "itinerary_planning", "priority": 1},
+                {"agent_name": "event_collection", "priority": 1},
+            ]
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    names = [task["agent_name"] for task in data["agent_schedule"]]
+    assert names == ["itinerary_planning", "event_collection"], names
+    assert "意图识别出错" not in data["reasoning"], data["reasoning"]
+    assert data["rewritten_query"] == _user_msg().content, data[
+        "rewritten_query"
+    ]
+    print("✓ 裸调度数组被包装为意图结果")
+
+
+def test_scalar_intents_fill_schedule():
+    """intents 写成单个字符串 / 单对象时同样按意图补全。"""
+    for intents in ("itinerary_planning", {"type": "itinerary_planning"}):
+        agent = IntentionAgent(
+            name="IntentionAgent",
+            model=_FixedPayloadModel(
+                {
+                    "reasoning": "r",
+                    "intents": intents,
+                    "key_entities": {},
+                    "rewritten_query": "q",
+                    "agent_schedule": [],
+                }
+            ),
+        )
+        data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+        assert [task["agent_name"] for task in data["agent_schedule"]] == [
+            "itinerary_planning"
+        ], (intents, data["agent_schedule"])
+    print("✓ 标量 / 单对象 intents 按意图补全")
+
+
+def test_rewritten_query_placeholder_falls_back():
+    """rewritten_query 回显模板占位时回退用户原文，真实改写原样保留。"""
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "information_query"}],
+                "key_entities": {"destination": "北京"},
+                "rewritten_query": "标准化、补全后的查询内容",
+                "agent_schedule": [
+                    {"agent_name": "information_query", "priority": 1}
+                ],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert data["rewritten_query"] == _user_msg().content, data
+    assert data["key_entities"]["destination"] == "北京"
+    assert data["agent_schedule"][0]["agent_name"] == "information_query"
+
+    agent = IntentionAgent(
+        name="IntentionAgent",
+        model=_FixedPayloadModel(
+            {
+                "reasoning": "r",
+                "intents": [{"type": "information_query"}],
+                "key_entities": {},
+                "rewritten_query": "北京今日天气",
+                "agent_schedule": [
+                    {"agent_name": "information_query", "priority": 1}
+                ],
+            }
+        ),
+    )
+    data = json.loads(asyncio.run(agent.reply(_user_msg())).content)
+    assert data["rewritten_query"] == "北京今日天气", data
+    print("✓ rewritten_query 模板占位回退用户原文")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1021,6 +1211,14 @@ if __name__ == "__main__":
     test_empty_schedule_greeting_stays_empty()
     test_intent_variants_fill_hyphen_skills()
     test_key_entity_dates_normalized_like_planner()
+    test_key_entity_hyphen_invalid_dates_dropped()
+    test_preference_collection_alias_fills_schedule()
+    test_preference_collection_schedule_alias_rewritten()
+    test_all_invalid_schedule_with_actionable_intent_backfills()
+    test_all_invalid_schedule_with_placeholder_intents_still_degrades()
+    test_bare_schedule_array_is_wrapped()
+    test_scalar_intents_fill_schedule()
+    test_rewritten_query_placeholder_falls_back()
     test_trailing_template_example_does_not_override_real_result()
     test_underscore_skill_variants_are_accepted()
     test_priority_prompt_only_lists_dispatchable_skills()

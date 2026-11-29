@@ -361,9 +361,17 @@ def _render_agent(agent_name: str, data: dict[str, Any]) -> str:
         if itinerary:
             # validation 可能挂在顶层或 data.data 里（与 itinerary 同一口径）
             validation = data.get("validation") or plan_nested.get("validation")
-            return _render_itinerary(itinerary) + _render_plan_validation_warning(
+            text = _render_itinerary(itinerary) + _render_plan_validation_warning(
                 validation
             )
+            # 旅程规划模型同样会在顶层给 missing_info（SKILL.md 契约）：
+            # 只调度行程规划的轮次里，补充提示不能在所有出口丢失
+            missing = normalize_missing_items(
+                data.get("missing_info") or plan_nested.get("missing_info") or []
+            )
+            if missing:
+                text += "\n\n💡 还需要补充：" + "、".join(missing)
+            return text
         if data.get("error"):
             return f"> ⚠️ 行程规划：{data['error']}"
         return ""
@@ -459,7 +467,9 @@ def _render_agent(agent_name: str, data: dict[str, Any]) -> str:
             value = data.get(key) or nested.get(key)
             if value:
                 parts.append(f"- {label}：{_pref_value_text(value)}")
-        missing = normalize_missing_items(data.get("missing_info") or [])
+        missing = normalize_missing_items(
+            data.get("missing_info") or nested.get("missing_info") or []
+        )
         if parts:
             text = "### ✅ 已收集行程信息\n" + "\n".join(parts)
             if missing:

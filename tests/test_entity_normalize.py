@@ -28,6 +28,16 @@ def test_city_suffix_and_whitespace():
     print("✓ 城市名去行政后缀 / 空白")
 
 
+def test_city_two_char_names_with_suffix_preserved():
+    """市名本身以「市」结尾的两字地名不能被剥成单字。"""
+    for name in ("芒市", "津市", "沙市"):
+        assert normalize_city(name) == name, name
+    assert normalize_event_data(
+        {"origin": "昆明市", "destination": "芒市"}, today=_BASE
+    )["destination"] == "芒市"
+    print("✓ 两字市名（芒市 / 津市 / 沙市）不被误剥")
+
+
 def test_date_iso_and_chinese_absolute():
     assert normalize_date("2026-03-04", _BASE) == "2026-03-04"
     assert normalize_date("2026/3/5", _BASE) == "2026-03-05"
@@ -35,6 +45,54 @@ def test_date_iso_and_chinese_absolute():
     assert normalize_date("2026年12月1日", _BASE) == "2026-12-01"
     assert normalize_date("2026-13-01", _BASE) is None
     print("✓ ISO / 中文绝对日期")
+
+
+def test_date_year_omitted_dot_slash():
+    """年份省略的点号 / 斜杠月日与「N月N日」同口径。"""
+    assert normalize_date("2.27", _BASE) == "2027-02-27"
+    assert normalize_date("3/5", _BASE) == "2026-03-05"
+    assert normalize_date("3.4", _BASE) == "2026-03-04"
+    assert normalize_date("2.30", _BASE) is None
+    assert normalize_date("13.5", _BASE) is None
+    assert normalize_date("2.29", date(2028, 2, 20)) == "2028-02-29"
+    assert normalize_date("2.29", date(2027, 2, 20)) is None
+    print("✓ 无年份点号 / 斜杠日期")
+
+
+def test_event_range_mixed_explicit_year_anchored():
+    """只有一侧带显式年份时，用显式年份锚定另一侧，不逐侧滚动成倒置。"""
+    base = date(2026, 11, 30)
+    for start, end in (
+        ("2026年3月4日", "3月6日"),
+        ("3月4日", "2026年3月6日"),
+    ):
+        result = normalize_event_data(
+            {"start_date": start, "end_date": end}, today=base
+        )
+        assert result["start_date"] == "2026-03-04", (start, end, result)
+        assert result["end_date"] == "2026-03-06", (start, end, result)
+    for start, end in (
+        ("2028年3月4日", "3月6日"),
+        ("3月4日", "2028年3月6日"),
+    ):
+        result = normalize_event_data(
+            {"start_date": start, "end_date": end}, today=base
+        )
+        assert result["start_date"] == "2028-03-04", (start, end, result)
+        assert result["end_date"] == "2028-03-06", (start, end, result)
+    # 显式年份 + 跨年结束月日
+    result = normalize_event_data(
+        {"start_date": "2026年12月30日", "end_date": "1月2日"}, today=base
+    )
+    assert result["start_date"] == "2026-12-30", result
+    assert result["end_date"] == "2027-01-02", result
+    # 相对日期一侧不做年份锚定，维持逐侧语义
+    result = normalize_event_data(
+        {"start_date": "2026年3月4日", "end_date": "明天"}, today=base
+    )
+    assert result["start_date"] == "2026-03-04", result
+    assert result["end_date"] == "2026-12-01", result
+    print("✓ 混合年份区间以显式年份锚定")
 
 
 def test_date_relative_days_and_weeks():
@@ -202,7 +260,10 @@ if __name__ == "__main__":
 
     _stdio.ensure_utf8()
     test_city_suffix_and_whitespace()
+    test_city_two_char_names_with_suffix_preserved()
     test_date_iso_and_chinese_absolute()
+    test_date_year_omitted_dot_slash()
+    test_event_range_mixed_explicit_year_anchored()
     test_date_relative_days_and_weeks()
     test_date_month_end_and_next_month()
     test_normalize_event_data_copy_and_absolute_dates()
