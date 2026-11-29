@@ -1676,6 +1676,52 @@ def test_geocode_variant_accepts_same_country_match(monkeypatch):
     assert data["timezone"] == "Asia/Shanghai", data
     print("✓ 同国家变体正常采用")
 
+def test_upstream_limits_configurable_by_env(monkeypatch=None):
+    """上游并发 / 每分钟额度可按进程数下调（多 worker 部署防放大越限）。
+
+    用子进程验证：in-process reload 会重建 WeatherError 等异常类，
+    持有旧类引用的 Web 端点将无法再识别，其它用例整体变成 500。
+    """
+    import subprocess
+
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "from utils import weather;"
+        "print(weather._UPSTREAM_MAX_IN_FLIGHT, weather._UPSTREAM_MAX_PER_MINUTE)"
+    )
+    base_env = dict(os.environ)
+    for name in (
+        "WEATHER_UPSTREAM_MAX_IN_FLIGHT",
+        "WEATHER_UPSTREAM_MAX_PER_MINUTE",
+    ):
+        base_env.pop(name, None)
+
+    def _limits(env):
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=project_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    assert _limits(base_env) == "5 120"
+    configured = dict(base_env)
+    configured["WEATHER_UPSTREAM_MAX_IN_FLIGHT"] = "3"
+    configured["WEATHER_UPSTREAM_MAX_PER_MINUTE"] = "60"
+    assert _limits(configured) == "3 60"
+    invalid = dict(base_env)
+    invalid["WEATHER_UPSTREAM_MAX_IN_FLIGHT"] = "-1"
+    assert _limits(invalid) == "5 120", "非法（非正）值回退默认"
+    print("✓ 天气上游额度可通过环境变量按进程下调")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -1752,6 +1798,7 @@ if __name__ == "__main__":
         test_upstream_429_is_busy_without_failure_cache,
         test_shared_cache_rejects_future_fetched_at,
         test_alias_geocode_en_first_not_blocked_by_zh_failure,
+        test_upstream_limits_configurable_by_env,
     ):
         mp = pytest.MonkeyPatch()
         try:

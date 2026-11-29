@@ -28,15 +28,33 @@ _DEGRADED_REUSE_SEC = 60.0
 # 单飞等待者最多等待的轮数：每轮等待领先线程 timeout*2+1 秒后重新登记；
 # 全部轮次用尽仍无结果时按「服务繁忙」报错，绝不各自重打上游（惊群）
 _FOLLOWER_WAIT_ROUNDS = 3
+def _positive_env_int(name: str, default: int) -> int:
+    """数值环境变量：正数才生效，非法 / 非正回退默认（config 同口径清洗）。
+
+    多 worker / 同出口多实例共享一个客户端 IP 时，进程内闸门会按进程数
+    放大（并发 5×N、每分钟 120×N），越过 Open-Meteo 的上限触发 429 并把
+    城市短时降级；部署方可用这两个变量按进程数下调每进程额度。
+    """
+    try:
+        from config import _env_int
+
+        value = _env_int(name, default)
+    except Exception:  # noqa: BLE001 - 配置模块异常按默认值
+        return default
+    return value if value > 0 else default
+
+
 # 全进程上游请求窗口上限：/api/weather 有按 IP 的桶，但对话链路（query-info
 # 的 fetch_weather）不受它约束——没有全局限额时轮换城市名即可把 Open-Meteo
 # 免费额度（约 600/分钟、5000/小时）打爆，所有用户的天气一起退化
-_UPSTREAM_MAX_PER_MINUTE = 120
+_UPSTREAM_MAX_PER_MINUTE = _positive_env_int(
+    "WEATHER_UPSTREAM_MAX_PER_MINUTE", 120
+)
 _upstream_calls: deque[float] = deque()
 # Open-Meteo 免费 API 对同一客户端超过 5 个并发上游请求直接 429（排队中的
 # 也计入）：Web 线程池 8 worker 加技能侧每会话 4 worker，跨城市并发未命中
 # 会越过阈值，把一次瞬时 429 固化成一分钟的失败缓存
-_UPSTREAM_MAX_IN_FLIGHT = 5
+_UPSTREAM_MAX_IN_FLIGHT = _positive_env_int("WEATHER_UPSTREAM_MAX_IN_FLIGHT", 5)
 _upstream_slots = threading.BoundedSemaphore(_UPSTREAM_MAX_IN_FLIGHT)
 # 中文城市名的地理编码（language=zh）对境外城市排序很差：「罗马」只命中
 # 澳大利亚同名小镇、「东京」命中江苏村庄、「纽约」直接零结果。常去的境外

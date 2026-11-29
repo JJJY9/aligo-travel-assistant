@@ -120,6 +120,11 @@ class CheckpointStore:
         return self.root / f"{self._digest(key)}.json"
 
     def _read(self, path: Path) -> dict[str, Any] | _Unreadable | None:
+        # 先取 stat 身份：解析失败后的清理必须按身份复核——读取与 unlink
+        # 之间另一实例可能已用 os.replace 提交了新检查点，裸 unlink 会删掉
+        # 那份新鲜条目。stat 失败不在此下结论，read_text 仍区分「不存在 /
+        # 暂时不可读」
+        stat_result = self._stat_or_none(path)
         try:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -147,11 +152,9 @@ class CheckpointStore:
         try:
             data = json.loads(raw)
         except ValueError:  # JSONDecodeError / UnicodeDecodeError：确实损坏
-            # 损坏：移出，避免每次重试都撞同一个坏文件
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            # 损坏：移出，避免每次重试都撞同一个坏文件。按 stat 身份复核，
+            # 并发实例刚提交的新文件不能被误删
+            self._unlink_if_unchanged(path, stat_result)
             return None
         return data if isinstance(data, dict) else None
 
@@ -217,12 +220,14 @@ class CheckpointStore:
             cached = self._owner_cache.get(name)
             if cached is None:
                 payload = self._read(path)
-                cached = (
-                    str(payload.get("owner_hash") or "")
-                    if isinstance(payload, dict)
-                    else ""
-                )
-            self._owner_cache[name] = cached
+                if isinstance(payload, dict):
+                    cached = str(payload.get("owner_hash") or "")
+                    self._owner_cache[name] = cached
+                else:
+                    # _UNREADABLE / None：本次按共享桶参与计数，但不缓存——
+                    # 瞬时不可读被当成空归属永久钉死，会让公平淘汰误算
+                    # 受害者；文件恢复可读后应重新解析真实归属
+                    cached = ""
             owners[name] = cached
         while len(entries) > self.max_entries:
             # 全局 FIFO 会让任一用户的写入把另一用户在途回合的检查点挤出，

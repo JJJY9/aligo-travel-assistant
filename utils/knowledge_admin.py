@@ -185,6 +185,12 @@ class _ReadWriteLock:
         with self._cond:
             return self._writer or self._readers > 0
 
+    def writer_waiting(self) -> bool:
+        """是否有写者正在等待写锁（长只读扫描据此提前让出，避免把
+        普通写请求误判成「知识库正在写入」）。非阻塞、不改变锁状态。"""
+        with self._cond:
+            return self._writers_waiting > 0
+
     # 兼容 `with _WRITE_LOCK:`（测试 / 外部调用方模拟「库正在写入」）
     def __enter__(self) -> "_ReadWriteLock":
         self.acquire()
@@ -234,6 +240,18 @@ def _write_lock(timeout: float = _WRITE_LOCK_TIMEOUT_SEC):
         yield
     finally:
         _WRITE_LOCK.release_write()
+
+
+def knowledge_write_pending() -> bool:
+    """是否有写者正等待写锁。
+
+    长只读扫描（如聊天链路的 BM25 索引重建，可跨数秒全表扫描）在扫描
+    循环里查询本函数并提前放弃：否则写者要等满读锁释放，超过 1 秒预算
+    就会被误判为「知识库正在写入」返回 503，而实际只是检索在读。
+    """
+    return _WRITE_LOCK.writer_waiting()
+
+
 _agent: Any = None
 # 检索路径专用的只读 Agent（create_if_missing=False）：语义检索不会在
 # 「库存在但集合缺失」时静默创建空集合、把未初始化伪装成 0 结果

@@ -4510,6 +4510,13 @@ def run_user_import_standalone(
                             int(counts.get(key) or 0)
                             - len(rolled_back_sessions & applied_keys),
                         )
+                # 净零导入（新增条数恰等于迟到回滚条数）会让 Web 侧
+                # 「条数 + 首尾」指纹回到原值：推进跨进程版本，让其它
+                # worker 的会话聚合 / 用量缓存立即失效（与 /api/import
+                # finally 同口径）
+                from context.storage import bump_session_cache_version
+
+                bump_session_cache_version(user_id)
         except PartialImportError as exc:
             # 已提交的部分必须如实报告：只说「失败」会让用户以为整份
             # 没导入而换文件 / 丢弃备份，数据停留在半份状态

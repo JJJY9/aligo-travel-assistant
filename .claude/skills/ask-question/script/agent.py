@@ -114,6 +114,10 @@ class _Bm25OverLimitError(RuntimeError):
     """片段数超过 BM25 扫描上限：确定性失败，短期重试没有恢复价值。"""
 
 
+class _Bm25ScanAborted(RuntimeError):
+    """写者在等待写锁：长扫描主动让出，避免写请求被误判为「正在写入」。"""
+
+
 def _bm25_key_lock(key: tuple[str, str]) -> threading.Lock:
     with _BM25_CACHE_LOCK:
         return _BM25_KEY_LOCKS.setdefault(key, threading.Lock())
@@ -719,6 +723,10 @@ class RAGKnowledgeAgent(AgentBase):
                     limit=search_limit,
                     output_fields=["id", "content", "metadata"]
                 )
+                # 向量候选的快照版本：BM25 索引在锁外构建 / 复用，若两次
+                # 取数之间发生知识写入，旧向量候选与新 BM25 索引不可融合
+                # （同组旧 / 新分片会一起进入回答），本次退回纯向量
+                vector_epoch = bm25_cache_epoch()
 
             # 格式化结果
             retrieved_docs = []
@@ -740,7 +748,8 @@ class RAGKnowledgeAgent(AgentBase):
 
             if hybrid and retrieved_docs:
                 retrieved_docs = self._hybrid_search(
-                    query, retrieved_docs, k, min_distance
+                    query, retrieved_docs, k, min_distance,
+                    vector_epoch=vector_epoch,
                 )
 
             # 查询原文（用户问题）不以 INFO 明文进日志，只记条数与长度
@@ -831,20 +840,37 @@ class RAGKnowledgeAgent(AgentBase):
             # 包扫描，建索引 / 融合 / 精排仍在锁外；拿不到读锁按「本次不
             # 重建」退回纯向量，且不写失败退避（写结束即可重试）。
             busy_types: tuple[type[BaseException], ...] = ()
+            should_abort = None
             try:
-                from utils.knowledge_admin import KnowledgeBusyError, _read_lock
+                from utils.knowledge_admin import (
+                    KnowledgeBusyError,
+                    _read_lock,
+                    knowledge_write_pending,
+                )
 
                 scan_lock = _read_lock()
                 busy_types = (KnowledgeBusyError,)
+                should_abort = knowledge_write_pending
             except Exception:  # noqa: BLE001 - 维护模块不可用时保持原行为
                 scan_lock = contextlib.nullcontext()
+            # 冷加载放在读锁外：Milvus Lite 新会话首次 load 可能较慢，放在
+            # 锁内会白白耗尽写者的 1 秒预算（search_knowledge 正常情况下
+            # 已加载，这里通常是 no-op）
+            with contextlib.suppress(Exception):
+                self.milvus_client.load_collection(self.collection_name)
             try:
                 with scan_lock:
                     # 锁内重取版本号：持读锁期间写者无法变更，据此缓存安全
                     epoch = bm25_cache_epoch()
-                    rows = self._fetch_all_documents(max_docs)
+                    rows = self._fetch_all_documents(
+                        max_docs, should_abort=should_abort
+                    )
                 index = BM25Index(rows)
             except Exception as exc:  # noqa: BLE001 - 混合检索是增强项
+                if isinstance(exc, _Bm25ScanAborted):
+                    # 写者在等待：主动让出读锁（不写失败退避，写结束即可重试）
+                    logger.info("%s", exc)
+                    return None
                 if busy_types and isinstance(exc, busy_types):
                     logger.info("知识库正在写入，本次混合检索退回纯向量")
                     return None
@@ -875,8 +901,17 @@ class RAGKnowledgeAgent(AgentBase):
             )
             return index
 
-    def _fetch_all_documents(self, max_docs: int) -> list[dict]:
-        """用 query_iterator 分页拉取全量片段（超过上限则放弃混合检索）。"""
+    def _fetch_all_documents(self, max_docs: int, should_abort=None) -> list[dict]:
+        """用 query_iterator 分页拉取全量片段（超过上限则放弃混合检索）。
+
+        ``should_abort``：可选无参回调；扫描前与每批之前调用，返回 True
+        时抛 ``_Bm25ScanAborted`` 主动让出读锁（写者在排队时最多等一个
+        批次，而不是整段全表扫描）。
+        """
+        if should_abort is not None and should_abort():
+            raise _Bm25ScanAborted(
+                "知识库有写操作在等待，本次混合检索退回纯向量"
+            )
         with contextlib.suppress(Exception):
             self.milvus_client.load_collection(self.collection_name)
         iterator = self.milvus_client.query_iterator(
@@ -888,6 +923,10 @@ class RAGKnowledgeAgent(AgentBase):
         rows: list[dict] = []
         try:
             while True:
+                if should_abort is not None and should_abort():
+                    raise _Bm25ScanAborted(
+                        "知识库有写操作在等待，本次混合检索退回纯向量"
+                    )
                 batch = iterator.next()
                 if not batch:
                     break
@@ -916,8 +955,15 @@ class RAGKnowledgeAgent(AgentBase):
         vector_docs: list[dict],
         top_k: int,
         min_distance: float | None = None,
+        *,
+        vector_epoch: int | None = None,
     ) -> list[dict]:
-        """向量 + BM25 → RRF 融合 → 可选重排；任何一步失败都退回向量结果。"""
+        """向量 + BM25 → RRF 融合 → 可选重排；任何一步失败都退回向量结果。
+
+        ``vector_epoch``：取向量候选时捕获的 BM25 缓存版本。索引构建 /
+        复用之后版本若已变化（中途发生知识写入），两份候选来自不同数据
+        版本，RRF 会把同组新旧分片一起融合进回答——此时退回纯向量。
+        """
         def _vector_fallback() -> list[dict]:
             # 回退纯向量时同样执行证据门槛（公开契约：先按 distance 过滤
             # 再截断）；此前三个回退分支直接切片，min_distance 被静默忽略，
@@ -940,6 +986,10 @@ class RAGKnowledgeAgent(AgentBase):
             return _vector_fallback()
         index = self._get_bm25_index()
         if index is None or not len(index):
+            return _vector_fallback()
+        if vector_epoch is not None and bm25_cache_epoch() != vector_epoch:
+            # 两次取数之间有知识写入：旧向量候选与新 BM25 索引不可融合
+            logger.info("向量候选与 BM25 索引版本不一致，本次退回纯向量")
             return _vector_fallback()
         try:
             bm25_hits = index.search(query, candidates)
@@ -1010,7 +1060,7 @@ class RAGKnowledgeAgent(AgentBase):
             candidates = int(RAG_CONFIG.get("rerank_candidates", 20) or 20)
         except Exception:  # noqa: BLE001 - 配置异常视为未启用
             return documents
-        if not model_name or self._reranker_failed:
+        if not model_name:
             return documents
         if self._looks_like_filesystem_path(model_name):
             # 与嵌入模型同一解析口径：CrossEncoder 只按进程 CWD 解析
@@ -1029,6 +1079,19 @@ class RAGKnowledgeAgent(AgentBase):
                 )
                 if resolved is not None:
                     model_name = str(resolved.resolve())
+        if self._reranker_failed and self._reranker is None:
+            # 本实例曾加载失败被闩死，但共享层可能已由其它实例成功加载：
+            # 只窥视已就绪的模型（不发起新加载），命中则自愈
+            try:
+                from utils.reranker_model import peek_shared_cross_encoder
+
+                shared = peek_shared_cross_encoder(model_name)
+            except Exception:  # noqa: BLE001 - 窥视失败按仍不可用
+                shared = None
+            if shared is None:
+                return documents
+            self._reranker = shared
+            self._reranker_failed = False
         if self._reranker is None:
             try:
                 # 进程级共享：Web 每个会话各有一个 RAGKnowledgeAgent 实例，

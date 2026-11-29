@@ -284,6 +284,105 @@ def reset_pref_version_failure() -> None:
     _pref_version_failed_until = 0.0
 
 
+# 会话列表 / 用量缓存的跨进程版本键：导入 + 迟到删除回滚可能让「条数 +
+# 首尾」指纹回到原值（净零），执行导入的进程本地失效无法通知其它 worker。
+# 与 aligo:prefver 同一约定：导入结束后 INCR，读侧把版本并入缓存指纹。
+_SESSION_VERSION_KEY_PREFIX = "aligo:sessver"
+_SESSION_VERSION_TTL_SEC = 86400
+_SESSION_VERSION_FAILURE_COOLDOWN_SEC = 60.0
+_session_version_failed_until = 0.0
+
+# INCR 与 EXPIRE 同一脚本：两条命令之间断开会留下无 TTL 的永久版本键
+_SESSION_VERSION_BUMP_LUA = """
+redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+return 1
+"""
+
+
+def session_version_client() -> Any | None:
+    """会话版本键专用客户端：操作失败后的冷却期内直接返回 None。"""
+    if time.monotonic() < _session_version_failed_until:
+        return None
+    return get_shared_redis_client()
+
+
+def note_session_version_failure(exc: BaseException) -> None:
+    """会话版本操作失败：进入 60 秒本地冷却，并同步 Redis 可用性标记。"""
+    global _session_version_failed_until
+    _session_version_failed_until = (
+        time.monotonic() + _SESSION_VERSION_FAILURE_COOLDOWN_SEC
+    )
+    note_redis_operation_failure(exc)
+
+
+def note_session_version_success() -> None:
+    """会话版本操作成功：复位 Redis 可用性标记（健康接口口径）。"""
+    try:
+        from context.short_term_memory import note_redis_operation_success
+
+        note_redis_operation_success()
+    except Exception:  # noqa: BLE001 - 标记失败不影响主流程
+        pass
+
+
+def reset_session_version_failure() -> None:
+    """清空会话版本冷却（测试隔离 / 配置热更新）。"""
+    global _session_version_failed_until
+    _session_version_failed_until = 0.0
+
+
+def read_session_cache_version(user_id: str) -> str | None:
+    """读取跨进程会话缓存版本；未配置 Redis / 读取失败返回 None。
+
+    键不存在按 "0" 处理（与首次导入前一致）；读取失败退回进程内指纹
+    语义，不能把故障当成「版本变了」让每次请求都全量重算。
+    """
+    try:
+        client = session_version_client()
+        if client is None:
+            return None
+        raw = client.get(f"{_SESSION_VERSION_KEY_PREFIX}:{user_id}")
+    except Exception as exc:  # noqa: BLE001 - Redis 故障退回本地指纹
+        note_session_version_failure(exc)
+        return None
+    note_session_version_success()
+    if raw is None:
+        return "0"
+    if isinstance(raw, bytes):
+        return raw.decode("ascii", "replace")
+    return str(raw)
+
+
+def bump_session_cache_version(
+    user_id: str, *, force: bool = False
+) -> bool:
+    """推进跨进程会话缓存版本（导入 / 迟到回滚结束后调用）。
+
+    ``force=True`` 跳过失败冷却真实尝试一次；失败返回 False，不影响
+    调用方的主流程（缓存最多停留到 TTL 过期）。
+    """
+    try:
+        client = (
+            get_shared_redis_client()
+            if force
+            else session_version_client()
+        )
+        if client is None:
+            return False
+        client.eval(
+            _SESSION_VERSION_BUMP_LUA,
+            1,
+            f"{_SESSION_VERSION_KEY_PREFIX}:{user_id}",
+            str(_SESSION_VERSION_TTL_SEC),
+        )
+    except Exception as exc:  # noqa: BLE001 - 版本推进失败不阻断导入
+        note_session_version_failure(exc)
+        return False
+    note_session_version_success()
+    return True
+
+
 def create_short_term_memory(
     session_id: str, max_turns: int = 10, user_id: str = ""
 ) -> ShortTermStore:
@@ -465,6 +564,7 @@ def reset_failure_cache() -> None:
         _redis_generation += 1
     reset_redis_degraded()
     reset_pref_version_failure()
+    reset_session_version_failure()
 
 
 def _probe_postgres_backend(dsn: str) -> bool:
