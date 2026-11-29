@@ -931,9 +931,57 @@ def test_send_message_http_error_not_connection_interruption():
         # 回车重发出现两条相同的提问气泡
         assert data["users"] == 0, data
         assert any("请求过于频繁" in t or "正在进行" in t for t in data["toasts"]), data
+        # 原因不能只在 2 秒 toast 里：保留可回看、可播报的持久错误块
+        errors = data.get("turnErrors") or []
+        assert len(errors) == 1, data
+        assert (
+            "请求过于频繁" in errors[0]["bubble"] or "正在进行" in errors[0]["bubble"]
+        ), errors
+        assert errors[0]["tracing"] is False, errors
     resend = results["resendRateLimited"]
     assert resend["afterResend"]["users"] == 1, resend
+    # 新回合开始即清除上一轮的错误块
+    assert resend["afterResend"]["turnErrors"] == 0, resend
     print("✓ HTTP 错误不再触发停止对账 / 连接异常，重发不重复气泡")
+
+
+def test_busy_send_shows_feedback():
+    """生成中按 Enter：不静默吞掉，提示可播报且草稿不丢。"""
+    results = _run_harness("a11yRound")
+    busy = results["busy"]
+    assert busy["toasts"] == ["请等待当前回复完成"], busy
+    assert busy["fetchCalls"] == 0, busy
+    assert busy["inputKept"] == "草稿", busy
+    empty = results["empty"]
+    assert empty["toasts"] == [], empty
+    assert empty["fetchCalls"] == 0, empty
+    print("✓ 生成中发送给出反馈，空消息仍静默")
+
+
+def test_form_hidden_and_composer_focus_restore():
+    """表单隐藏 / 发送移除按钮后的焦点只在落空时回补，不抢用户焦点。"""
+    results = _run_harness("a11yRound")
+    form = results["formFocus"]
+    assert form["inside"] == ["fallback"], form
+    assert form["body"] == ["fallback"], form
+    assert form["other"] == [], form
+    composer = results["composerFocus"]
+    assert composer["body"] == 1, composer
+    assert composer["button"] == 0, composer
+    assert composer["modal"] == 0, composer
+    print("✓ 表单 / 发送后的焦点回补不抢焦点")
+
+
+def test_history_heading_and_list_summary():
+    """侧栏分组 h3 有 sr-only h2 上级标题，列表摘要进入 live region。"""
+    results = _run_harness("a11yRound")
+    heading = results["historyHeading"]
+    assert heading["tag"] == "H2", heading
+    assert heading["srOnly"] is True, heading
+    assert heading["text"] == "对话列表", heading
+    assert heading["groupHeadings"] and all(tag == "H3" for tag in heading["groupHeadings"]), heading
+    assert heading["status"] == "共 2 条会话，已显示 2 条", heading
+    print("✓ 侧栏标题层级与列表摘要")
 
 
 def test_sse_eof_tail_frame_is_dispatched():
@@ -1611,8 +1659,9 @@ def test_user_switch_storage_failure_warns_and_keeps_old_account():
     assert switched["userId"] == "bob", switched
     assert switched["local"] == "alice", "不得静默覆盖旧账号"
     assert switched["toasts"], switched
-    assert "未能保存" in switched["toasts"][0], switched
-    assert switched["toasts"][0] != "已切换用户", switched
+    # 切换开始先播报「正在切换到 …」进度，收尾提示必须说明持久化失败
+    assert any("未能保存" in text for text in switched["toasts"]), switched
+    assert switched["toasts"][-1] != "已切换用户", switched
     assert data["reload"] == "alice", data
     print("✓ 切换用户存储失败时明确提示且不谎称持久化")
 
@@ -2034,6 +2083,9 @@ if __name__ == "__main__":
     test_trips_dedupe_panel_flow()
     test_startup_stale_session_not_used_after_failed_click()
     test_send_message_http_error_not_connection_interruption()
+    test_busy_send_shows_feedback()
+    test_form_hidden_and_composer_focus_restore()
+    test_history_heading_and_list_summary()
     test_startup_does_not_override_user_session_click()
     test_knowledge_eval_panel_states()
     test_panel_fixes_cursor_stale_session_and_import_batches()

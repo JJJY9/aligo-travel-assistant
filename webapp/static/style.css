@@ -11,6 +11,9 @@
   --ink-3: #5f727a;
   --line: #e2e9e8;
   --line-strong: #cfdad9;
+  /* 表单控件边框专用：--line / --line-strong 还用于卡片等非控件描边，
+     直接加深会全站视觉漂移；控件边界需对底色 ≥3:1 */
+  --field-line: #7d8f8c;
   --accent: #c44720;
   --accent-strong: #b83f1c;
   --accent-fill: #c44720;
@@ -47,6 +50,7 @@
   --ink-3: #7f9492;
   --line: #1f3338;
   --line-strong: #2b434a;
+  --field-line: #6c828a;
   --accent: #ff6b3d;
   --accent-strong: #ff8259;
   --accent-fill: #cc461a;
@@ -90,7 +94,7 @@ button:disabled { cursor: default; }
 a { color: var(--teal); }
 [hidden] { display: none !important; }
 ::selection { background: var(--accent-soft); color: var(--accent-text); }
-mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; padding: 0 1px; }
+mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; padding: 0 1px; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 2px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
@@ -222,6 +226,9 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 }
 .search input::placeholder { color: var(--sidebar-muted); }
 .search input::-webkit-search-cancel-button { filter: invert(0.6); }
+/* 搜索框底色是深青叠加 4% 白，全局 --accent 焦点圈在其上仅约 2.9:1：
+   键盘落点改用侧栏前景色（≈12:1） */
+.search input:focus-visible { outline: 2px solid var(--sidebar-ink); outline-offset: 2px; }
 
 .upcoming {
   display: block;
@@ -316,6 +323,11 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 }
 .hi-title {
   display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -334,6 +346,9 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   font-size: 11px;
   color: var(--sidebar-muted);
 }
+/* 深色主题下 --sidebar-muted 经行级 0.82 透明度合成后仅约 4.15:1：
+   摘要文字提亮到浅色主题同款 muted 值后两主题均过 AA */
+[data-theme="dark"] .hi-snippet { color: #92a6a5; }
 
 .hi-actions {
   position: absolute;
@@ -352,6 +367,8 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   opacity: 1;
   pointer-events: auto;
 }
+/* 键盘焦点进入行内时解除行级 0.82 透明度：否则焦点轮廓被合成压到 3:1 以下 */
+.history-item:focus-within { opacity: 1; }
 .hi-actions button {
   display: grid;
   place-items: center;
@@ -460,9 +477,9 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   color: var(--ink-3);
   white-space: nowrap;
 }
-.health i { width: 7px; height: 7px; border-radius: 50%; background: var(--line-strong); }
-.health.ok i { background: #1f9d6b; box-shadow: 0 0 0 3px rgba(31, 157, 107, 0.14); }
-.health.warn i { background: #d68b16; box-shadow: 0 0 0 3px rgba(214, 139, 22, 0.16); }
+.health i { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
+.health.ok i { background: #17805a; box-shadow: 0 0 0 3px rgba(23, 128, 90, 0.14); }
+.health.warn i { background: #a86400; box-shadow: 0 0 0 3px rgba(168, 100, 0, 0.16); }
 .health.err i { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
 
 .scroll { flex: 1; overflow-y: auto; }
@@ -549,7 +566,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   max-height: 220px;
   resize: vertical;
   padding: 8px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.45);
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.1);
   color: var(--user-ink);
@@ -557,11 +574,11 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   font-size: 14.5px;
   line-height: 1.6;
 }
-.user-edit-input:focus { outline: none; border-color: var(--accent); }
+.user-edit-input:focus { outline: none; border-color: var(--user-ink); }
 .user-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .user-edit-actions button {
   padding: 5px 11px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.45);
   border-radius: 8px;
   background: transparent;
   color: var(--user-ink);
@@ -779,7 +796,22 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 }
 .stop.done .stop-dot { border-color: var(--teal); background: var(--teal); }
 .stop.error .stop-dot { border-color: var(--danger); background: var(--danger); }
-.stop.pending { opacity: 0.6; }
+/* done / error 除色相外补形状线索：色觉障碍用户不能只靠颜色区分终态 */
+.stop.done .stop-dot::before,
+.stop.error .stop-dot::before {
+  position: absolute;
+  inset: -2px;
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--surface);
+}
+.stop.done .stop-dot::before { content: "✓"; }
+.stop.error .stop-dot::before { content: "×"; }
+/* 待执行用虚线圆点而非整项 opacity：opacity 会把文字压到 2.4:1 以下 */
+.stop.pending .stop-dot { border-style: dashed; border-color: var(--ink-3); }
 .stop-body { min-width: 0; }
 .stop-time {
   flex: none;
@@ -900,7 +932,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 .field input {
   width: 100%;
   padding: 9px 12px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--field-line);
   border-radius: 10px;
   background: var(--bg);
   outline: 0;
@@ -988,6 +1020,25 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   border: 0;
 }
 
+/* 键盘用户从侧栏回到输入区无需反向穿过整份历史：首个可聚焦元素即跳转链接 */
+.skip-link {
+  position: fixed;
+  left: 8px;
+  top: -64px;
+  z-index: 100;
+  padding: 8px 12px;
+  border-radius: 0 0 8px 8px;
+  background: var(--accent-fill);
+  color: #fff;
+  font-size: 13px;
+  text-decoration: none;
+}
+.skip-link:focus-visible { top: 8px; }
+
+/* 字段级校验错误：与 aria-describedby 关联的就近错误文本 */
+.field-error { color: var(--danger); font-size: 12px; line-height: 1.4; }
+.trip-form-row .field-error { flex-basis: 100%; }
+
 .pref-list { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .pref-row {
   display: flex;
@@ -1036,12 +1087,23 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 .hi-input:focus-visible,
 .pref-input:focus-visible,
 .user-edit-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* 用户气泡是深色底：--accent 焦点圈在其上不足 3:1，改用气泡前景色 */
+.msg.user .user-edit-input:focus-visible { outline-color: var(--user-ink); }
 
 .trip-list { display: flex; flex-direction: column; gap: 6px; }
 /* 右侧预留「编辑 / 日历 / 删除」三个按钮的宽度（3×24 + 2×2 间距 + 6 右边距），
    触屏设备上按钮常显，预留不足会盖住日期文本 */
 .trip { position: relative; padding: 8px 86px 8px 10px; border-radius: 9px; background: var(--bg); font-size: 12.5px; }
 .trip-route { display: flex; justify-content: space-between; gap: 10px; font-weight: 600; }
+/* 有对应会话时路线本身是按钮：复位原生按钮外观，保留布局 */
+button.trip-route {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
 /* 窄屏：路线不折行（否则「杭 / 州」被拆断），长用途 / 描述在右侧换行；
    首列必须可收缩并省略，否则超长机场名会把右侧用途列压成单字竖排 */
 .trip-route span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1107,7 +1169,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 .trip-filter .trip-status-filter {
   flex: none;
   padding: 6px 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 8px;
   background: var(--surface);
   color: var(--ink);
@@ -1309,7 +1371,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   min-height: 54px;
   resize: vertical;
   padding: 8px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 9px;
   background: var(--surface);
   color: var(--ink);
@@ -1321,7 +1383,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   flex: 1 1 160px;
   min-width: 0;
   padding: 6px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 9px;
   background: var(--surface);
   color: var(--ink);
@@ -1336,7 +1398,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   width: 100%;
   margin-bottom: 8px;
   padding: 6px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 9px;
   background: var(--surface);
   color: var(--ink);
@@ -1346,7 +1408,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   width: 100%;
   margin-bottom: 8px;
   padding: 6px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 9px;
   background: var(--surface);
   color: var(--ink);
@@ -1405,7 +1467,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   flex: 1;
   min-width: 0;
   padding: 6px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 9px;
   background: var(--surface);
   color: var(--ink);
@@ -1414,7 +1476,7 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
 .trip-form-row select {
   flex: none;
   padding: 6px 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 9px;
   background: var(--surface);
   color: var(--ink);
@@ -1471,3 +1533,19 @@ mark { background: rgba(224, 85, 43, 0.2); color: inherit; border-radius: 3px; p
   background: rgba(255, 255, 255, 0.05);
 }
 .archived-toggle .icon { width: 13px; height: 13px; }
+
+/* ---------- 强制色模式（Windows 高对比度） ----------
+   只用系统色关键字：状态指示器不能依赖自定义底色，否则在 Canvas 上
+   完全隐形；形状 / 描边差异同时替色相传达 done / warn / error。 */
+@media (forced-colors: active) {
+  .health i, .trace-status, .stop-dot { border: 1px solid CanvasText; }
+  .health i { background: Canvas; }
+  .health.ok i, .trace.done .trace-status, .stop.done .stop-dot, .usage-bar { background: Highlight; }
+  .health.warn i { background: GrayText; }
+  .health.err i, .trace.error .trace-status, .stop.error .stop-dot { background: LinkText; }
+  .trace.running .trace-status { border-top-color: Highlight; }
+  .stop.pending .stop-dot { border-style: dotted; }
+  .usage-bar { border: 1px solid CanvasText; }
+  .usage-bar.empty { background: Canvas; }
+  .msg-flash .bubble { outline: 2px solid Highlight; outline-offset: 2px; }
+}
