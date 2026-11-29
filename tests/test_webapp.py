@@ -19262,6 +19262,36 @@ def test_trips_dedupe_lock_timeout_refunds_quota(monkeypatch):
     print("✓ 去重取锁失败归还写桶 / 读桶额度")
 
 
+def test_trips_dedupe_read_rejection_refunds_write_bucket():
+    """真实去重先扣写桶后读桶 429：读桶拒绝时归还写桶（零工作拒绝不计费）。"""
+    from utils.rate_limit import RateLimiter
+
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+    state.write_limiter = RateLimiter(limit=3, window_sec=60)
+    state.read_limiter = RateLimiter(limit=1, window_sec=60)
+    client = TestClient(app)
+    assert state.read_limiter.check("testclient") is None, "先耗尽读桶"
+    rejected = client.post(
+        "/api/trips/dedupe",
+        json={"user_id": "u-dedupe-read", "dry_run": False},
+    )
+    assert rejected.status_code == 429, rejected.text[:300]
+    assert "数据读取过于频繁" in rejected.json()["detail"]
+    assert state.write_limiter.status("testclient")[0] == 3, (
+        "读桶拒绝发生在任何计划 / 删除之前，必须归还刚记的写桶"
+    )
+    preview = client.post(
+        "/api/trips/dedupe",
+        json={"user_id": "u-dedupe-read", "dry_run": True},
+    )
+    assert preview.status_code == 429, preview.text[:300]
+    assert state.write_limiter.status("testclient")[0] == 3, (
+        "dry_run 未记写桶，读桶拒绝时写桶保持原样"
+    )
+    print("✓ 去重读桶拒绝归还写桶额度")
+
+
 def test_user_bucket_late_rejection_refunds_ip_bucket():
     """并发下用户桶迟到拒绝：刚记的 IP 桶名额要归还。"""
     from utils.rate_limit import RateLimiter
@@ -19591,6 +19621,71 @@ def test_slow_body_on_api_times_out_with_408(monkeypatch):
     assert starts and starts[-1][0] == 408, events
     assert starts[-1][1] == b"close", events
     print("✓ 慢速请求体 408 并关闭连接")
+
+
+def test_streaming_response_not_killed_by_body_read_timeout(monkeypatch):
+    """流式响应期间声明但未发完的请求体：读体截止不能取消响应或补发 408。"""
+    from webapp import server as server_module
+    from webapp.server import BodySizeLimitMiddleware
+
+    monkeypatch.setattr(server_module, "BODY_READ_TIMEOUT_SEC", 0.05)
+    starts: list[int] = []
+    finished = {"body": False, "cancelled": False}
+
+    async def inner_app(scope, receive, send):
+        # 与 StreamingResponse 在 ASGI spec 2.3 下的断连监听同形：整条流
+        # 期间反复 await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send(
+            {"type": "http.response.body", "body": b"part", "more_body": True}
+        )
+        try:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    break
+        except BaseException:
+            finished["cancelled"] = True
+            raise
+        await send(
+            {"type": "http.response.body", "body": b"", "more_body": False}
+        )
+        finished["body"] = True
+
+    calls = {"n": 0}
+
+    async def receive():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"type": "http.request", "body": b"", "more_body": True}
+        await asyncio.sleep(0.2)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            starts.append(message["status"])
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/sessions/export",
+        "raw_path": b"/api/sessions/export",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-length", b"5"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    middleware = BodySizeLimitMiddleware(inner_app)
+    asyncio.run(asyncio.wait_for(middleware(scope, receive, send), timeout=5))
+    assert starts == [200], f"流式响应不能被读体截止补发拒绝: {starts}"
+    assert finished["body"] and not finished["cancelled"], finished
+    print("✓ 流式响应期间读体截止不误杀")
 
 
 def test_rejections_without_reading_body_close_connection():
@@ -19949,6 +20044,42 @@ def test_weather_busy_maps_503_and_refunds(monkeypatch):
         "本地繁忙未产生可用结果，必须归还天气桶"
     )
     print("✓ 天气本地繁忙映射 503 并归还额度")
+
+
+def test_weather_zero_upstream_stale_refunds_quota(monkeypatch):
+    """零上游的 stale 200（本地降级复用）不消耗 IP 天气桶；真实上游失败仍计费。"""
+    from utils.weather import WeatherResult
+    from webapp import server as server_module
+
+    client = _client()
+    state = client.app.state.aligo
+
+    def zero_stale(city):
+        result = WeatherResult({"city": city, "stale": True})
+        result.zero_upstream = True
+        return result
+
+    monkeypatch.setattr(server_module, "fetch_weather", zero_stale)
+    before = state.weather_limiter.status("testclient")[0]
+    response = client.get("/api/weather", params={"city": "零上游降级测试城"})
+    assert response.status_code == 200, response.text[:300]
+    assert response.json().get("stale") is True
+    assert state.weather_limiter.status("testclient")[0] == before, (
+        "零上游 stale 200 与缓存命中同口径，不消耗天气桶"
+    )
+    assert response.headers.get("X-RateLimit-Remaining") == str(before)
+
+    monkeypatch.setattr(
+        server_module,
+        "fetch_weather",
+        lambda city: {"city": city, "stale": True},
+    )
+    charged = client.get("/api/weather", params={"city": "真实上游失败测试城"})
+    assert charged.status_code == 200, charged.text[:300]
+    assert state.weather_limiter.status("testclient")[0] == before - 1, (
+        "真实上游失败后沿用的 stale 仍按一次上游尝试计费"
+    )
+    print("✓ 零上游 stale 200 归还天气桶（真实失败仍计费）")
 
 
 def test_pending_tombstone_replay_is_single_flight(monkeypatch):

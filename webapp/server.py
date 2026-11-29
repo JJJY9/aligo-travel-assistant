@@ -973,6 +973,9 @@ class BodySizeLimitMiddleware:
         exceeded = False
         timed_out = False
         sent_rejection = False
+        # 响应是否已开始：流式响应（导出 / SSE）开始后 receive() 由框架用于
+        # 监听断连，不能再套读体截止，也不能在已发出的响应头上补发 408/413
+        response_started = False
         route_path = _route_path(scope)
         limit = body_limit_for(route_path, self.max_bytes)
         # 请求是否声明了 body：没有 body 的请求（GET / HEAD / Content-Length: 0）
@@ -992,10 +995,11 @@ class BodySizeLimitMiddleware:
         read_deadline = time.monotonic() + (read_timeout or 0.0)
 
         async def send_rejection(status: int, detail: str) -> None:
-            nonlocal sent_rejection
+            nonlocal sent_rejection, response_started
             if sent_rejection:
                 return
             sent_rejection = True
+            response_started = True
             body = json.dumps({"detail": detail}, ensure_ascii=False).encode(
                 "utf-8"
             )
@@ -1018,6 +1022,10 @@ class BodySizeLimitMiddleware:
             nonlocal received, exceeded, timed_out, body_complete
             if body_complete:
                 return await receive()
+            if response_started:
+                # 已开始响应：receive() 是框架的断连监听，超时异常会取消
+                # 正在发送的流且无法撤回已发出的响应头
+                return await receive()
             # 读体超时与字节计数必须解耦：/api/import 不套读体超时
             # （端点自带 300 秒预算），但它的 64MB 上限同样只能靠这里的
             # 实际读取量截断——分块传输没有 Content-Length，中间件若在
@@ -1027,11 +1035,16 @@ class BodySizeLimitMiddleware:
             else:
                 remaining = read_deadline - time.monotonic()
                 if remaining <= 0:
+                    if response_started:
+                        return await receive()
                     timed_out = True
                     raise _BodyReadTimeout()
                 try:
                     message = await asyncio.wait_for(receive(), remaining)
                 except asyncio.TimeoutError:
+                    if response_started:
+                        # 截止触发的同一时刻响应头已经发出：按断连监听透传
+                        return await receive()
                     timed_out = True
                     raise _BodyReadTimeout() from None
             if message.get("type") == "http.request":
@@ -1046,14 +1059,17 @@ class BodySizeLimitMiddleware:
             return message
 
         async def limited_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
             if exceeded:
                 # 应用可能在捕获异常后照常发送 500 / 200，甚至忽略异常继续
-                # 输出；统一改写为 413，并丢弃其响应体
+                # 输出；统一改写为 413，并丢弃其响应体。响应头已发出时无法
+                # 改写（补发第二个 response.start 会触发 ASGI 协议错误）
                 if message.get("type") == "http.response.start":
-                    await send_rejection(
-                        413,
-                        f"请求体过大（上限 {limit // (1024 * 1024)} MB）",
-                    )
+                    if not response_started:
+                        await send_rejection(
+                            413,
+                            f"请求体过大（上限 {limit // (1024 * 1024)} MB）",
+                        )
                 elif message.get("type") not in (
                     "http.response.body",
                     "http.response.trailers",
@@ -1062,13 +1078,16 @@ class BodySizeLimitMiddleware:
                 return
             if timed_out:
                 if message.get("type") == "http.response.start":
-                    await send_rejection(408, "请求体读取超时，请重试")
+                    if not response_started:
+                        await send_rejection(408, "请求体读取超时，请重试")
                 elif message.get("type") not in (
                     "http.response.body",
                     "http.response.trailers",
                 ):
                     await send(message)
                 return
+            if message.get("type") == "http.response.start":
+                response_started = True
             if (
                 message.get("type") == "http.response.start"
                 and not body_complete
@@ -1089,12 +1108,13 @@ class BodySizeLimitMiddleware:
             await self.app(scope, limited_receive, limited_send)
         except (_BodyTooLarge, _BodyReadTimeout):
             pass
-        # 应用吞掉异常且没有发出任何响应时，在这里补发拒绝响应
-        if exceeded:
+        # 应用吞掉异常且没有发出任何响应时，在这里补发拒绝响应；响应头
+        # 已发出时无法补发（第二个 response.start 是 ASGI 协议错误）
+        if exceeded and not response_started:
             await send_rejection(
                 413, f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
             )
-        elif timed_out:
+        elif timed_out and not response_started:
             await send_rejection(408, "请求体读取超时，请重试")
 
 
@@ -5983,6 +6003,13 @@ def create_app(model: Any = None) -> FastAPI:
                 detail=detail,
                 headers=None if not_found else {"Retry-After": "5"},
             ) from exc
+        if getattr(data, "zero_upstream", False):
+            # 零上游的 stale 200 与缓存命中 / 429 / 503 退款同口径：本次没有
+            # 访问上游，不应消耗 IP 天气桶。退款后重算额度头，保持 200 形状一致
+            await asyncio.to_thread(_refund_weather_rate_limit, state, request)
+            headers = await asyncio.to_thread(
+                _weather_rate_headers, state, request
+            )
         return JSONResponse(content=jsonable_encoder(data), headers=headers)
 
     @app.get("/api/metrics")
@@ -9092,9 +9119,21 @@ def create_app(model: Any = None) -> FastAPI:
             # 只做全量扫描，按读桶限速即可。先查写桶再查读桶：被写限拒绝
             # 的请求不消耗读额度
             await asyncio.to_thread(_enforce_write_rate_limit, state, request)
-        response.headers.update(
-            await asyncio.to_thread(_enforce_read_rate_limit, state, request)
-        )
+        try:
+            response.headers.update(
+                await asyncio.to_thread(
+                    _enforce_read_rate_limit, state, request
+                )
+            )
+        except HTTPException:
+            # 读桶拒绝发生在任何计划 / 删除工作之前：归还刚记的写桶，与
+            # 写桶拒绝不消耗读桶、取锁失败回退额度同口径（dry_run 未记
+            # 写桶，不退还）
+            if not dry_run:
+                await asyncio.to_thread(
+                    _refund_write_rate_limit, state, request
+                )
+            raise
 
         def _run() -> dict[str, Any]:
             store = _open_long_term(user_id, strict=True)
