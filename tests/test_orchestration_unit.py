@@ -3439,6 +3439,97 @@ def test_update_memory_backfills_origin_on_existing_trip():
     print("✓ 后续补出发地时补齐旧行程（不重复建档）")
 
 
+def test_update_memory_matches_slash_date_history_row():
+    """历史行的斜杠日期按身份口径参与同趟匹配（补出发地不重复建档）。"""
+    memory = _StubMemory()
+    memory.long_term.save_trip_history(
+        {
+            "origin": "",
+            "destination": "杭州",
+            "start_date": "2026/03/11",
+            "end_date": "2026-03-12",
+        }
+    )
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "success",
+                "data": {
+                    "origin": "北京",
+                    "destination": "杭州",
+                    "start_date": "2026-03-11",
+                    "end_date": "2026-03-12",
+                },
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {"status": "success", "data": {"itinerary": {"title": "trip"}}},
+        },
+    ]
+    orchestrator._update_memory({}, results)
+    trips = memory.long_term.get_trip_history(limit=None)
+    assert len(trips) == 1, f"斜杠日期历史行应命中补出发地：{trips}"
+    assert trips[0]["origin"] == "北京"
+    # 写入侧严格归一语义不变：不可解析的本轮日期仍按空处理
+    from agents.orchestration_agent import _trip_identity_date, _trip_date
+
+    assert _trip_identity_date("2026/03/11") == "2026-03-11"
+    assert _trip_date("2026/03/11") == ""
+    print("✓ 历史斜杠日期参与同趟识别")
+
+
+def test_update_memory_records_trip_conflicts():
+    """对话落库后记录与既有行程的日期重叠（与 Web 手动入口同口径）。"""
+    memory = _StubMemory()
+    memory.long_term.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-05",
+        }
+    )
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "success",
+                "data": {
+                    "origin": "北京",
+                    "destination": "南京",
+                    "start_date": "2026-12-02",
+                    "end_date": "2026-12-04",
+                },
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {"status": "success", "data": {"itinerary": {"title": "trip"}}},
+        },
+    ]
+    orchestrator._update_memory({}, results)
+    assert orchestrator._last_trip_conflict_total == 1
+    assert orchestrator._last_trip_conflicts[0]["destination"] == "上海"
+    # 不重叠的新日期：无冲突；重规划同一趟（存储去重命中）不能自报冲突
+    results[0]["result"]["data"].update(
+        {"start_date": "2026-12-10", "end_date": "2026-12-12"}
+    )
+    orchestrator._update_memory({}, results)
+    assert orchestrator._last_trip_conflict_total == 0
+    orchestrator._update_memory({}, results)
+    assert orchestrator._last_trip_conflict_total == 0
+    assert orchestrator._last_trip_conflicts == []
+    print("✓ 对话落库记录行程日期重叠")
+
+
 def test_update_memory_skips_complement_on_ambiguous_trip_id():
     """历史里同一 trip_id 对应多条行程：按 id 盲更会改错行。
 

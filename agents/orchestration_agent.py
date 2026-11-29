@@ -336,6 +336,20 @@ def _trip_date(value: Any) -> str:
     return parsed.date().isoformat()
 
 
+def _trip_identity_date(value: Any) -> str:
+    """历史行程行按身份口径归一日期（斜杠 / 未补零 / ISO 时间戳）。
+
+    读侧 trip_interval 与存储去重都按 ``normalize_identity_date`` 解析
+    （备份恢复保真保留的 ``2026/03/11`` 是合法历史形态）；用写入侧的
+    严格 ``_trip_date`` 比较历史行会永远匹配不上斜杠行，补出发地 / 补
+    返程分支失效后同一趟行程被重复建档。当前轮输入仍走 ``_trip_date``
+    的严格归一（写入侧语义不变）。
+    """
+    from utils.trip_export import normalize_identity_date
+
+    return _trip_date(normalize_identity_date(value))
+
+
 def _trip_id_occurs_once(history: list[dict[str, Any]], trip_id: Any) -> bool:
     """``trip_id`` 在同一份历史里是否唯一。
 
@@ -489,6 +503,10 @@ class OrchestrationAgent(AgentBase):
         # 本轮偏好 / 行程未能写入长期记忆的类型（只记类型名，不回显值）：
         # 调用方据此在回复里提示「已更新」实际没有落库，避免用户以为保存成功
         self._last_memory_write_failures: list[str] = []
+        # 本轮落库行程与既有行程的日期重叠（供回复提示；对话路径此前与
+        # Web / CLI 手动入口口径分叉，重叠行程静默入库无从察觉）
+        self._last_trip_conflicts: list[dict[str, Any]] = []
+        self._last_trip_conflict_total: int = 0
 
     def register_agent(self, agent_name: str, agent: AgentBase):
         """注册子智能体"""
@@ -546,6 +564,9 @@ class OrchestrationAgent(AgentBase):
         self._deferred_epoch = None
         # 记忆写入失败清单同样按轮清零：上一轮的失败不能出现在本轮回显里
         self._last_memory_write_failures = []
+        # 行程重叠提示同样按轮清零
+        self._last_trip_conflicts = []
+        self._last_trip_conflict_total = 0
         if x is None:
             return Msg(
                 name=self.name,
@@ -1912,9 +1933,11 @@ class OrchestrationAgent(AgentBase):
         for trip in trips:
             if normalize_city(_trip_field(trip.get("destination"))) != destination:
                 continue
-            if _trip_date(trip.get("start_date")) != start_date:
+            if _trip_identity_date(trip.get("start_date")) != start_date:
                 continue
-            if (_trip_date(trip.get("end_date")) or start_date) != want_end:
+            if (
+                _trip_identity_date(trip.get("end_date")) or start_date
+            ) != want_end:
                 continue
             existing = _trip_field(trip.get("origin"))
             if existing:
@@ -1924,6 +1947,58 @@ class OrchestrationAgent(AgentBase):
         except Exception:  # noqa: BLE001 - 推断失败退回空串
             home = None
         return _trip_field(home)
+
+    def _record_trip_conflicts(
+        self,
+        trip_id: Any,
+        record: dict[str, Any],
+        start_date: str,
+        end_date: str | None,
+    ) -> None:
+        """记录本轮保存行程与既有行程的日期重叠（仅用于回复提示）。
+
+        与 Web POST/PUT 的保存响应提示同一口径；``find_saved_trip`` 按
+        「id + 关键字段」精确排除本次记录，重规划命中存储去重时不会自报
+        重叠。任何异常只记类型名，不影响保存。
+        """
+        try:
+            from utils.trip_conflicts import (
+                find_saved_trip,
+                trip_conflicts,
+                trip_interval,
+            )
+
+            interval = trip_interval(
+                {"start_date": start_date, "end_date": end_date}
+            )
+            if interval is None:
+                return
+            history = self.memory_manager.long_term.get_trip_history(limit=None)
+            saved = find_saved_trip(history, str(trip_id), record)
+            found = trip_conflicts(
+                history,
+                interval[0],
+                interval[1],
+                exclude_id=str(trip_id),
+                exclude_trip=saved,
+            )
+            self._last_trip_conflict_total = len(found)
+            self._last_trip_conflicts = [
+                {
+                    key: trip.get(key)
+                    for key in (
+                        "trip_id",
+                        "destination",
+                        "start_date",
+                        "end_date",
+                    )
+                }
+                for trip in found[:5]
+            ]
+        except Exception as exc:  # noqa: BLE001 - 冲突提示失败不阻断保存
+            logger.warning(
+                "行程重叠检查失败（%s），不影响保存", type(exc).__name__
+            )
 
     def _update_memory(self, intention_data: dict[str, Any], results: list[dict]):
         """更新记忆系统（本轮全部落库合并为一次重载 + 一次原子写回）。
@@ -1941,6 +2016,8 @@ class OrchestrationAgent(AgentBase):
             return
         # 每轮重新统计：上一轮的失败不能带到本轮回复提示里
         self._last_memory_write_failures = []
+        self._last_trip_conflicts = []
+        self._last_trip_conflict_total = 0
         long_term = getattr(self.memory_manager, "long_term", None)
         batch_factory = getattr(long_term, "write_batch", None)
         if callable(batch_factory):
@@ -2203,9 +2280,11 @@ class OrchestrationAgent(AgentBase):
                             for old in history
                             if normalize_city(str(old.get("destination") or ""))
                             == destination
-                            and _trip_date(old.get("start_date")) == start_date
-                            and _trip_date(old.get("end_date"))
-                            and _trip_date(old.get("end_date")) != start_date
+                            and _trip_identity_date(old.get("start_date"))
+                            == start_date
+                            and _trip_identity_date(old.get("end_date"))
+                            and _trip_identity_date(old.get("end_date"))
+                            != start_date
                             and (
                                 not origin
                                 or normalize_city(str(old.get("origin") or ""))
@@ -2214,7 +2293,9 @@ class OrchestrationAgent(AgentBase):
                         ]
                         # 同日同目的地存在多条不同返程时不猜，保持原行为
                         if len(candidates) == 1:
-                            end_date = _trip_date(candidates[0].get("end_date"))
+                            end_date = _trip_identity_date(
+                                candidates[0].get("end_date")
+                            )
                             if not origin:
                                 origin = normalize_city(
                                     str(candidates[0].get("origin") or "")
@@ -2250,11 +2331,15 @@ class OrchestrationAgent(AgentBase):
                                                 str(old.get("destination") or "")
                                             )
                                             == destination
-                                            and _trip_date(old.get("start_date"))
+                                            and _trip_identity_date(
+                                                old.get("start_date")
+                                            )
                                             == start_date
                                             and (
-                                                _trip_date(old.get("end_date"))
-                                                or _trip_date(
+                                                _trip_identity_date(
+                                                    old.get("end_date")
+                                                )
+                                                or _trip_identity_date(
                                                     old.get("start_date")
                                                 )
                                             )
@@ -2304,10 +2389,10 @@ class OrchestrationAgent(AgentBase):
                                         )
                                     )
                                     for old in history:
-                                        old_start = _trip_date(
+                                        old_start = _trip_identity_date(
                                             old.get("start_date")
                                         )
-                                        old_end = _trip_date(
+                                        old_end = _trip_identity_date(
                                             old.get("end_date")
                                         )
                                         old_origin = normalize_city(
@@ -2377,10 +2462,13 @@ class OrchestrationAgent(AgentBase):
                             pass
                         else:
                             try:
-                                self.memory_manager.long_term.save_trip_history(
+                                trip_id = self.memory_manager.long_term.save_trip_history(
                                     record
                                 )
                                 logger.info("Saved trip to long-term memory")
+                                self._record_trip_conflicts(
+                                    trip_id, record, start_date, end_date
+                                )
                             except Exception as exc:  # noqa: BLE001 - 行程写入失败不阻断回复
                                 logger.warning(
                                     "保存行程失败（%s），本轮回答照常返回",

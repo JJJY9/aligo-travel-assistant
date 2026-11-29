@@ -602,6 +602,45 @@ class ConversationRuntime:
                 "\n\n> ⚠️ 偏好 / 行程写入记忆失败，可在面板核对或重试："
                 + "、".join(deduped)
             )
+        # 本轮落库行程与既有行程重叠：与 Web POST/PUT 保存响应同口径提示
+        # （对话路径此前静默入库）。字段来自用户数据（目的地可能含换行 /
+        # 分隔符），必须中和 + 单行化后才能进入回复（回复还会进下一轮
+        # recent_dialogue）
+        conflicts = [
+            item
+            for item in (
+                getattr(self.orchestrator, "_last_trip_conflicts", None) or []
+            )
+            if isinstance(item, dict)
+        ]
+        if conflicts:
+            def _conflict_field(value: object) -> str:
+                return (
+                    neutralize_prompt_text(value)
+                    .replace("\r", " ")
+                    .replace("\n", " ")
+                )
+
+            total = int(
+                getattr(
+                    self.orchestrator,
+                    "_last_trip_conflict_total",
+                    len(conflicts),
+                )
+                or len(conflicts)
+            )
+            routes = "、".join(
+                f"#{_conflict_field(item.get('trip_id') or '')} "
+                f"{_conflict_field(item.get('destination') or '')}"
+                f"（{_conflict_field(item.get('start_date') or '')}"
+                f"~{_conflict_field(item.get('end_date') or item.get('start_date') or '')}）"
+                for item in conflicts
+            )
+            more = f"等 {total} 条" if total > len(conflicts) else ""
+            reply_text += (
+                f"\n\n> ⚠️ 新保存的行程与{more}已有行程日期重叠："
+                f"{routes}（可在面板查看，必要时调整日期）"
+            )
         return {
             "reply": reply_text,
             "agents": agents,

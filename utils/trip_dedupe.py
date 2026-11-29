@@ -18,6 +18,7 @@ import logging
 from utils.trip_import import (
     dedupe_identity,
     normalize_identity_date,
+    normalize_identity_end,
     normalize_identity_text,
     trip_identity,
 )
@@ -43,7 +44,7 @@ def _identity(trip: dict[str, Any]) -> tuple[str, str, str, str] | None:
         normalize_identity_text(trip.get("origin")),
         normalize_identity_text(trip.get("destination")),
         start_date,
-        normalize_identity_date(trip.get("end_date")) or start_date,
+        normalize_identity_end(trip.get("end_date"), start_date),
     )
 
 

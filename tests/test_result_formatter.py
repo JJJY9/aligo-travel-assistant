@@ -968,6 +968,37 @@ def test_preference_legacy_explanatory_keys_not_rendered():
     assert "message **设置为**" not in md, md
     print("✓ 旧格式说明性键不回显为偏好")
 
+def test_itinerary_renders_schedule_and_time_keyed_activities():
+    """校验层接受的 schedule / 安排 / 时间区间键字典在 Markdown 里也可见。"""
+    cases = [
+        {"schedule": [{"time": "09:00-12:00", "title": "西湖"}]},
+        {"安排": [{"time": "09:00-12:00", "name": "西湖"}]},
+        {"activities": {"09:00-12:00": {"title": "西湖"}}},
+        {"activities": [{"time": "09:00-12:00", "title": "西湖"}]},
+        {"time_slots": [{"time": "09:00-12:00", "activity": "西湖"}]},
+    ]
+    for plan in cases:
+        md = result_to_markdown(
+            _wrap(
+                [
+                    {
+                        "agent_name": "itinerary_planning",
+                        "status": "success",
+                        "data": {
+                            "itinerary": {
+                                "title": "杭州行",
+                                "daily_plans": [{"day": 1, **plan}],
+                            }
+                        },
+                    }
+                ]
+            )
+        )
+        assert "西湖" in md, plan
+        assert "- ****" not in md, plan
+    print("✓ schedule / 时间键字典活动在渲染层可见")
+
+
 def test_itinerary_validation_warning_rendered():
     """validation.passed=false 时用户能看到未通过原因（实时 / CLI / 历史同一路径）。"""
     data = _wrap([
@@ -1219,6 +1250,7 @@ if __name__ == "__main__":
     test_preference_single_object_renders_one_preference()
     test_preference_legacy_explanatory_keys_not_rendered()
     test_itinerary_tolerant_shapes_extra()
+    test_itinerary_renders_schedule_and_time_keyed_activities()
     test_event_collection_missing_non_list()
     test_event_collection_missing_items_drop_non_strings()
     test_object_results_are_normalized()

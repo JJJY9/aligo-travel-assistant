@@ -26,6 +26,9 @@ from utils.console import configure_stdio
 
 configure_stdio(probe_stdin=False)
 
+# 与校验层同一活动键归一（activities / schedule / 安排 / 计划 / time_slots）
+from utils.itinerary_validation import RENDER_ACTIVITY_KEYS, day_activities
+
 from agentscope.message import Msg
 
 import config
@@ -225,15 +228,16 @@ async def main():
                 print(f"主题: {day_plan.get('theme', 'N/A')}")
                 print()
 
-                activities = day_plan.get("activities") or []
-                if isinstance(activities, dict):
-                    activities = list(activities.values())
-                if not isinstance(activities, list):
-                    activities = []
+                activities = day_activities(
+                    day_plan, RENDER_ACTIVITY_KEYS, keep_raw=True
+                )
                 for activity in activities:
                     if not isinstance(activity, dict):
                         continue
-                    print(f"  [{activity.get('time', 'N/A')}] {activity.get('location', 'N/A')}")
+                    print(
+                        f"  [{activity.get('time', 'N/A')}] "
+                        f"{activity.get('location') or activity.get('title') or activity.get('name') or 'N/A'}"
+                    )
                     print(f"  {activity.get('description', 'N/A')}")
                     if activity.get("transport"):
                         print(f"  交通: {activity['transport']}")

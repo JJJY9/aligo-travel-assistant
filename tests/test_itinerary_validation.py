@@ -845,6 +845,253 @@ def test_multi_segment_time_ranges_parse_all_segments():
     print("✓ 多段时间区间完整解析")
 
 
+def test_must_see_yiji_connector_and_destination_de():
+    """「以及」是并列连接词；「杭州的西湖」剥掉已知目的地与「的」。"""
+    # 之前「西湖以及灵隐寺」被拆成「西湖以」+「灵隐寺」，误报 must_see_missing
+    assert extract_requirements(
+        "去杭州玩3天，必去西湖以及灵隐寺", {"destination": "杭州"}
+    )["must_see"] == ["西湖", "灵隐寺"]
+    assert extract_requirements("必去故宫以及长城")["must_see"] == [
+        "故宫",
+        "长城",
+    ]
+    assert extract_requirements("必去西湖、灵隐寺以及雷峰塔")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+        "雷峰塔",
+    ]
+    assert extract_requirements("西湖以及灵隐寺都要去")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    # 「杭州的西湖必须去」此前归一成「的西湖」：正确行程被误判缺失
+    assert extract_requirements(
+        "杭州的西湖必须去", {"destination": "杭州"}
+    )["must_see"] == ["西湖"]
+    assert extract_requirements(
+        "北京的故宫一定要去", {"destination": "北京市"}
+    )["must_see"] == ["故宫"]
+    assert extract_requirements("想去杭州的西湖游玩", {"destination": "杭州"})[
+        "must_see"
+    ] == ["西湖"]
+    requirements = extract_requirements("杭州的西湖必须去", {"destination": "杭州"})
+    plan = {
+        "daily_plans": [
+            {"day": 1, "activities": [{"time": "09:00-12:00", "title": "西湖"}]}
+        ]
+    }
+    assert "must_see_missing" not in {issue["code"] for issue in validate_itinerary(plan, requirements)}
+    # 「颐和园 / 和平饭店」里的连接字不是拆分点（保护既有语义）
+    assert extract_requirements("必去颐和园和和平饭店")["must_see"] == [
+        "颐和园",
+        "和平饭店",
+    ]
+    print("✓ 必去项：「以及」连接词与「X的Y」目的地剥离")
+
+
+def test_must_see_suffix_ghost_items_and_biqu():
+    """前置触发词的捕获不能吞入后置触发词；「X必去 / 必打卡」能提取。"""
+    expected = ["西湖", "灵隐寺"]
+    for trigger in ("都要去", "都得去", "都必须去", "必须都要去", "都去"):
+        query = f"我想去杭州玩3天，西湖、灵隐寺{trigger}"
+        assert extract_requirements(query, {"destination": "杭州"})[
+            "must_see"
+        ] == expected, trigger
+    # 之前「我想去…」前缀让捕获吃到句末，产出「灵隐寺都要去」幽灵项
+    requirements = {
+        "must_see": extract_requirements(
+            "我想去杭州玩3天，西湖、灵隐寺都要去", {"destination": "杭州"}
+        )["must_see"]
+    }
+    plan = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": [
+                    {"time": "09:00-12:00", "title": "西湖"},
+                    {"time": "14:00-17:00", "title": "灵隐寺"},
+                ],
+            }
+        ]
+    }
+    assert "must_see_missing" not in {
+        issue["code"] for issue in validate_itinerary(plan, requirements)
+    }
+    # 「X必去 / 必打卡」后置句式此前整句丢失，静默绕过必去项校验
+    assert extract_requirements("故宫必去")["must_see"] == ["故宫"]
+    assert sorted(
+        extract_requirements("西湖必去，灵隐寺也必须去")["must_see"]
+    ) == ["灵隐寺", "西湖"]
+    assert extract_requirements(
+        "来北京，故宫必去", {"destination": "北京"}
+    )["must_see"] == ["故宫"]
+    assert extract_requirements("外滩必打卡")["must_see"] == ["外滩"]
+    assert "must_see" not in extract_requirements("这个景点必去吗")
+    print("✓ 后置触发词边界与「X必去 / 必打卡」")
+
+
+def test_item_fee_budget_and_per_person_not_total():
+    """「X费预算」是人次 / 分项开销，不是整趟总预算。"""
+    for query in (
+        "去杭州玩3天，机票费预算2000元",
+        "住宿费预算1000",
+        "交通费预算500",
+        "门票费预算800",
+        "餐饮费预算600",
+    ):
+        assert "budget" not in extract_requirements(query), query
+    for query in (
+        "两人出行，预算2000/人",
+        "预算2000每人",
+        "预算2000元/人",
+        "预算每人2000",
+        "预算2000元左右/人",
+    ):
+        assert "budget" not in extract_requirements(query), query
+    assert extract_requirements("总预算5000，机票费预算2000，去杭州玩3天")[
+        "budget"
+    ] == 5000
+    assert extract_requirements("预算2000/人，总预算5000")["budget"] == 5000
+    assert extract_requirements("酒店费用800，预算3000")["budget"] == 3000
+    assert extract_requirements("预算3人分摊5000元")["budget"] == 5000
+    # 单人总预算校验不能被削弱
+    requirements = extract_requirements("预算2000")
+    plan = {"estimated_budget": 3500, "daily_plans": [{"day": 1, "activities": []}]}
+    assert "budget_exceeded" in {
+        issue["code"] for issue in validate_itinerary(plan, requirements)
+    }
+    print("✓ 分项「X费预算」与人均预算不当作总预算")
+
+
+def test_numeric_duration_rounds_up_and_rejects_non_finite():
+    """数值天数向上取整（与落库 _trip_duration_days 同口径），NaN/inf 不炸。"""
+    assert extract_requirements("", {"duration_days": 1.5})["duration_days"] == 2
+    assert extract_requirements("", {"duration_days": 2.5})["duration_days"] == 3
+    assert extract_requirements("", {"duration_days": 0.5})["duration_days"] == 1
+    assert "duration_days" not in extract_requirements("", {"duration_days": True})
+    assert extract_requirements("", {"duration_days": float("nan")}) == {}
+    assert extract_requirements("", {"duration_days": float("inf")}) == {}
+    # 起止日期完整时日期优先，ceil 不覆盖
+    requirements = extract_requirements(
+        "",
+        {
+            "duration_days": 1.5,
+            "start_date": "2026-11-30",
+            "end_date": "2026-12-01",
+        },
+    )
+    assert requirements["duration_days"] == 2
+    print("✓ 数值天数向上取整 / 非有限值")
+
+
+def test_budget_arabic_wan_tail_digit():
+    """「1万5 / 2万3 / 2千5」尾数按中文数字口径补齐。"""
+    assert extract_requirements("预算1万5")["budget"] == 15000
+    assert extract_requirements("预算1万5千元")["budget"] == 15000
+    assert extract_requirements("预算1万5元")["budget"] == 15000
+    assert extract_requirements("预算2万3")["budget"] == 23000
+    assert extract_requirements("预算2万3千")["budget"] == 23000
+    assert extract_requirements("预算2千5")["budget"] == 2500
+    assert extract_requirements("预算1w5")["budget"] == 15000
+    assert extract_requirements("预算1万5到2万3")["budget"] == 23000
+    assert extract_requirements("预算一万五")["budget"] == 15000
+    # 尾数后接多位数字 / 时长语时保持原值，不误吞
+    assert extract_requirements("预算1万2000元")["budget"] == 10000
+    assert extract_requirements("预算1万50")["budget"] == 10000
+    assert extract_requirements("预算1万5天")["budget"] == 10000
+    assert extract_requirements("预算5000-8000元")["budget"] == 8000
+    print("✓ 「1万5」尾数预算")
+
+
+def test_negation_not_only_words_are_positive():
+    """「不但 / 不光 / 不单 / 不止 / 不仅 / 不只」是否定？不是。"""
+    assert extract_requirements("我不但想去西湖，还想去灵隐寺")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    for word in ("不光", "不仅", "不单", "不止", "不只"):
+        assert extract_requirements(f"我{word}想去西湖")["must_see"] == [
+            "西湖"
+        ], word
+    assert "must_see" not in extract_requirements("我不仅不想去西湖")
+    assert extract_requirements("我不但不想去西湖，还想去灵隐寺")["must_see"] == [
+        "灵隐寺"
+    ]
+    print("✓ not-only 连词是肯定语义")
+
+
+def test_return_date_is_not_duration():
+    """「3月4日出发，5日返回」的「5日」是返程日期，不是 5 天。"""
+    assert "duration_days" not in extract_requirements("3月4日出发，5日返回")
+    requirements = extract_requirements(
+        "3月4日出发，5日返回",
+        {"start_date": "2027-03-04", "end_date": "2027-03-05"},
+    )
+    assert requirements["duration_days"] == 2
+    # 时长语仍需识别
+    assert extract_requirements("去杭州3日游")["duration_days"] == 3
+    assert extract_requirements("3月4日出发，往返5日")["duration_days"] == 5
+    assert extract_requirements("3月4日出发，共2日")["duration_days"] == 2
+    assert extract_requirements("3月4日出发，待3日")["duration_days"] == 3
+    print("✓ 返程日期不当作行程天数")
+
+
+def test_daily_plans_dict_sorted_by_day_number():
+    """字典形态 daily_plans 按数值日序校验（10 不排在 2 前面）。"""
+    from utils.itinerary_validation import _daily_plans
+
+    plans = {str(i): {"day": i} for i in range(1, 13)}
+    assert [plan["day"] for plan in _daily_plans({"daily_plans": plans})] == list(
+        range(1, 13)
+    )
+    labelled = {f"Day {i}": {"day": i} for i in range(1, 13)}
+    assert [
+        plan["day"] for plan in _daily_plans({"daily_plans": labelled})
+    ] == list(range(1, 13))
+    # 12 天字典行程：day12 夜游与 day2 早班机实际相隔 10 天，不能误报
+    itinerary = {"daily_plans": {}}
+    for i in range(1, 13):
+        activities = [{"time": "10:00-12:00", "title": f"观光{i}"}]
+        if i == 12:
+            activities = [{"time": "23:00-次日01:00", "title": "夜游"}]
+        if i == 2:
+            activities = [{"time": "00:30-02:00", "title": "早班机"}]
+        itinerary["daily_plans"][str(i)] = {"day": i, "activities": activities}
+    assert validate_itinerary(itinerary) == []
+    # 真正的相邻跨午夜仍要报出正确的日号
+    adjacent = {
+        "daily_plans": {
+            "1": {"day": 1, "activities": [{"time": "23:00-次日01:00", "title": "夜游"}]},
+            "2": {"day": 2, "activities": [{"time": "00:30-02:00", "title": "早班机"}]},
+        }
+    }
+    issues = validate_itinerary(adjacent)
+    assert [issue["code"] for issue in issues] == ["time_conflict"]
+    assert "第 1 天" in issues[0]["message"] and "第 2 天" in issues[0]["message"]
+    print("✓ 字典 daily_plans 按数值日序")
+
+
+def test_render_activity_keys_shared_with_validation():
+    """渲染层复用校验层的活动键归一（schedule / 时间区间键字典）。"""
+    from utils.itinerary_validation import (
+        RENDER_ACTIVITY_KEYS,
+        _ACTIVITY_KEYS,
+        day_activities,
+    )
+
+    schedule_plan = {
+        "schedule": [{"time": "09:00-12:00", "title": "西湖"}]
+    }
+    rendered = day_activities(schedule_plan, RENDER_ACTIVITY_KEYS, keep_raw=True)
+    assert rendered[0]["title"] == "西湖"
+    keyed_plan = {"activities": {"09:00-12:00": {"title": "西湖"}}}
+    keyed = day_activities(keyed_plan, RENDER_ACTIVITY_KEYS)
+    assert keyed[0]["time"] == "09:00-12:00"
+    # 校验键集保持原样：time_slots 不属于校验口径
+    assert "time_slots" not in _ACTIVITY_KEYS
+    print("✓ 渲染活动键与校验归一")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -889,4 +1136,13 @@ if __name__ == "__main__":
     test_must_see_strips_enumeration_tails()
     test_activities_time_range_keys_participate()
     test_multi_segment_time_ranges_parse_all_segments()
+    test_must_see_yiji_connector_and_destination_de()
+    test_must_see_suffix_ghost_items_and_biqu()
+    test_item_fee_budget_and_per_person_not_total()
+    test_numeric_duration_rounds_up_and_rejects_non_finite()
+    test_budget_arabic_wan_tail_digit()
+    test_negation_not_only_words_are_positive()
+    test_return_date_is_not_duration()
+    test_daily_plans_dict_sorted_by_day_number()
+    test_render_activity_keys_shared_with_validation()
     print("\n全部通过")

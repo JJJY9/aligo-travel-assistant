@@ -10,6 +10,7 @@ from typing import Any
 import logging
 import re
 
+from utils.itinerary_validation import RENDER_ACTIVITY_KEYS, day_activities
 from utils.log_redact import redacted_exc_text
 from utils.preference_values import (
     EXPLANATORY_PREF_KEYS,
@@ -248,17 +249,24 @@ def _render_itinerary(itinerary: Any) -> str:
             continue
         day = day_plan.get("day")
         lines.append(f"### 第 {'?' if day is None else day} 天")
-        activities = day_plan.get("activities") or day_plan.get("time_slots") or []
-        if isinstance(activities, dict):
-            activities = list(activities.values())
-        if not isinstance(activities, list):
-            activities = []
+        # 与校验层同一归一：schedule / 安排 / 计划 键与时间区间键字典都要
+        # 渲染出来，否则校验通过的行在用户侧只看到「第 N 天」空标题
+        activities = day_activities(
+            day_plan, RENDER_ACTIVITY_KEYS, keep_raw=True
+        )
         for slot in activities:
             if not isinstance(slot, dict):
                 lines.append(f"- {slot}")
                 continue
             time_text = slot.get("time") or ""
-            activity = slot.get("activity") or slot.get("location") or ""
+            activity = (
+                slot.get("activity")
+                or slot.get("location")
+                or slot.get("title")
+                or slot.get("name")
+                or slot.get("place")
+                or ""
+            )
             description = slot.get("description", "")
             transport = slot.get("transport", "")
             line = f"- **{time_text}** {activity}".strip()

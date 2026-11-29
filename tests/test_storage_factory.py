@@ -3154,13 +3154,45 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     assert "chr(12288)" in sql
     assert "REPLACE(REPLACE(destination" in sql
     assert "REPLACE(REPLACE(COALESCE(origin" in sql
+    # 城市行政后缀由 IN 变体覆盖（Python 身份层折叠「杭州市」→「杭州」，
+    # SQL 投影不折叠，候选查询必须同时覆盖带后缀的存量行）
+    assert "IN (%s, %s, %s, %s, %s)" in sql
+    # 空键（未提供出发地）也必须凑满 5 个参数，与 SQL 占位符个数一致
+    from context.postgres_long_term_memory import _trip_route_key_candidates
+
+    assert _trip_route_key_candidates("") == ("",) * 5
+    assert _trip_route_key_candidates("杭州") == (
+        "杭州",
+        "杭州特别行政区",
+        "杭州自治区",
+        "杭州省",
+        "杭州市",
+    )
     assert params == (
         "u1",
         _TRIP_ROUTE_CONTROL_CHARS,
         "a\nb\nc",
+        "a\nb\nc特别行政区",
+        "a\nb\nc自治区",
+        "a\nb\nc省",
+        "a\nb\nc市",
         _TRIP_ROUTE_CONTROL_CHARS,
         "北京\n西城",
+        "北京\n西城特别行政区",
+        "北京\n西城自治区",
+        "北京\n西城省",
+        "北京\n西城市",
     )
+    assert sql.count("%s") == len(params)
+    # 未提供出发地（空键）时 IN 仍须凑满 5 个参数，否则 PG 报参数个数不符
+    calls.clear()
+    store._save_trip_history_locked(
+        {"origin": "", "destination": "杭州", "start_date": "2026-12-01"},
+        "出差",
+        "杭州",
+    )
+    sql, params = calls[0]
+    assert sql.count("%s") == len(params) == 13
     # 控制符字符集必须与 strip_terminal_controls 严格一致（双后端不分叉）
     from utils.console import _TERMINAL_CONTROLS
 
@@ -4729,6 +4761,53 @@ def test_trip_save_matches_linebreak_variants():
     assert len(trips) == 1
     assert trips[0]["purpose"] == "会议", "未提供目的时保留原值"
     print("✓ 换行 / 未补零日期不同的同一趟行程命中存储去重")
+
+
+def test_trip_save_matches_city_suffix_and_placeholder_end():
+    """「杭州市 / 杭州」与「9999 返程 / 空返程」按同一身份去重（不重复建档）。"""
+    from context.long_term_memory import LongTermMemory
+
+    memory = LongTermMemory("u-dup-identity", tempfile.mkdtemp())
+    first = memory.save_trip_history(
+        {
+            "origin": "北京市",
+            "destination": "杭州市",
+            "start_date": "2026-03-12",
+            "end_date": "2026-03-14",
+        }
+    )
+    second = memory.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "杭州",
+            "start_date": "2026-03-12",
+            "end_date": "2026-03-14",
+        }
+    )
+    assert first == second
+    assert len(memory.get_trip_history(limit=None)) == 1
+    # 9999-12-31「返程未定」占位与缺省返程是同一身份；存储字面值仍保真
+    third = memory.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "end_date": "9999-12-31",
+        }
+    )
+    fourth = memory.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+        }
+    )
+    assert third == fourth
+    trips = memory.get_trip_history(limit=None)
+    assert len(trips) == 2
+    stored = next(trip for trip in trips if trip["trip_id"] == third)
+    assert stored["end_date"] == "9999-12-31", "存储字面值保真"
+    print("✓ 城市行政后缀 / 9999 返程占位按同一身份去重")
 
 
 def test_delete_trips_verified_in_batch_rolls_back(monkeypatch):

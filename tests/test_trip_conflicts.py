@@ -458,6 +458,93 @@ def test_warn_once_bounded_eviction_keeps_recent(monkeypatch, caplog):
     print("✓ 警告去重集合超限逐出最早条目，不整体清空")
 
 
+def test_warn_once_eviction_thread_safe(monkeypatch):
+    """去重集合满额逐出在并发下不抛 KeyError / RuntimeError。"""
+    import threading
+
+    from utils import trip_conflicts as module
+
+    module._WARNED_TRIP_ISSUES.clear()
+    monkeypatch.setattr(module, "_WARNED_TRIP_ISSUES_MAX", 64)
+    for index in range(64):
+        module._warn_trip_issue_once("k", f"seed-{index}", "警告 %s", "seed")
+    errors: list[BaseException] = []
+    previous_level = module.logger.level
+    module.logger.setLevel(60)  # 压掉 2 万条日志，仅测竞态
+
+    def worker(worker_id: int) -> None:
+        try:
+            for index in range(5000):
+                module._warn_trip_issue_once(
+                    "k", f"{worker_id}-{index}", "警告 %s", "x"
+                )
+        except BaseException as exc:  # noqa: BLE001 - 收集后统一断言
+            errors.append(exc)
+
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [
+            threading.Thread(target=worker, args=(worker_id,))
+            for worker_id in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(module._WARNED_TRIP_ISSUES) <= 64 + len(threads)
+    finally:
+        sys.setswitchinterval(old_interval)
+        module.logger.setLevel(previous_level)
+        module._WARNED_TRIP_ISSUES.clear()
+    assert not errors, errors[:5]
+    print("✓ 警告去重集合逐出并发安全")
+
+
+def test_filter_trips_by_query_normalizes_fullwidth():
+    """全角日期 / 全角字母字段能被 ASCII 关键词搜到（NFKC 折叠）。"""
+    from utils.trip_conflicts import filter_trips_by_query
+
+    trip = {
+        "trip_id": "t-fullwidth",
+        "origin": "北京",
+        "destination": "上海",
+        "purpose": "ABC会议",
+        "start_date": "２０２６-０３-１２",
+        "end_date": "２０２６-０３-１４",
+    }
+    for query in ("2026", "2026-03", "2026-03-12", "２０２６"):
+        assert filter_trips_by_query([trip], query) == [trip], query
+    assert filter_trips_by_query([{"purpose": "ＡＢＣ会议"}], "ABC") == [
+        {"purpose": "ＡＢＣ会议"}
+    ]
+    assert filter_trips_by_query([trip], "abc") == [trip]
+    print("✓ 行程搜索全/半角归一")
+
+
+def test_find_saved_trip_matches_placeholder_end_and_city_suffix():
+    """9999 返程占位与城市行政后缀在同一身份口径下定位本次保存行。"""
+    from utils.trip_conflicts import find_saved_trip
+
+    trips = [
+        {
+            "trip_id": "trip_1",
+            "origin": "北京市",
+            "destination": "杭州市",
+            "start_date": "2026/12/01",
+            "end_date": "9999-12-31",
+        }
+    ]
+    record = {
+        "origin": "北京",
+        "destination": "杭州",
+        "start_date": "2026-12-01",
+        "end_date": None,
+    }
+    assert find_saved_trip(trips, "trip_1", record) is not None
+    print("✓ find_saved_trip 9999 / 行政后缀身份口径")
+
+
 def test_iso_date_parse_cache_reuses_normalized_text():
     """归一后同一日期串只 strptime 一次（/api/status 三遍解析的公共热点）。"""
     from utils import trip_conflicts
@@ -541,6 +628,8 @@ if __name__ == "__main__":
     test_slash_dates_overlap_detected()
     test_conflict_order_uses_parsed_slash_dates()
     test_iso_date_parse_cache_reuses_normalized_text()
+    test_filter_trips_by_query_normalizes_fullwidth()
+    test_find_saved_trip_matches_placeholder_end_and_city_suffix()
     # 日志断言用例：直跑用 caplog 替身真正执行
     import _caplog_shim
 
@@ -550,6 +639,9 @@ if __name__ == "__main__":
         # 此前漏登记：同一文件的另一个日志用例在直跑时从未执行
         test_trip_interval_warns_once_per_bad_value(_shim)
         test_unparsable_start_warns_once(_shim)
+        # 该用例断言整段 messages：直跑时 shim 会累计前面用例的 告警
+        # 记录（pytest 里 caplog 逐用例隔离），先清空再执行
+        _shim.clear()
         import pytest as _pytest
 
         _mp_warn = _pytest.MonkeyPatch()
@@ -557,6 +649,13 @@ if __name__ == "__main__":
             test_warn_once_bounded_eviction_keeps_recent(_mp_warn, _shim)
         finally:
             _mp_warn.undo()
+        # 每个用例独立补丁实例：复用同一 MonkeyPatch 跨用例会被
+        # tests/test_harness_consistency 判为补丁作用域泄漏
+        _mp_thread = _pytest.MonkeyPatch()
+        try:
+            test_warn_once_eviction_thread_safe(_mp_thread)
+        finally:
+            _mp_thread.undo()
     finally:
         _shim.close()
     print("\n全部通过")

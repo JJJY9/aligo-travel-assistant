@@ -598,6 +598,33 @@ def test_trip_identity_normalizes_unpadded_dates():
     assert unpadded == padded
     # 非法数字形态（越界月日）保持原样，不做“修正”
     assert trip_identity({"start_date": "2026-13-40"})[2] == "2026-13-40"
+    # 9999-12-31「返程未定」占位与缺省返程是同一身份；真实返程仍不同
+    placeholder = trip_identity(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "end_date": "9999-12-31",
+        }
+    )
+    no_end = trip_identity(
+        {"origin": "北京", "destination": "上海", "start_date": "2026-12-01"}
+    )
+    assert placeholder == no_end
+    assert placeholder != trip_identity(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-05",
+        }
+    )
+    # 城市行政后缀只在身份键上折叠（原文仍由存储 / 导出保真）
+    assert trip_identity(
+        {"origin": "北京市", "destination": "杭州市", "start_date": "2026-12-01"}
+    ) == trip_identity(
+        {"origin": "北京", "destination": "杭州", "start_date": "2026-12-01"}
+    )
     print("✓ 去重键归一未补零日期")
 
 
