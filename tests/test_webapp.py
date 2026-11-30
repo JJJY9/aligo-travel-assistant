@@ -19234,6 +19234,10 @@ def test_configure_app_logging_hides_httpx_request_lines():
     server_module._configure_app_logging()
     httpx_logger = logging_module.getLogger("httpx")
     assert httpx_logger.getEffectiveLevel() >= logging_module.WARNING
+    # sentence-transformers 在有效级别 INFO 时会画 tqdm 批进度条到 stderr，
+    # 与 JSON 日志混流：Web 进程必须同样压低
+    st_logger = logging_module.getLogger("sentence_transformers")
+    assert st_logger.getEffectiveLevel() >= logging_module.WARNING
 
     records = []
 

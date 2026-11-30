@@ -133,6 +133,37 @@ def test_kb_status_flags_configured_dimension_mismatch(monkeypatch):
     print("✓ kb 冷进程按配置维度判失败（文本 / JSON）")
 
 
+def test_kb_status_flags_unavailable_local_model(monkeypatch):
+    """显式配置的本地模型缺失：维度推不出也必须按不可用退出（不假绿）。"""
+    from utils import embedding_model, knowledge_stats
+
+    monkeypatch.setattr(
+        knowledge_stats,
+        "knowledge_status",
+        lambda: {
+            "available": True,
+            "collection": "aligo_knowledge",
+            "documents": 3,
+            "path": "data/x.db",
+        },
+    )
+    monkeypatch.setattr(
+        embedding_model,
+        "configured_embedding_problem",
+        lambda: "配置的本地嵌入模型路径不存在：/missing/model",
+    )
+    code, out = _capture(cli.run_knowledge_status_standalone, False)
+    assert code == 1, out
+    assert "路径不存在" in out, out
+
+    code, out = _capture(cli.run_knowledge_status_standalone, True)
+    payload = json.loads(out)
+    assert code == 1
+    assert payload["available"] is False and payload["model_unavailable"] is True
+    assert "路径不存在" in payload["reason"]
+    print("✓ kb 显式本地模型缺失按不可用退出（文本 / JSON）")
+
+
 def test_kb_status_empty_collection_is_failure(monkeypatch):
     """空集合（0 片段）按不可用退出 1：与 doctor 告警 / 检索全空同口径。"""
     from utils import knowledge_stats
@@ -293,6 +324,7 @@ if __name__ == "__main__":
         test_health_text_failure_strips_terminal_controls,
         test_kb_status_json,
         test_kb_status_flags_configured_dimension_mismatch,
+        test_kb_status_flags_unavailable_local_model,
         test_kb_status_empty_collection_is_failure,
         test_health_missing_runtime_dependencies,
     ):

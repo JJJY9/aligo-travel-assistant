@@ -2781,6 +2781,7 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
     Returns:
         0 知识库可用且非空；1 未初始化、不可用或集合为空
     """
+    from utils.embedding_model import configured_embedding_problem
     from utils.knowledge_stats import (
         configured_dimension_mismatch,
         knowledge_status,
@@ -2789,9 +2790,19 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
 
     status = knowledge_status()
     configured_dim = configured_dimension_mismatch(status.get("dimension"))
+    # 显式配置的本地嵌入模型缺失时维度无从推断，但 RAG 构造必失败：
+    # 不能因为「推不出维度」就放行健康门禁
+    model_problem = configured_embedding_problem()
     documents = int(status.get("documents") or 0)
     if as_json:
-        if configured_dim is not None:
+        if model_problem is not None:
+            status = {
+                **status,
+                "available": False,
+                "reason": model_problem,
+                "model_unavailable": True,
+            }
+        elif configured_dim is not None:
             # 集合维度与当前嵌入模型不一致时检索必然 503：JSON 的 available
             # 必须与退出码 / 文本 / Web /api/knowledge 同口径（曾输出 true 但
             # 退出码 1，脚本按 available 判断会当成可用）
@@ -2819,13 +2830,23 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
                 "empty": True,
             }
         print(json.dumps(status, ensure_ascii=False, indent=2))
-        return 0 if status.get("available") and configured_dim is None else 1
+        return (
+            0
+            if status.get("available")
+            and configured_dim is None
+            and model_problem is None
+            else 1
+        )
     if status.get("available"):
         if documents <= 0:
             print(
                 "知识库不可用：知识集合为空，请运行初始化脚本写入内置知识："
                 f"{knowledge_init_command()}"
             )
+            print(f"数据库：{status['path']}")
+            return 1
+        if model_problem is not None:
+            print(f"知识库不可用：{model_problem}")
             print(f"数据库：{status['path']}")
             return 1
         print(f"知识库：{status['collection']} · {status['documents']} 片段")

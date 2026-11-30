@@ -690,8 +690,11 @@ class RAGKnowledgeAgent(AgentBase):
                     k = int(top_k)
                 except (TypeError, ValueError):
                     k = self.top_k
-                if k <= 0:
-                    return []
+            # 实例 top_k 也可能非法（直接构造 / 外部技能调用）：统一早退，
+            # 否则纯向量路径会以 limit=0 抛 ParamError 被当成后端故障，
+            # 混合路径则静默返回空 / 负数切片过度召回
+            if k <= 0:
+                return []
 
             # 混合检索需要比最终 top-k 更宽的向量候选（BM25 路同样取
             # hybrid_candidates），否则向量路只有 top-k 条可供融合
@@ -880,10 +883,15 @@ class RAGKnowledgeAgent(AgentBase):
                     logger.info("%s", exc)
                     retry_after = over_limit_ttl
                 else:
-                    logger.warning("BM25 索引构建失败，检索退回纯向量: %s", exc)
+                    logger.warning(
+                        "BM25 索引构建失败，检索退回纯向量: %s",
+                        _safe_log_text(redact_paths(exc)),
+                    )
                     retry_after = ttl
                 with _BM25_CACHE_LOCK:
-                    _BM25_FAILED_AT[key] = (now, epoch, retry_after)
+                    # 写实时时间：扫描本身可能耗时超过 TTL（小 TTL 合法配置），
+                    # 用扫描前的时间戳会让退避一写入就已过期
+                    _BM25_FAILED_AT[key] = (time.monotonic(), epoch, retry_after)
                 return None
             # 扫描期间若发生知识写入 / 删除（版本号已变），这份快照可能
             # 读到整组替换的中间态：只服务本次请求，不能写入缓存覆盖新
@@ -1042,7 +1050,10 @@ class RAGKnowledgeAgent(AgentBase):
         except Exception as exc:  # noqa: BLE001 - 融合失败按纯向量回退
             # 文档承诺「任何一步失败都退回向量结果」：索引查询 / RRF /
             # 归一化 / 精排的异常不能冒到 strict 检索变成「知识库不可用」
-            logger.warning("混合检索融合失败，退回纯向量: %s", exc)
+            logger.warning(
+                "混合检索融合失败，退回纯向量: %s",
+                _safe_log_text(redact_paths(exc)),
+            )
             return _vector_fallback()
 
     def _rerank_documents(
@@ -1108,12 +1119,17 @@ class RAGKnowledgeAgent(AgentBase):
                 # 共享加载器的瞬时状态（其它会话刚失败进入冷却 / 正在加载）：
                 # 本次按 RRF 顺序降级，但不能闩死本实例——否则一次网络抖动
                 # 会让冷却窗口内首访的所有会话永久失去精排
-                logger.info("重排模型暂不可用，本次跳过重排: %s", exc)
+                logger.info(
+                    "重排模型暂不可用，本次跳过重排: %s",
+                    _safe_log_text(redact_paths(exc)),
+                )
                 return documents
             except Exception as exc:  # noqa: BLE001 - 重排是增强项
                 self._reranker_failed = True
                 logger.warning(
-                    "重排模型加载失败（%s），跳过重排: %s", model_name, exc
+                    "重排模型加载失败（%s），跳过重排: %s",
+                    _safe_log_text(redact_paths(model_name)),
+                    _safe_log_text(redact_paths(exc)),
                 )
                 return documents
         head = documents[: max(1, candidates)]
@@ -1123,7 +1139,10 @@ class RAGKnowledgeAgent(AgentBase):
                 [(query, str(doc.get("content") or "")) for doc in head]
             )
         except Exception as exc:  # noqa: BLE001 - 重排失败保持原顺序
-            logger.warning("重排失败，保持 RRF 顺序: %s", exc)
+            logger.warning(
+                "重排失败，保持 RRF 顺序: %s",
+                _safe_log_text(redact_paths(exc)),
+            )
             return documents
         for doc, score in zip(head, scores):
             doc["rerank_score"] = float(score)

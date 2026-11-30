@@ -10237,7 +10237,7 @@ def create_app(model: Any = None) -> FastAPI:
 
 
 def _configure_app_logging() -> None:
-    """配置应用根日志，并压低第三方请求行日志。
+    """配置应用根日志，并压低第三方噪声（请求行 / 推理进度条）。
 
     httpx 在 INFO 会逐请求记录完整 URL（``HTTP Request: POST https://…``），
     ``str(httpx.URL)`` 保留 userinfo 与查询串；``LLM_BASE_URL`` 允许内嵌
@@ -10254,6 +10254,11 @@ def _configure_app_logging() -> None:
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # sentence-transformers 的 encode / predict 在 logger 有效级别为 INFO 时
+    # 会自动向 stderr 画 tqdm 批进度条（show_progress_bar=None 的默认判定），
+    # 与 JSON 日志 / 采集管道混流；模型推理无逐批进度需求（CLI 的根日志
+    # 本为 WARNING，不受影响）
+    logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
 
 
 def main() -> None:

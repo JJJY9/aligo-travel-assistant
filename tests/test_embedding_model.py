@@ -164,6 +164,35 @@ def test_loading_wait_is_bounded(monkeypatch):
     print("✓ 并发首载有界等待（超时按「加载中」快速失败）")
 
 
+def test_configured_embedding_problem(monkeypatch, tmp_path):
+    """显式配置的本地模型缺失才报问题；HF ID / 默认模型回退不误伤。"""
+    import config
+
+    missing = tmp_path / "no-such-model"
+    monkeypatch.setattr(
+        embedding_model, "default_embedding_model_dir", lambda: missing
+    )
+    monkeypatch.setitem(config.RAG_CONFIG, "embedding_model", str(missing))
+    problem = embedding_model.configured_embedding_problem()
+    assert problem is not None and str(missing) in problem
+
+    # HuggingFace 模型 ID（组织/名称）会联网下载，不是缺失
+    monkeypatch.setitem(config.RAG_CONFIG, "embedding_model", "BAAI/bge-small-zh-v1.5")
+    assert embedding_model.configured_embedding_problem() is None
+    # 默认本地模型未下载时 RAG 会回退同名 HF 模型，同样不报
+    monkeypatch.setitem(
+        config.RAG_CONFIG, "embedding_model", embedding_model.DEFAULT_LOCAL_MODEL
+    )
+    assert embedding_model.configured_embedding_problem() is None
+    # 模型目录存在（已下载到任一候选位置）不报
+    monkeypatch.setitem(config.RAG_CONFIG, "embedding_model", str(missing))
+    monkeypatch.setattr(
+        embedding_model, "default_embedding_model_dir", lambda: tmp_path
+    )
+    assert embedding_model.configured_embedding_problem() is None
+    print("✓ 显式本地模型缺失判定（HF ID / 默认回退不误伤）")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -188,4 +217,13 @@ if __name__ == "__main__":
         test_loading_wait_is_bounded(mp3)
     finally:
         mp3.undo()
+    import tempfile
+    from pathlib import Path
+
+    mp4 = pytest.MonkeyPatch()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            test_configured_embedding_problem(mp4, Path(tmp))
+    finally:
+        mp4.undo()
     print("\n全部通过")

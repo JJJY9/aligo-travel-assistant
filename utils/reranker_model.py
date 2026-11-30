@@ -16,7 +16,10 @@ _MODELS: dict[str, Any] = {}
 # 加载失败短时记忆：模型未下载 / 网络不可达时，每个会话都会重跑一次完整
 # 加载（含带内部重试的下载，分钟级）并把请求线程钉住；冷却窗口内直接按
 # 上次失败快速报错
-_FAILURES: dict[str, tuple[float, Exception]] = {}
+# 失败摘要只存文本：异常对象持有 traceback，会钉住构造过程中的局部变量
+# （transformers 加载失败时可能是部分权重 / 分词器状态），实例被闩死后
+# 冷却项可能保留到进程结束
+_FAILURES: dict[str, tuple[float, str]] = {}
 _LOAD_FAILURE_COOLDOWN_SEC = 60.0
 # 等待另一个线程完成首次加载的上限：加载发生在 asyncio 默认线程池内
 # （聊天检索经 asyncio.to_thread 进入），无界等锁会把多个默认池 worker
@@ -82,12 +85,14 @@ def get_shared_cross_encoder(model_name: str) -> Any:
             time.monotonic() - failure[0]
         ) <= _LOAD_FAILURE_COOLDOWN_SEC:
             raise RerankerCooldownError(f"重排模型加载失败（冷却中）：{failure[1]}")
+        # 冷却已过期：提前释放旧摘要（成功路径也会 pop，这里只缩短滞留）
+        _FAILURES.pop(name, None)
         try:
             from sentence_transformers import CrossEncoder
 
             model = CrossEncoder(name)
         except Exception as exc:  # noqa: BLE001 - 调用方按增强项降级
-            _FAILURES[name] = (time.monotonic(), exc)
+            _FAILURES[name] = (time.monotonic(), str(exc))
             raise
         _MODELS[name] = model
         _FAILURES.pop(name, None)

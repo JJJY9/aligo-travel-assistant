@@ -63,6 +63,16 @@ def _configured_embedding_dim() -> int | None:
         return None
 
 
+def _configured_embedding_problem() -> str | None:
+    """显式配置的本地嵌入模型确定不可用时的原因（冷进程 / CLI / Web 共用）。"""
+    try:
+        from utils.embedding_model import configured_embedding_problem
+
+        return configured_embedding_problem()
+    except Exception:  # noqa: BLE001 - 旧版本无该 helper 时按未知处理
+        return None
+
+
 def configured_dimension_mismatch(dimension: int | None) -> int | None:
     """集合维度与当前配置的嵌入模型维度不一致时返回配置维度。
 
@@ -172,6 +182,12 @@ def knowledge_status(
             # 冷进程 / 独立 CLI 没有已加载模型：按模型目录配置推断，
             # 换模型未重建知识库时不再显示健康（doctor 早已按此告警）
             expected = _configured_embedding_dim()
+            if expected is None:
+                # 维度推不出来不等于没问题：显式配置的本地模型缺失时
+                # RAG 构造必失败，状态接口不能继续报 available=true
+                problem = _configured_embedding_problem()
+                if problem:
+                    return {**payload, "available": False, "reason": problem}
         if expected is not None and dimension is not None:
             payload["dimension_mismatch"] = int(dimension) != int(expected)
         return payload
