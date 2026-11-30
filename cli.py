@@ -982,6 +982,13 @@ class AligoCLI:
                 result_data,
                 usage=usage_delta,
                 elapsed=elapsed,
+                # 与 Web 同一口径：frontmatter 别名按注册器解析后再与
+                # 编排结果匹配，历史执行路线不丢已执行步骤
+                resolver=getattr(
+                    getattr(self.orchestrator, "agent_registry", None),
+                    "resolve_agent_name",
+                    None,
+                ),
             )
             committed = self.memory_manager.persist_turn(
                 user_input,
@@ -6140,6 +6147,13 @@ def run_session_delete_standalone(
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             return _fail(f"读取会话失败：{exc}")
         if not exists:
+            # 仅剩执行检查点的空会话（消息已被删、检查点未过期）：Web
+            # DELETE / last-turn 删空都会清理检查点，CLI 同口径清理后再
+            # 报「不存在」。键按 user:session 精确匹配，不误删其它会话
+            clear_short_term_session(session_id, user_id)
+            from utils.execution_checkpoint import clear_session_checkpoints
+
+            clear_session_checkpoints(user_id, session_id)
             return _fail(f"会话 {session_id} 不存在或没有消息")
         # 仅被行程引用 / 仅剩元数据的幽灵会话都没有可保护的会话内容：
         # 删除成功后撤销本进程墓碑，允许 ID 立即复用（与 Web DELETE

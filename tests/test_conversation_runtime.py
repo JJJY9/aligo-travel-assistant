@@ -2371,6 +2371,24 @@ def test_unsettled_usage_mutations_are_locked():
     print("✓ 结转账目的读-改-写由同一把锁保护")
 
 
+def test_intention_context_filters_blank_preference_items():
+    """Web 意图 prompt 与面板 / CLI 同口径：列表偏好剔除 None / 空白项。"""
+    runtime, memory = _make_runtime()
+    memory.get_preference = lambda: {
+        "home_location": "北京",
+        "airlines": ["东航", None],
+        "hotel_brands": ["汉庭", ""],
+    }
+    context = asyncio.run(runtime._build_context("你好"))
+    system = context[0]
+    assert system.role == "system"
+    assert "airlines: 东航" in system.content
+    assert "hotel_brands: 汉庭" in system.content
+    assert "None" not in system.content, system.content
+    assert "汉庭, " not in system.content, system.content
+    print("✓ Web 意图上下文剔除偏好列表空项")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -2402,6 +2420,7 @@ if __name__ == "__main__":
     test_persist_failure_rolls_back_staged_user_message()
     test_cancelled_persist_failure_is_logged()
     test_summary_inputs_off_event_loop()
+    test_intention_context_filters_blank_preference_items()
     test_recent_summary_short_term_read_off_event_loop()
     test_model_output_with_lone_surrogate_is_sanitized()
     test_non_dict_model_outputs_are_user_facing_errors()

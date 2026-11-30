@@ -4563,6 +4563,51 @@ def test_delete_session_clears_execution_checkpoints(monkeypatch):
     print("✓ 删除会话清理执行检查点")
 
 
+def test_delete_last_turn_emptying_session_clears_execution_checkpoints(monkeypatch):
+    """删空会话时与整会话 DELETE 同口径清理检查点；未删空则保留。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_ckpt_lastturn")
+    called: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        server_module,
+        "clear_session_checkpoints",
+        lambda u, s: called.append((u, s)) or 0,
+    )
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            store.add_chat_turn("第一问", "第一答", "s-ckpt-lt")
+            store.add_chat_turn("第二问", "第二答", "s-ckpt-lt")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+
+        # 删掉最后一轮后仍有消息：检查点保留（失败 / 取消回合可同键重试）
+        first = client.delete(
+            "/api/sessions/s-ckpt-lt/last-turn",
+            params={"user_id": user_id, "expect": "第二问"},
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["removed"] == 2
+        assert called == [], "未删空时不得清理检查点"
+
+        # 再删掉最后一轮，会话已空：按 user:session 清理检查点
+        second = client.delete(
+            "/api/sessions/s-ckpt-lt/last-turn",
+            params={"user_id": user_id, "expect": "第一问"},
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["removed"] == 2
+        assert called == [(user_id, "s-ckpt-lt")]
+    finally:
+        _cleanup(user_id)
+    print("✓ 删空会话清理执行检查点、未删空保留")
+
+
 def test_delete_session_and_last_turn_invalidate_summary_caches(monkeypatch):
     """删除会话 / 末轮后摘要缓存失效：失败冷却期旧摘要不得回放已删内容。"""
     from context.memory_manager import MemoryManager
