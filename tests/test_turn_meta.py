@@ -180,6 +180,39 @@ def test_strip_turn_meta_non_mapping_returns_original():
     print("✓ strip_turn_meta 对无元数据内容原样返回")
 
 
+def test_build_turn_meta_resolves_frontmatter_alias():
+    """计划名与结果名先经注册器解析：别名调度的已执行步骤不被剔除。"""
+    intention = {
+        "agent_schedule": [
+            {"agent_name": "event_collection", "priority": 1, "reason": "r1"},
+            {"agent_name": "行程规划", "priority": 2, "reason": "r2"},
+        ]
+    }
+    results = {
+        "results": [
+            {"agent_name": "event_collection", "status": "success", "duration": 0.5},
+            {"agent_name": "itinerary_planning", "status": "success", "duration": 2.0},
+        ]
+    }
+    meta = build_turn_meta(
+        intention,
+        results,
+        resolver=lambda name: "plan-trip" if name == "行程规划" else None,
+    )
+    assert [item["agent_name"] for item in meta["schedule"]] == [
+        "event_collection",
+        "itinerary_planning",
+    ], meta["schedule"]
+    assert meta["schedule"][1]["reason"] == "r2"
+
+    # 未提供 resolver：保持旧行为（别名无法与规范结果名匹配，被剔除）
+    legacy = build_turn_meta(intention, results)
+    assert [item["agent_name"] for item in legacy["schedule"]] == [
+        "event_collection"
+    ], legacy["schedule"]
+    print("✓ 执行路线按注册器别名解析后匹配")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -193,5 +226,6 @@ if __name__ == "__main__":
     test_huge_integer_literal_tolerated()
     test_build_turn_meta_filters_unexecuted_schedule()
     test_build_turn_meta_tolerates_non_list_sources()
+    test_build_turn_meta_resolves_frontmatter_alias()
     test_strip_turn_meta_non_mapping_returns_original()
     print("\n全部通过")

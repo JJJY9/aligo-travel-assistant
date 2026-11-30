@@ -71,6 +71,9 @@ except Exception:  # noqa: BLE001 - 配置不可用时按默认上限
 _AGENT_RETRY_MAX = 1
 _AGENT_RETRY_BASE_DELAY = 1.0
 _AGENT_RETRY_MAX_DELAY = 5.0
+# 检查点 I/O 超过逐智能体预算 / 整轮预算时的哨兵：按「检查点不可用」降级
+# （读取→重跑、写入→跳过），与「检查点失败不阻断对话」的既有口径一致
+_CHECKPOINT_IO_SKIPPED = object()
 
 
 def _warn_agent_timeout_ceiling() -> None:
@@ -1068,7 +1071,11 @@ class OrchestrationAgent(AgentBase):
                     else:
                         preferences[pref_type] = value
             elif isinstance(raw, dict):
-                for pref_type, value in raw.items():
+                for raw_pref_type, value in raw.items():
+                    # 与列表分支 / _update_memory 落库分支同一口径：先 strip
+                    # 再判说明性键与可管理性，否则「 note 」这类带空白的键
+                    # 会绕过过滤进入后续批次的偏好上下文
+                    pref_type = str(raw_pref_type).strip()
                     if pref_type in _PREF_EXPLANATORY_KEYS:
                         continue
                     if not is_manageable_pref_type(pref_type):
@@ -1124,6 +1131,39 @@ class OrchestrationAgent(AgentBase):
             logger.warning("整轮重试预算已耗尽，停止发起新的编排批次")
             raise RetryBudgetExhausted("本轮处理时间超出预算，请重试")
 
+    async def _await_checkpoint_io(self, fn, *args):
+        """在线程池执行检查点 I/O，并受逐智能体上限 / 整轮预算约束。
+
+        检查点构造、load、update_step 都是阻塞 I/O（fsync / prune），
+        此前只交给线程池、没有截止时刻：慢盘或取消回合遗留写线程持锁时，
+        编排会在逐智能体 300 秒上限之外被无界拖住，长期占住用户会话锁与
+        半开试探名额。超时只结束等待（线程无法中断），按「检查点不可用」
+        返回哨兵，调用方降级继续。
+        """
+        timeout = (
+            _AGENT_TIMEOUT_SEC
+            if _AGENT_TIMEOUT_SEC and _AGENT_TIMEOUT_SEC > 0
+            else None
+        )
+        deadline = getattr(self, "_retry_deadline", None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            timeout = remaining if timeout is None else min(timeout, remaining)
+        if timeout is not None and timeout <= 0:
+            # 整轮预算已耗尽：不再发起新的检查点 I/O
+            return _CHECKPOINT_IO_SKIPPED
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(fn, *args), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "检查点 I/O 超时（>%s 秒），本轮按无检查点继续（会话 %s）",
+                timeout,
+                self._session_scope_text(),
+            )
+            return _CHECKPOINT_IO_SKIPPED
+
     def _resolved_label(self, requested: str) -> str:
         """结果 / 事件 / 计划的统一名称：先按注册器解析别名，再 canonical。
 
@@ -1144,8 +1184,12 @@ class OrchestrationAgent(AgentBase):
             except Exception:  # noqa: BLE001 - 解析失败按请求名处理
                 resolved = None
             if resolved:
+                # 解析成功即采用（不限内置标准名）：自定义技能以 frontmatter
+                # name 调度时，计划事件（ConversationRuntime._normalized_schedule）
+                # 已按解析后的目录名标注，结果 / agent_start / agent_done 若
+                # 仍用别名，前端会把同一技能显示成两个步骤（其一永远 pending）。
                 resolved_canonical = canonical_agent_name(resolved)
-                if is_known_agent_name(resolved_canonical):
+                if resolved_canonical:
                     return resolved_canonical
         return canonical
 
@@ -1320,8 +1364,9 @@ class OrchestrationAgent(AgentBase):
 
         try:
             # 目录创建 / 过期清理放到线程池，避免每个新会话首回合在事件
-            # 循环上阻塞其它用户请求
-            return await asyncio.to_thread(_init_store)
+            # 循环上阻塞其它用户请求；同样受逐智能体上限 / 整轮预算约束，
+            # 慢盘时按「检查点不可用」降级而不是无界等待
+            store = await self._await_checkpoint_io(_init_store)
         except Exception as exc:  # noqa: BLE001 - 检查点不可用不影响对话
             logger.warning(
                 "初始化执行检查点失败（会话 %s），跳过持久化: %s",
@@ -1329,6 +1374,9 @@ class OrchestrationAgent(AgentBase):
                 redacted_exc_text(exc),
             )
             return None
+        if store is _CHECKPOINT_IO_SKIPPED:
+            return None
+        return store
 
     def clear_checkpoint(self) -> None:
         """整轮成功落库后丢弃本轮检查点。
@@ -1443,13 +1491,18 @@ class OrchestrationAgent(AgentBase):
             task_digest = plan_digest
         if checkpoint_store is not None and checkpoint_key:
             try:
-                state = await asyncio.to_thread(checkpoint_store.load, checkpoint_key)
+                state = await self._await_checkpoint_io(
+                    checkpoint_store.load, checkpoint_key
+                )
             except Exception as exc:  # noqa: BLE001 - 检查点读取失败按无缓存
                 logger.warning(
                     "读取执行检查点失败（会话 %s）: %s",
                     self._session_scope_text(),
                     redact_paths(exc),
                 )
+                state = None
+            if state is _CHECKPOINT_IO_SKIPPED:
+                # 读超时按「无检查点」处理：安全方向是重跑，不阻断对话
                 state = None
             steps = state.get("steps") if isinstance(state, dict) else None
             step_keys = (
@@ -1577,7 +1630,14 @@ class OrchestrationAgent(AgentBase):
                 if self._session_deleted_now():
                     self.clear_checkpoint_key(checkpoint_key)
 
-            await asyncio.to_thread(_persist_step_and_recheck)
+            skipped = await self._await_checkpoint_io(_persist_step_and_recheck)
+            if skipped is _CHECKPOINT_IO_SKIPPED:
+                # 落盘超时只跳过本次写入（线程可能稍后完成并由成功路径的
+                # clear_checkpoint 清理），不能因此让已完成的智能体失败
+                logger.warning(
+                    "检查点落盘超时，跳过本次写入（会话 %s）",
+                    self._session_scope_text(),
+                )
         return result
 
     async def _run_agent(
@@ -1621,6 +1681,20 @@ class OrchestrationAgent(AgentBase):
                 "message": error_message,
             }
 
+        # 懒加载执行器按技能目录名选择：RAG 技能的冷加载（导入 torch /
+        # 加载嵌入模型）必须走隔离的 1-worker 池，否则会占住共享池、让
+        # 其它技能排队到超时。frontmatter 别名调度时 lookup_name 是别名，
+        # 不解析回目录名会被误判成普通技能
+        executor_name = lookup_name
+        resolver = getattr(self.agent_registry, "resolve_agent_name", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(lookup_name)
+            except Exception:  # noqa: BLE001 - 解析失败按请求名选池
+                resolved = None
+            if resolved:
+                executor_name = resolved
+
         # 构建输入消息
         input_msg = Msg(
             name="Orchestrator",
@@ -1647,7 +1721,7 @@ class OrchestrationAgent(AgentBase):
             async def _load_and_reply() -> Any:
                 nonlocal agent_loaded
                 agent = await asyncio.get_running_loop().run_in_executor(
-                    _load_executor_for(lookup_name),
+                    _load_executor_for(executor_name),
                     self.agent_registry.__getitem__,
                     lookup_name,
                 )
@@ -2011,18 +2085,56 @@ class OrchestrationAgent(AgentBase):
             # %r：影子键可含控制字符（带换行的存量键），转义后进日志
             logger.info("清理影子偏好条目: %r", key)
 
+    def _seed_shadow_preference_base(self, pref_type: str) -> None:
+        """append 前把仅存的首尾空白影子值种为规范键基线。
+
+        影子行来自备份导入保留的原始键（如「 hotel_brands」）。存储层的
+        原子追加只按精确键取基线：仅存在影子行时旧值不会并入追加结果，
+        随后影子清理又删除该行，用户唯一存量值静默丢失。Web 面板 PUT
+        已有同一预置逻辑，对话写入补齐。
+        """
+        long_term = getattr(self.memory_manager, "long_term", None)
+        if long_term is None:
+            return
+        try:
+            existing = long_term.get_preference()
+        except Exception:  # noqa: BLE001 - 读不到就不预置（按旧行为继续）
+            return
+        if not isinstance(existing, dict) or pref_type in existing:
+            return
+        for shadow in shadow_preference_types(existing, pref_type):
+            value = existing.get(shadow)
+            if not has_preference_value(value):
+                continue
+            try:
+                long_term.save_preference(pref_type, value)
+            except Exception as exc:  # noqa: BLE001 - 预置失败按旧行为继续
+                logger.warning(
+                    "预置影子偏好基线失败（类型 %s）：%s",
+                    pref_type,
+                    type(exc).__name__,
+                )
+            return
+
     def _apply_single_preference(
         self, pref_type: str, pref_value: Any, pref_action: str
-    ) -> None:
-        """写入一条偏好：append 优先走存储层的原子追加，否则覆盖保存。"""
+    ) -> bool:
+        """写入一条偏好：append 优先走存储层原子追加，否则覆盖保存。
+
+        返回是否真正落库：调用方据此维护「本轮成功写入的规范类型」并做
+        影子清理——被跳过（超限 / 嵌套过深）的类型此前也会被记为已写入，
+        清理随即删掉影子行而规范键并未写入，造成超出本条失败的额外丢失。
+        """
         problem = preference_value_problem(pref_value)
         if problem:
             # 超限值落库后该偏好在面板 / CLI 永远无法编辑：按条跳过并
             # 记录类型（值可能是隐私内容，不写日志），其余偏好照常写入
             logger.warning("跳过偏好（类型 %s）：%s", pref_type, problem)
             self._last_memory_write_failures.append(str(pref_type))
-            return
+            return False
         if pref_action in {"append", "add", "追加"}:
+            # 规范键缺失、仅有影子行时先种基线：追加不丢旧值
+            self._seed_shadow_preference_base(pref_type)
             append_pref = getattr(
                 self.memory_manager.long_term,
                 "append_preference",
@@ -2035,7 +2147,7 @@ class OrchestrationAgent(AgentBase):
                 self._invalidate_preference_cache()
                 # 偏好值可能是证件号 / 住址等隐私内容：只记录类型
                 logger.info("Appended to %s", pref_type)
-                return
+                return True
             # 旧实现 / 自定义后端没有原子追加时的兜底：与持久化 / 上下文
             # 路径一致，用 merge_preference_value 逐项合并（列表值整体
             # append 会形成嵌套列表）
@@ -2045,10 +2157,11 @@ class OrchestrationAgent(AgentBase):
             self.memory_manager.long_term.save_preference(pref_type, merged_value)
             self._invalidate_preference_cache()
             logger.info("Appended to %s", pref_type)
-            return
+            return True
         self.memory_manager.long_term.save_preference(pref_type, pref_value)
         self._invalidate_preference_cache()
         logger.info("Replaced preference: %s", pref_type)
+        return True
 
     def _infer_trip_origin(
         self,
@@ -2171,6 +2284,11 @@ class OrchestrationAgent(AgentBase):
                 # 偏好 / 行程同样没有持久化，补登记后继续上抛
                 if not self._last_memory_write_failures:
                     self._last_memory_write_failures.append("偏好/行程")
+                # 批内 _record_trip_conflicts 基于内存快照登记的重叠同样
+                # 随整批回滚失效：不清空的话回复会同时宣称「写入失败」和
+                # 「新保存的行程与已有行程重叠」，指向面板中不存在的行程
+                self._last_trip_conflicts = []
+                self._last_trip_conflict_total = 0
                 raise
             return
         self._apply_memory_updates(intention_data, results)
@@ -2227,10 +2345,12 @@ class OrchestrationAgent(AgentBase):
                         # 此前异常会中断整个循环，后续偏好与同一轮行程永不落库，
                         # 整轮回答也因异常穿出 reply 而作废
                         try:
-                            self._apply_single_preference(
+                            # 只有真正落库的类型才参与影子清理：被跳过
+                            # （超限 / 嵌套过深）的类型不能触发删除存量
+                            if self._apply_single_preference(
                                 pref_type, pref_value, pref_action
-                            )
-                            written_pref_types.append(pref_type)
+                            ):
+                                written_pref_types.append(pref_type)
                         except Exception as exc:  # noqa: BLE001 - 单条失败继续
                             logger.warning(
                                 "保存偏好失败（%s，类型 %s），继续处理其余结果",

@@ -40,9 +40,8 @@ from utils.llm_resilience import RetryBudgetExhausted, retry_with_backoff
 from utils.log_redact import redact_secret, redacted_exc_text
 from utils.paths import default_data_root
 from utils.preference_values import (
-    has_preference_value,
-    is_manageable_pref_type,
     preference_prompt_lines,
+    visible_preferences,
 )
 from utils.prompt_safety import neutralize_prompt_text
 from utils.result_formatter import (
@@ -485,7 +484,19 @@ class ConversationRuntime:
             usage = self._drain_unsettled_usage(self._usage_delta(usage_before))
             usage_value = usage
             elapsed = round(time.time() - start, 2)
-            meta = build_turn_meta(intention_data, result_data, usage=usage, elapsed=elapsed)
+            meta = build_turn_meta(
+                intention_data,
+                result_data,
+                usage=usage,
+                elapsed=elapsed,
+                # 与 plan 事件同一解析器：自定义技能按 frontmatter 别名
+                # 调度时，历史执行路线才不会把已执行步骤误删
+                resolver=getattr(
+                    getattr(self, "registry", None),
+                    "resolve_agent_name",
+                    None,
+                ),
+            )
             if turn_id:
                 meta["client_turn_id"] = turn_id
             # 编排成功：整轮问答在一次线程调用里原子提交（用户 + 助手）。
@@ -1193,11 +1204,11 @@ class ConversationRuntime:
         )
         memory_parts: list[str] = []
 
-        preferences = {
-            key: value
-            for key, value in preferences_raw.items()
-            if has_preference_value(value) and is_manageable_pref_type(key)
-        }
+        preferences = (
+            visible_preferences(preferences_raw)
+            if isinstance(preferences_raw, dict)
+            else preferences_raw
+        )
         if preferences:
             # 单值 / 总量预算：200 类型 × 10000 字符的合法偏好全量拼进
             # 系统消息会让每轮意图识别都超上下文（见 preference_prompt_lines）

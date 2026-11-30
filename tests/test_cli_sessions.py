@@ -572,17 +572,28 @@ def test_session_delete_failure_revokes_cli_tombstone(monkeypatch):
 def test_session_delete_missing_session(monkeypatch):
     fake = _sessions_store()
     cleared = []
+    checkpoints = []
+    import utils.execution_checkpoint as checkpoint_module
+
     monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
     monkeypatch.setattr(
         storage,
         "clear_short_term_session",
         lambda sid, uid="": cleared.append(sid),
     )
+    monkeypatch.setattr(
+        checkpoint_module,
+        "clear_session_checkpoints",
+        lambda uid, sid: checkpoints.append((uid, sid)),
+    )
     code, out = _run_delete("u1", "s-missing")
     assert code == 1 and "不存在或没有消息" in out
     assert fake.deleted_sessions == []
-    assert cleared == [], "不存在的会话不应触发短期清理"
-    print("✓ session-delete 不存在的会话返回 1")
+    # 会话可能只剩检查点：与 Web DELETE / last-turn 删空同口径清理，
+    # 但报错语义不变（仍返回 1 提示会话不存在）
+    assert cleared == ["s-missing"]
+    assert checkpoints == [("u1", "s-missing")]
+    print("✓ session-delete 不存在的会话返回 1 且清理残留状态")
 
 
 def test_archive_and_pin_report_when_vanished_concurrently(monkeypatch):

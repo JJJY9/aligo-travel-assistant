@@ -7884,7 +7884,7 @@ def create_app(model: Any = None) -> FastAPI:
                 if isinstance(replay, dict) and "removed" in replay:
                     return replay
 
-            def _remove_last_turn() -> int:
+            def _remove_last_turn() -> tuple[int, bool]:
                 # 破坏性操作：PostgreSQL 不可用时 strict 打开返回 503，
                 # 不能在回退 JSON 上删除并谎报成功
                 store = _open_long_term(user_id, strict=True)
@@ -7893,15 +7893,22 @@ def create_app(model: Any = None) -> FastAPI:
                     # 整会话预读既撑大竞态窗口（预检与删除之间另一进程
                     # 追加同文提问会被删错轮次），也让长会话每次编辑 / 重发
                     # 都 O(n) 取回全部历史
-                    return store.delete_last_turn(
+                    removed = store.delete_last_turn(
                         session_id, expect, turn_id=turn_id or None
+                    )
+                    if removed <= 0:
+                        return removed, False
+                    # 删空判定只取一行：会话已无消息时检查点也要清理
+                    # （与整会话 DELETE 同口径），未删空则保留供重试复用
+                    return removed, not store.get_chat_history(
+                        limit=1, session_id=session_id
                     )
                 finally:
                     _close_long_term(store)
 
             try:
                 # 阻塞的数据库 / 文件操作放到线程池
-                removed = await asyncio.to_thread(_remove_last_turn)
+                removed, now_empty = await asyncio.to_thread(_remove_last_turn)
             except HTTPException:
                 # 422 / 记忆损坏的 503 恢复指引不能被重包成通用「删除失败」
                 raise
@@ -7935,6 +7942,14 @@ def create_app(model: Any = None) -> FastAPI:
                             "removed": removed,
                             "mismatch": False,
                         },
+                    )
+
+                if now_empty:
+                    # 会话已被删空：执行检查点含用户提问与子智能体结果，
+                    # 与整会话 DELETE 同口径立即清理（面板已无入口再删）。
+                    # 未删空时保留失败 / 取消回合的检查点供同键重试复用
+                    await asyncio.to_thread(
+                        clear_session_checkpoints, user_id, session_id
                     )
 
                 def _truncate_short_term() -> None:

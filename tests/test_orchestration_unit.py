@@ -5273,3 +5273,303 @@ def test_failed_event_collection_without_entities_reports_unsaved():
     assert len(trips) == 1, trips
     assert "行程" not in orchestrator._last_memory_write_failures
     print("✓ 事项失败未落库时提示用户")
+
+
+class _SlowCheckpointStore:
+    """可注入延迟的检查点存储替身（验证 I/O 受逐智能体上限约束）。"""
+
+    def __init__(self, load_delay: float = 0.0, update_delay: float = 0.0):
+        self.load_delay = load_delay
+        self.update_delay = update_delay
+        self.updates = 0
+
+    def load(self, key):
+        time.sleep(self.load_delay)
+        return None
+
+    def update_step(self, key, name, result, **kwargs):
+        time.sleep(self.update_delay)
+        self.updates += 1
+
+
+def test_resolved_label_custom_alias_uses_resolved_directory():
+    """frontmatter 别名解析到自定义目录名时，结果 / 事件也按目录名标注。"""
+
+    class _AliasRegistry(dict):
+        def resolve_agent_name(self, name):
+            return {"旅行助手": "travel-helper"}.get(name)
+
+        def __contains__(self, name):
+            return dict.__contains__(self, name) or (
+                self.resolve_agent_name(name) in self
+            )
+
+        def __getitem__(self, name):
+            key = (
+                name
+                if dict.__contains__(self, name)
+                else self.resolve_agent_name(name)
+            )
+            return dict.__getitem__(self, key)
+
+    stub = _StubAgent("travel-helper", {"ok": True})
+    registry = _AliasRegistry({"travel-helper": stub})
+    orchestrator = OrchestrationAgent(agent_registry=registry)
+    events: list[dict] = []
+    asyncio.run(
+        orchestrator.reply(
+            _intent([{"agent_name": "旅行助手", "priority": 1}]),
+            on_event=events.append,
+        )
+    )
+    assert stub.calls == 1
+    names = {
+        event["agent_name"]
+        for event in events
+        if event["type"] in ("agent_start", "agent_done")
+    }
+    assert names == {"travel-helper"}, names
+    print("✓ 自定义别名结果与事件按解析后的目录名标注")
+
+
+def test_runtime_alias_rag_skill_uses_isolated_load_executor():
+    """别名调度的 RAG 技能必须走隔离加载池，不能占用共享 2-worker 池。"""
+    import threading
+
+    class _AliasThreadRegistry(dict):
+        def __init__(self, agents):
+            super().__init__(agents)
+            self.threads: list[str] = []
+
+        def resolve_agent_name(self, name):
+            return {"知识问答": "ask-question"}.get(name)
+
+        def __contains__(self, name):
+            return dict.__contains__(self, name) or (
+                self.resolve_agent_name(name) in self
+            )
+
+        def __getitem__(self, name):
+            self.threads.append(threading.current_thread().name)
+            key = (
+                name
+                if dict.__contains__(self, name)
+                else self.resolve_agent_name(name)
+            )
+            return dict.__getitem__(self, key)
+
+    registry = _AliasThreadRegistry(
+        {"ask-question": _StubAgent("ask-question", {"ok": True})}
+    )
+    orchestrator = OrchestrationAgent(agent_registry=registry)
+    asyncio.run(
+        orchestrator.reply(_intent([{"agent_name": "知识问答", "priority": 1}]))
+    )
+    assert registry.threads, "技能必须经注册器懒加载"
+    assert registry.threads[0].startswith("aligo-rag-load"), registry.threads
+    print("✓ 别名调度的 RAG 技能使用隔离加载池")
+
+
+def test_checkpoint_io_bounded_by_agent_timeout(monkeypatch):
+    """检查点 load / 落盘超时按「无检查点」降级，不无界占住回合。"""
+    import agents.orchestration_agent as orchestration_module
+
+    monkeypatch.setattr(orchestration_module, "_AGENT_TIMEOUT_SEC", 0.05)
+
+    def _run(coro) -> tuple[dict, float]:
+        # 不用 asyncio.run：它关闭事件循环时会等待默认线程池里仍在 sleep
+        # 的替身线程，测到的是关停耗时而不是回合耗时
+        loop = asyncio.new_event_loop()
+        try:
+            started = time.monotonic()
+            result = loop.run_until_complete(coro)
+            return result, time.monotonic() - started
+        finally:
+            loop.close()
+
+    slow_load = _SlowCheckpointStore(load_delay=0.5)
+    orchestrator = OrchestrationAgent(
+        agent_registry={"a": _StubAgent("a", {"ok": True})}
+    )
+    orchestrator._checkpoint_store = slow_load
+    orchestrator._checkpoint_key = "u:s:t"
+    result, elapsed = _run(
+        orchestrator._execute_agent(
+            agent_name="a",
+            context={},
+            reason="",
+            expected_output="",
+            previous_results=[],
+            cache_key="k",
+        )
+    )
+    assert result["status"] == "success"
+    assert elapsed < 0.35, f"检查点 load 超时未被上限约束：{elapsed:.2f}s"
+
+    slow_update = _SlowCheckpointStore(update_delay=0.5)
+    orchestrator = OrchestrationAgent(
+        agent_registry={"a": _StubAgent("a", {"ok": True})}
+    )
+    orchestrator._checkpoint_store = slow_update
+    orchestrator._checkpoint_key = "u:s:t"
+    result, elapsed = _run(
+        orchestrator._execute_agent(
+            agent_name="a",
+            context={},
+            reason="",
+            expected_output="",
+            previous_results=[],
+            cache_key="k",
+        )
+    )
+    assert result["status"] == "success"
+    assert elapsed < 0.35, f"检查点落盘超时未被上限约束：{elapsed:.2f}s"
+    print("✓ 检查点 I/O 受逐智能体上限约束")
+
+
+def test_update_memory_skipped_preference_keeps_shadow_row():
+    """超限跳过的偏好不能触发影子清理：否则规范键未写入、唯一存量被删。"""
+    memory = _StubMemory()
+    memory.long_term.save_preference(" home_location", "北京")
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    orchestrator._last_memory_write_failures = []
+    orchestrator._update_memory(
+        {},
+        [
+            {
+                "agent_name": "preference",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "preferences": [
+                            {
+                                "type": "home_location",
+                                "value": "x" * 10001,
+                                "action": "replace",
+                            }
+                        ]
+                    },
+                },
+            }
+        ],
+    )
+    prefs = memory.long_term.get_preference()
+    assert prefs.get(" home_location") == "北京", prefs
+    assert "home_location" not in prefs, "超限值不应落库"
+    assert orchestrator._last_memory_write_failures == ["home_location"]
+    print("✓ 跳过超限偏好时保留影子存量")
+
+
+def test_update_memory_append_seeds_shadow_baseline():
+    """仅存在影子键时 append：先种规范键基线，旧值不丢。"""
+    memory = _StubMemory()
+    memory.long_term.save_preference(" hotel_brands", ["汉庭"])
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    orchestrator._last_memory_write_failures = []
+    orchestrator._update_memory(
+        {},
+        [
+            {
+                "agent_name": "preference",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "preferences": [
+                            {
+                                "type": "hotel_brands",
+                                "value": "如家",
+                                "action": "append",
+                            }
+                        ]
+                    },
+                },
+            }
+        ],
+    )
+    prefs = memory.long_term.get_preference()
+    assert prefs.get("hotel_brands") == ["汉庭", "如家"], prefs
+    assert " hotel_brands" not in prefs, "写入成功后影子行应被清理"
+    assert orchestrator._last_memory_write_failures == []
+    print("✓ append 以影子值为基线且不丢旧值")
+
+
+def test_previous_preferences_context_dict_branch_normalizes_keys():
+    """旧字典偏好分支与落库 / 列表分支同口径：strip 后再过滤说明性键。"""
+    orchestrator = OrchestrationAgent(agent_registry={})
+    context = orchestrator._context_with_previous_preferences(
+        {},
+        [
+            {
+                "agent_name": "preference",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "preferences": {
+                            " hotel_brands ": ["汉庭"],
+                            " note ": "下周去上海",
+                            " status": "ok",
+                            "home_location": "上海",
+                        }
+                    },
+                },
+            }
+        ],
+    )
+    assert context["user_preferences"] == {
+        "hotel_brands": ["汉庭"],
+        "home_location": "上海",
+    }, context["user_preferences"]
+    print("✓ 后续批次偏好上下文与落库同口径")
+
+
+def test_update_memory_clears_trip_conflicts_when_batch_persist_fails():
+    """批尾落盘失败整体回滚：冲突提示必须一并清空，不能宣称已保存。"""
+    from utils.errors import MemoryPersistenceError
+
+    memory = _StubMemory()
+    memory.long_term.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-05",
+        }
+    )
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "success",
+                "data": {
+                    "origin": "北京",
+                    "destination": "南京",
+                    "start_date": "2026-12-02",
+                    "end_date": "2026-12-04",
+                },
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {
+                "status": "success",
+                "data": {"itinerary": {"title": "trip"}},
+            },
+        },
+    ]
+
+    def _boom() -> bool:
+        raise MemoryPersistenceError("磁盘写入失败")
+
+    memory.long_term._save = _boom
+    with pytest.raises(MemoryPersistenceError):
+        orchestrator._update_memory({}, results)
+    assert orchestrator._last_memory_write_failures == ["偏好/行程"]
+    assert orchestrator._last_trip_conflicts == []
+    assert orchestrator._last_trip_conflict_total == 0
+    print("✓ 批量落盘失败清空行程冲突提示")

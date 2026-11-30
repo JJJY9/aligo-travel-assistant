@@ -24,10 +24,30 @@ def build_turn_meta(
     result_data: dict[str, Any] | None,
     usage: dict[str, Any] | None = None,
     elapsed: float | None = None,
+    resolver: Any = None,
 ) -> dict[str, Any]:
-    """构建一条助手消息的执行元数据。"""
+    """构建一条助手消息的执行元数据。
+
+    ``resolver``（注册器的 resolve_agent_name）可选：提供时计划名与结果名
+    都先经它解析（frontmatter 别名 → 技能目录名）再 canonical。自定义技能
+    按别名调度时，编排结果已按目录名标注，不解析会让历史执行路线把已执行
+    步骤误判为「未执行」而剔除。未提供时行为与旧版一致。
+    """
     intention = intention_data if isinstance(intention_data, dict) else {}
     result = result_data if isinstance(result_data, dict) else {}
+
+    def _normalized_name(raw: Any) -> str:
+        name = str(raw or "").strip()
+        if not name:
+            return ""
+        if resolver is not None:
+            try:
+                resolved = resolver(name)
+            except Exception:  # noqa: BLE001 - 解析失败按请求名处理
+                resolved = None
+            if resolved:
+                name = str(resolved)
+        return canonical_agent_name(name)
 
     results_source = result.get("results")
     if not isinstance(results_source, list):
@@ -35,9 +55,13 @@ def build_turn_meta(
     # 调度器实际执行的智能体（含失败）：执行路线只记录真正跑过的条目，
     # 被去重 / 丢弃 / 不存在的名字不能按名字匹配成「成功」
     executed_names = {
-        canonical_agent_name(str(item.get("agent_name") or "").strip())
-        for item in results_source
-        if isinstance(item, dict)
+        name
+        for name in (
+            _normalized_name(item.get("agent_name"))
+            for item in results_source
+            if isinstance(item, dict)
+        )
+        if name
     }
 
     schedule_source = intention.get("agent_schedule")
@@ -53,8 +77,11 @@ def build_turn_meta(
         if not name:
             continue
         # 与调度器同一口径归一：历史执行路线用标准名去匹配 results，
-        # 技能目录名（plan-trip 等）不归一会查不到、状态默认显示「成功」
-        canonical = canonical_agent_name(name)
+        # 技能目录名（plan-trip 等）与 frontmatter 别名不归一会查不到、
+        # 状态默认显示「成功」或被执行步骤被误删
+        canonical = _normalized_name(name)
+        if not canonical:
+            continue
         if canonical in seen_schedule:
             continue
         if executed_names and canonical not in executed_names:
