@@ -17,9 +17,14 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-# 添加项目根目录到路径
+# 添加项目根目录到路径（仅源码 checkout）。
+# wheel 安装时包目录就是 site-packages：它本来就在 sys.path 中（位于 stdlib
+# 之后），再插到 sys.path[0] 会把依赖里任何与 stdlib 同名的顶层模块
+# （token / types / copy / platform …）抬到标准库之前；安装形态下本项目
+# 模块已在 site-packages 中，无需此锚点。判定口径同 utils.paths.is_source_checkout。
 project_root = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, project_root)
+if os.path.isfile(os.path.join(project_root, "pyproject.toml")):
+    sys.path.insert(0, project_root)
 
 import json
 import math

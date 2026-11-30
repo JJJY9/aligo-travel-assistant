@@ -2,6 +2,16 @@ include README.md
 include LICENSE
 include requirements.txt
 
+# 部署 / 发布配置与仓库级文档：README 从仓库根引用，tests/test_deploy_configs.py
+# 也从仓库根读取；sdist 解包后跑 pytest 必须能找到它们
+include docker-compose.yml
+include .env.example
+include .pre-commit-config.yaml
+include requirements-ci.txt
+include SECURITY.md
+include CONTRIBUTING.md
+recursive-include .github/workflows *.yml
+
 # 技能插件（运行时由 LazyAgentRegistry 从 .claude/skills 动态加载）
 recursive-include .claude/skills *
 

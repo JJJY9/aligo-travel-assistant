@@ -83,7 +83,8 @@ git push origin v1.0.1
 ```
 
 5. 确认 Release workflow 成功、wheel / sdist 资产可下载；建议在全新虚拟环境安装 wheel 后做一次冒烟（`aligo-web --version`、`/api/health` 的 `skills.count`、静态页面）
-6. 如果发布后发现问题（如 wheel 缺文件），保留原 tag / Release，在 Release 说明中标注替代版本；不要重写已发布的标签
+6. 发布成功后在 `main` 立即提交一次「开发版本推进」：把 `pyproject.toml`、`utils/version.py`、`webapp/static/index.html` 三处同步改为下一个正式版本号的开发版（如 `2.0.0.dev0`），直到下一次发布 PR 再改回正式版本——main 上直接构建的 wheel 因此带 `.devN` 后缀，不会与已发布的正式版同名同版本
+7. 如果发布后发现问题（如 wheel 缺文件），保留原 tag / Release，在 Release 说明中标注替代版本；不要重写已发布的标签
 
 ## 敏感信息
 

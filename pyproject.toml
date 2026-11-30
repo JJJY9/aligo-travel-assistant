@@ -1,12 +1,16 @@
 [build-system]
-# milvus_lite 仍依赖 pkg_resources，setuptools 需 <82（与 requirements.txt 一致）；
+# milvus_lite / pymilvus 依赖 pkg_resources，setuptools 需要带上界；上界与
+# requirements.txt 保持一致（dependabot #1034 已放宽到 <85）
 # 下限 77 是因为下面用了 PEP 639 的 SPDX license 字段
 requires = ["setuptools>=77.0.0,<85", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "aligo-travel-assistant"
-version = "1.6.0"
+# 开发版本：main 上的构建产物必须与已发布的正式版 wheel 可区分
+# （v1.6.0 正式轮仍停留在 6 技能，main 已有 12 技能）。发布 PR 再改回
+# 正式版本并打 tag；release.yml 会校验 tag 与这里完全一致。
+version = "2.0.0.dev0"
 description = "Aligo 智能旅行助手：基于 AgentScope 的多智能体旅行规划系统"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -42,8 +46,9 @@ dependencies = [
     "uvicorn==0.54.0",
     # Windows / 无系统时区库的容器（python:slim 等）都需要：ZoneInfo 缺少
     # 系统 tzdata 时 ICS 的 TZID 会被静默当作浮动时间（跨时区日期可能差
-    # 一天）。marker 不能只限 win32，否则 Linux 容器从 wheel 安装会丢时区
-    "tzdata>=2024.1",
+    # 一天）。marker 不能只限 win32，否则 Linux 容器从 wheel 安装会丢时区。
+    # 下限与 requirements.txt 的 tzdata 钉版保持一致（2026.6）
+    "tzdata>=2026.6",
 ]
 
 [project.scripts]
@@ -73,7 +78,8 @@ include = ["agents*", "context*", "utils*", "webapp*"]
 exclude = ["venv*", "build*", "dist*", "tests*", "data*"]
 
 [tool.ruff]
-target-version = "py312"
+# 与 project.requires-python 下限（3.10）对齐；CI 矩阵仍覆盖 3.12 语义
+target-version = "py310"
 line-length = 100
 
 [tool.ruff.lint]
@@ -90,7 +96,9 @@ select = ["E4", "E7", "E9", "F"]
 ".claude/skills/**/*.py" = ["E402"]
 
 [tool.mypy]
-python_version = "3.12"
+# 与 project.requires-python 下限（3.10）对齐；CI 矩阵用 --python-version
+# 同时覆盖 3.10 / 3.12，这里取下限保证本地默认检查不放过 3.10 不可用语法
+python_version = "3.10"
 ignore_missing_imports = true
 # 只检查项目源码；venv 里的第三方脚本不是本项目代码。
 exclude = ["^venv/", "^build/", "^dist/", "^data/"]
@@ -109,7 +117,9 @@ asyncio_default_fixture_loop_scope = "function"
 
 
 [tool.setuptools.package-data]
-webapp = ["static/*"]
+# "**" 才会递归子目录（setuptools 的 "*" 不跨目录）；当前静态资源都在
+# webapp/static 平铺，但新增子目录（字体 / 图标集）时不得静默漏包
+webapp = ["static/**"]
 
 # 技能插件随 wheel 安装到 sys.prefix/.claude/skills（utils/skill_paths.py 会从
 # 源码目录、ALIGO_SKILLS_DIR 或该位置解析），否则安装后 LazyAgentRegistry

@@ -1,4 +1,4 @@
-# 基础（milvus_lite 依赖 pkg_resources，需 setuptools<82）
+# 基础（milvus_lite 依赖 pkg_resources，需带上界；#1034 起为 <85，与 pyproject 一致）
 setuptools>=69.0.0,<85
 
 # 多智能体框架

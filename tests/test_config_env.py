@@ -82,6 +82,69 @@ def test_broken_config_local_import_is_not_swallowed():
     print("✓ config_local 内部导入失败向上暴露")
 
 
+def test_installed_form_reads_literal_api_key_without_executing():
+    """安装形态（config.py 旁无 pyproject）只解析字面量 API_KEY，不执行文件。
+
+    wheel / console script 启动时 config_local.py 来自当前运行目录，目录可能
+    不可信（解压后直接启动）：文件里的 import / 函数调用都不得执行。
+    """
+    import shutil
+
+    isolated = tempfile.mkdtemp(prefix="chailv_cfg_iso_")
+    shutil.copyfile(Path(project_root, "config.py"), Path(isolated, "config.py"))
+    run_dir = tempfile.mkdtemp(prefix="chailv_cfg_run_")
+    marker = Path(run_dir) / "executed.marker"
+    Path(run_dir, "config_local.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('x')\n"
+        'API_KEY = "sk-literal-installed"\n',
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env.pop("LLM_API_KEY", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    script = (
+        "import sys;"
+        f"sys.path.insert(0, r'{isolated}');"
+        "import config;"
+        "print(repr(config.LLM_CONFIG['api_key']))"
+    )
+
+    def _run(run_env: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=run_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr("sk-literal-installed"), result.stdout
+    assert not marker.exists(), "安装形态不得执行 config_local.py 中的代码"
+
+    # 环境变量已设置时短路：文件根本不读取
+    env_with_key = dict(env)
+    env_with_key["LLM_API_KEY"] = "sk-env-wins"
+    result = _run(env_with_key)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr("sk-env-wins"), result.stdout
+    assert not marker.exists(), "环境变量优先时不得读取 / 执行 config_local.py"
+
+    # 非字面量 API_KEY：明确报错并提示改用环境变量，而不是静默执行
+    Path(run_dir, "config_local.py").write_text(
+        'import os\nAPI_KEY = os.environ.get("SOME_KEY", "")\n', encoding="utf-8"
+    )
+    result = _run(env)
+    assert result.returncode != 0, result.stdout
+    assert "字面量" in result.stderr and "LLM_API_KEY" in result.stderr, result.stderr
+    print("✓ 安装形态只读取字面量 API_KEY，不执行 config_local.py")
+
+
 def test_empty_env_model_and_base_url_fall_back():
     script = (
         "import sys;"
@@ -870,6 +933,7 @@ if __name__ == "__main__":
     test_llm_request_timeout_env()
     test_config_local_loaded_without_cwd_on_sys_path()
     test_broken_config_local_import_is_not_swallowed()
+    test_installed_form_reads_literal_api_key_without_executing()
     test_empty_env_model_and_base_url_fall_back()
     test_create_chat_model_max_retries_param()
     test_kb_import_rate_limit_env()

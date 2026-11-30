@@ -967,7 +967,8 @@ def test_skills_root_without_scripts(monkeypatch):
         monkeypatch.setattr(skill_paths, "skill_scripts", lambda root: [])
         result = check_skills()
     assert result.status == STATUS_FAIL and "没有可加载的技能" in result.detail
-    print("✓ 技能目录为空 → 失败并说明缺少 agent.py")
+    assert "ALIGO_SKILLS_DIR" in result.detail, result.detail
+    print("✓ 技能目录为空 → 失败并说明缺少 agent.py / 检查 ALIGO_SKILLS_DIR")
 
 
 def test_version_check_missing_version_and_static_tag(monkeypatch):

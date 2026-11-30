@@ -257,6 +257,54 @@ def test_user_base_skills_fallbacks(monkeypatch):
     print("✓ 用户目录技能路径回退 None")
 
 
+def test_distribution_record_fallback_for_prefix_install(monkeypatch):
+    """pip --prefix 等自定义前缀安装：按 distribution RECORD 定位技能目录。"""
+    import importlib.metadata as metadata
+
+    monkeypatch.delenv(skill_paths.ENV_SKILLS_DIR, raising=False)
+    with (
+        tempfile.TemporaryDirectory() as fake_pkg,
+        tempfile.TemporaryDirectory() as prefix,
+    ):
+        monkeypatch.setattr(
+            skill_paths, "__file__", str(Path(fake_pkg) / "utils" / "skill_paths.py")
+        )
+        monkeypatch.setattr(sys, "prefix", str(Path(prefix) / "python"))
+        monkeypatch.setattr(skill_paths, "_data_scheme_skills", lambda: None)
+        monkeypatch.setattr(skill_paths, "_user_base_skills", lambda: None)
+        installed = Path(prefix) / ".claude" / "skills"
+        (installed / "plan-trip" / "script").mkdir(parents=True)
+        (installed / "plan-trip" / "script" / "agent.py").write_text(
+            "", encoding="utf-8"
+        )
+        site = Path(prefix) / "Lib" / "site-packages"
+        site.mkdir(parents=True)
+
+        class _Dist:
+            files = [
+                Path("..", "..", ".claude", "skills", "plan-trip", "SKILL.md")
+            ]
+
+            def locate_file(self, path):
+                return site / path
+
+        monkeypatch.setattr(metadata, "distribution", lambda name: _Dist())
+        assert skill_paths.resolve_skills_root() == installed.resolve()
+        assert "plan-trip" in skill_paths.skill_scripts()
+    print("✓ distribution RECORD 回退覆盖 --prefix 安装")
+
+
+def test_empty_env_override_disables_bundled_skills(monkeypatch):
+    """ALIGO_SKILLS_DIR 指向存在但不含 agent.py 的目录：整目录替换（0 技能）。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        empty = Path(tmp) / "skills"
+        empty.mkdir()
+        monkeypatch.setenv(skill_paths.ENV_SKILLS_DIR, str(empty))
+        assert skill_paths.resolve_skills_root() == empty
+        assert skill_paths.skill_scripts() == {}
+    print("✓ 空 ALIGO_SKILLS_DIR 按整目录替换（0 技能）")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -316,6 +364,8 @@ if __name__ == "__main__":
         test_data_scheme_skills_fallbacks,
         test_user_base_skills_fallbacks,
         test_knowledge_init_command_per_install_mode,
+        test_distribution_record_fallback_for_prefix_install,
+        test_empty_env_override_disables_bundled_skills,
     ):
         mp = pytest.MonkeyPatch()
         try:
