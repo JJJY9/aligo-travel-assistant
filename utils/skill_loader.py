@@ -135,6 +135,28 @@ def _frontmatter_bounds(content: str) -> tuple[int, int] | None:
     return None
 
 
+def read_skill_md_prefix(file_path: str) -> tuple[str, bool]:
+    """有界读取 SKILL.md 的 frontmatter 前缀，返回 ``(content, truncated)``。
+
+    content 最多 ``MAX_SKILL_FRONTMATTER_CHARS`` 个字符；读到上限时丢弃
+    可能被截断的末行（``----`` / ``---x`` 截成 ``---`` 会被误判成结束
+    围栏）。SkillLoader 与 doctor 的静态校验共用这一读取口径：超大正文
+    不会整文件读入内存，也不会出现「doctor 判合法、loader 静默跳过」。
+    """
+    # utf-8-sig：带 BOM 的 SKILL.md 此前 content.startswith('---')
+    # 失败而被静默跳过
+    with open(file_path, 'r', encoding='utf-8-sig') as f:
+        # frontmatter 只可能在文件开头：有界读取，超大正文不再整读
+        content = f.read(MAX_SKILL_FRONTMATTER_CHARS)
+    truncated = len(content) >= MAX_SKILL_FRONTMATTER_CHARS
+    if truncated:
+        # 丢掉可能被截断的末行：`----` / `---x` 截成 `---` 会被
+        # 误判成结束围栏
+        cut = content.rfind("\n")
+        content = content[: cut + 1] if cut >= 0 else ""
+    return content, truncated
+
+
 def _strip_frontmatter(content: str) -> str:
     """去掉 frontmatter，返回技能正文（没有 frontmatter 时原样返回）。"""
     bounds = _frontmatter_bounds(content)
@@ -295,17 +317,7 @@ class SkillLoader:
     def _parse_skill_md(self, file_path: str) -> dict | None:
         """解析 markdown 文件的 yaml frontmatter"""
         try:
-            # utf-8-sig：带 BOM 的 SKILL.md 此前 content.startswith('---')
-            # 失败而被静默跳过
-            with open(file_path, 'r', encoding='utf-8-sig') as f:
-                # frontmatter 只可能在文件开头：有界读取，超大正文不再整读
-                content = f.read(MAX_SKILL_FRONTMATTER_CHARS)
-            truncated = len(content) >= MAX_SKILL_FRONTMATTER_CHARS
-            if truncated:
-                # 丢掉可能被截断的末行：`----` / `---x` 截成 `---` 会被
-                # 误判成结束围栏
-                cut = content.rfind("\n")
-                content = content[: cut + 1] if cut >= 0 else ""
+            content, truncated = read_skill_md_prefix(file_path)
 
             bounds = _frontmatter_bounds(content)
             if bounds is not None:

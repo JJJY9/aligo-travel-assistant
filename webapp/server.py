@@ -88,7 +88,11 @@ from utils.errors import (
 )
 from utils.execution_checkpoint import clear_session_checkpoints
 from utils.circuit_breaker import CircuitBreaker, CircuitOpenError
-from utils.console import configure_stdio, strip_terminal_controls
+from utils.console import (
+    configure_stdio,
+    strip_display_format_controls,
+    strip_terminal_controls,
+)
 from utils.doctor import (
     STATUS_FAIL,
     STATUS_OK,
@@ -2199,6 +2203,9 @@ class AligoWebApp:
         # 只按次数限流挡不住 40 个并发导出同时申请数 GB 内存，这里限制
         # 同一时刻真正执行导出的请求数（超出立即 503，不排队占线程）
         self.export_slots = threading.BoundedSemaphore(2)
+        # 环境自检会冷启动打开 Milvus 并探测 Redis / PostgreSQL（数秒级）：
+        # 并发自检限制同时执行数，超出立即 503，不排队占专用线程池
+        self.doctor_slots = threading.BoundedSemaphore(2)
         # 知识库面板只读接口（列表 / 分类 / 重复组）的全库扫描并发上限：
         # 与导出槽分开，面板刷新（同拍分类 + 列表）不会互相踩踏，导出
         # 下载在途时也不会让知识库面板得到「导出任务过多」这种无关 503
@@ -3981,6 +3988,28 @@ def _get_weather_executor() -> ThreadPoolExecutor:
         return _weather_executor
 
 
+_DOCTOR_EXECUTOR_MAX_WORKERS = 2
+_doctor_executor: ThreadPoolExecutor | None = None
+_doctor_executor_lock = threading.Lock()
+
+
+def _get_doctor_executor() -> ThreadPoolExecutor:
+    """环境自检专用线程池。
+
+    doctor 会做冷启动打开 Milvus、Redis / PostgreSQL 连通性探测等秒级
+    同步 I/O：放进 asyncio 默认执行器会和对话入口等 to_thread 调用抢
+    线程。独立守护小池让并发自检只影响自检本身（配合 doctor_slots）。
+    """
+    global _doctor_executor
+    with _doctor_executor_lock:
+        if _doctor_executor is None:
+            _doctor_executor = _DaemonImportExecutor(
+                max_workers=_DOCTOR_EXECUTOR_MAX_WORKERS,
+                thread_name_prefix="aligo-doctor",
+            )
+        return _doctor_executor
+
+
 # ---------- 长期记忆读取 ----------
 
 
@@ -4183,9 +4212,13 @@ def _open_long_term(
 
 def _redact_doctor_detail(text: str) -> str:
     """诊断输出脱敏：项目根替换为 <项目>，其余本机绝对路径遮蔽为 <路径>，
-    URL / DSN 去掉凭据与查询串（保留协议与主机便于排查问题）。"""
+    URL / DSN 去掉凭据与查询串（保留协议与主机便于排查问题）。
+
+    与 CLI doctor 表格同口径剥除终端控制 / 双向格式符：诊断详情来自
+    上游错误体，病理输入不应把 ANSI / bidi 原样回显给面板与日志。
+    """
     cleaned = redact_secret(str(text).replace(str(PROJECT_ROOT), "<项目>"))
-    return redact_local_paths(cleaned)
+    return strip_display_format_controls(redact_local_paths(cleaned))
 
 
 def _redacted_exc_log_text(exc: BaseException) -> str:
@@ -6203,7 +6236,18 @@ def create_app(model: Any = None) -> FastAPI:
                 _enforce_kb_rate_limit, state, request, "自检操作"
             )
         )
-        results = await run_doctor(include_network=network)
+        if not state.doctor_slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=503,
+                detail="自检任务过多，请稍后再试",
+                headers={"Retry-After": "5"},
+            )
+        try:
+            results = await run_doctor(
+                include_network=network, executor=_get_doctor_executor()
+            )
+        finally:
+            state.doctor_slots.release()
         # 熔断器状态是本进程的对话可用性：全绿的自检而所有对话 503
         # 会让面板与监控误判。只读快照，不改动既有检查项
         breaker_state = str(state.breaker.get_status().get("state") or "")

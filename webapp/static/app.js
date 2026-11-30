@@ -7088,13 +7088,27 @@ async function refreshHealth() {
     if (requestId !== healthRequestId) return;
     state.health = data;
     const breaker = String(data.circuit_breaker || "closed");
-    if (data.status === "degraded" || breaker === "open" || breaker === "half_open") {
-      // 熔断打开 / 半开（或技能缺失）时后端标记 degraded：顶栏不能显示
-      // 「在线」把 503 降级状态掩盖过去
+    const breakerDown = breaker === "open" || breaker === "half_open";
+    if (data.status === "degraded" || breakerDown) {
+      // 熔断打开 / 半开、或技能不可用（可调度技能为 0）时后端标记
+      // degraded：顶栏不能显示「在线」把降级状态掩盖过去，也不能把
+      // 技能原因一律写成「熔断器 closed」误导排障方向
+      const reasons = [];
+      if (breakerDown) reasons.push(`熔断器 ${breaker}`);
+      if (data.skills && data.skills.ok === false) {
+        reasons.push(
+          `技能不可用（可调度 ${Number(data.skills.loadable || 0)}/${Number(
+            data.skills.count || 0,
+          )}）`,
+        );
+      }
+      const reasonText = reasons.length
+        ? reasons.join(" / ")
+        : "服务端标记降级";
       setHealthState(
         "health warn",
         "降级",
-        `服务降级（熔断器 ${breaker}）· ${data.model || "模型"} · v${
+        `服务降级（${reasonText}）· ${data.model || "模型"} · v${
           data.version || ""
         }`,
       );
@@ -7273,6 +7287,10 @@ async function refreshKnowledge() {
     if (data.dimension_unverified === true) {
       // 无法从嵌入模型配置推断维度（如 HuggingFace 模型 ID 未下载）：
       // 与 doctor 的 WARN 同口径，不能再显示成完全健康
+      chip.textContent += "（维度未校验）";
+    } else if (data.dimension_unreadable === true) {
+      // 集合维度读不到（describe_collection 失败 / 旧客户端）：doctor
+      // 已按 WARN 提示，芯片同样标记未校验而不是显示完全健康
       chip.textContent += "（维度未校验）";
     }
     els.knowledgeChip.appendChild(chip);
