@@ -497,12 +497,22 @@ function escapeHtml(text) {
 function queryTokenPattern(query) {
   // 服务端把查询与正文的空白折叠后再匹配（双空格 / Tab 等价单空格）。
   // 前端预览 / 高亮按同一口径把查询按空白拆词、以 \s+ 连接，否则服务端
-  // 命中的行在面板里既不预览关键词、也不产生 <mark> 高亮
+  // 命中的行在面板里既不预览关键词、也不产生 <mark> 高亮。
+  // i / I / İ / ı 与 Python re.IGNORECASE 同口径互配：JS 的 "i" 标志
+  // 不会把 İ / ı 折成 i，服务端判为命中的片段此前拿不到任何高亮。
   const tokens = String(query || "")
     .trim()
     .split(/\s+/)
     .filter(Boolean)
-    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    .map((token) =>
+      Array.from(token)
+        .map((char) =>
+          "iIİı".includes(char)
+            ? "[iIİı]"
+            : char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        )
+        .join(""),
+    );
   return tokens.join("\\s+");
 }
 
@@ -513,7 +523,15 @@ function highlightSnippet(text, query) {
 
   // 大小写不敏感匹配直接在原文上做：toLowerCase 可能改变字符串长度
   // （如 İ → i̇ 变成两个码点），用它算出的下标去切原文会错位
-  const pattern = new RegExp(queryTokenPattern(needle), "gi");
+  let pattern = new RegExp(queryTokenPattern(needle), "gi");
+  if (!pattern.test(source)) {
+    // 全角 / 半角兼容字符（输入法全角模式）：服务端有 NFKC 兜底命中，
+    // 前端按 NFKC 归一后的查询重试，避免「命中却没有高亮」
+    const normalized = needle.normalize("NFKC");
+    if (normalized === needle) return escapeHtml(source);
+    pattern = new RegExp(queryTokenPattern(normalized), "gi");
+  }
+  pattern.lastIndex = 0;
   const parts = [];
   let cursor = 0;
   let match = pattern.exec(source);
@@ -3054,7 +3072,7 @@ function newSession() {
   showWelcome();
   if (leaveArchivedViewForNewConversation()) {
     // 归档 / 搜索过滤下新建对话：切回普通列表并重载，否则新会话不会出现在侧栏
-    loadSessions("", { reset: true });
+    loadSessions("", { reset: true, keepCleared: true });
   }
   markActiveHistory();
   closeMobileSidebar();
@@ -3510,9 +3528,11 @@ async function toggleArchive(session) {
       },
     );
     toast(archived ? "会话已归档" : "会话已恢复");
+    // 与置顶 / 重命名 / 删除同一分页口径：非 reset 刷新按已加载数量取
+    // 整窗，归档行因服务端默认排除 archived 仍会立即消失；reset 会把
+    // 「加载更多」展开的窗口截回首屏 50 条
     await Promise.all([
       loadSessions(state.searchQuery, {
-        reset: true,
         silentFailure: true,
       }),
       refreshStatus({ silentFailure: true }),
@@ -3526,7 +3546,6 @@ async function toggleArchive(session) {
     // 超时 / 5xx：归档可能已生效（生效时该行不在当前列表）。按服务端
     // 列表 + 状态对账后再给结论，避免用户重复归档 / 恢复
     const reconciled = await loadSessions(state.searchQuery, {
-      reset: true,
       silentFailure: true,
     });
     refreshStatus({ silentFailure: true }).catch(() => {});
@@ -3603,15 +3622,16 @@ async function loadSessions(query = state.searchQuery, options = {}) {
   try {
     const data = await getJSON(`/api/sessions?${params}`, undefined, 30000);
     if (requestId !== sessionsRequestId) return;
-    state.sessions = data.sessions || [];
-    state.sessionsOffset = state.sessions.length;
-    state.sessionTotal = Number(data.total || state.sessions.length);
+    // 先收进局部变量，全部补页成功后再一次性提交：补页失败时若已把
+    // 首页数据写进 state.sessions，catch 只回滚查询词，列表会残留新查询
+    // 的半截结果（查询词与数据分叉，「加载更多」还会混用两个查询的游标）
+    const collected = (data.sessions || []).slice();
+    let serverOffset = collected.length;
     // 单页上限 1000：刷新一次取回整个已加载窗口；仅在超过上限的极端
     // 情况按刷新前数量继续取后续页并合并，达到目标或服务端取尽为止
-    if (!options.reset && state.sessions.length < targetCount) {
-      const seen = new Set(state.sessions.map((item) => item.session_id));
-      let serverOffset = state.sessions.length;
-      while (state.sessions.length < targetCount) {
+    if (!options.reset && collected.length < targetCount) {
+      const seen = new Set(collected.map((item) => item.session_id));
+      while (collected.length < targetCount) {
         const moreParams = new URLSearchParams(params);
         moreParams.set("offset", String(serverOffset));
         const more = await getJSON(
@@ -3626,13 +3646,15 @@ async function loadSessions(query = state.searchQuery, options = {}) {
         for (const item of page) {
           if (!seen.has(item.session_id)) {
             seen.add(item.session_id);
-            state.sessions.push(item);
+            collected.push(item);
           }
         }
         if (page.length < limit) break;
       }
-      state.sessionsOffset = serverOffset;
     }
+    state.sessions = collected;
+    state.sessionsOffset = serverOffset;
+    state.sessionTotal = Number(data.total || collected.length);
     // 快照紧跟数据写入：归档匹配是独立子请求，期间被后续 reset 取代时
     // 本请求会早退——快照必须已经与 state.sessions / offset 对齐
     state.sessionsLoadedQuery = state.searchQuery;
@@ -3687,7 +3709,20 @@ async function loadSessions(query = state.searchQuery, options = {}) {
       state.sessionsLoadedQuery !== null &&
       (state.searchQuery !== state.sessionsLoadedQuery ||
         state.showArchived !== Boolean(state.sessionsLoadedArchived));
+    // 有意清空过滤视图（新对话 / Esc / 搜索框清空）的刷新失败：不能回滚
+    // 成用户刚离开的归档 + 搜索视图（#1024 的 requestedQuery 守卫只覆盖
+    // 请求途中被清空，覆盖不了清空请求自身失败）。清掉旧列表走失败空态。
+    const keepCleared =
+      Boolean(options.keepCleared) && !state.searchQuery && !state.showArchived;
+    if (keepCleared) {
+      state.sessions = [];
+      state.sessionTotal = 0;
+      state.archivedMatches = 0;
+      state.sessionsLoadedQuery = null;
+      state.sessionsLoadedArchived = null;
+    }
     if (
+      !keepCleared &&
       (options.reset || drifted) &&
       requestedQuery === state.searchQuery &&
       requestedArchived === state.showArchived
@@ -4209,7 +4244,7 @@ function startRenameSession(item, session, initialValue) {
       if (input.isConnected) input.remove();
       // save 自己会刷新：清掉挂起的补刷新，避免重复请求
       state.historyRefreshPending = false;
-      await loadSessions();
+      const listRefreshed = await loadSessions();
       // 保存路径同样移除了焦点输入框：列表重建后把焦点还给该会话条目
       const refreshed = els.history.querySelector(
         `.history-item[data-id="${CSS.escape(session.session_id)}"]`,
@@ -4227,7 +4262,9 @@ function startRenameSession(item, session, initialValue) {
         const savedTitle =
           saved && typeof saved.title === "string" ? saved.title : "";
         setConversationTitle(
-          savedTitle || (updated && updated.title) || "对话",
+          savedTitle ||
+            (listRefreshed === true && updated ? updated.title : "") ||
+            "对话",
         );
       }
     } catch (error) {
@@ -4376,6 +4413,10 @@ async function refreshSessionsAfterTurn() {
     state.historyRefreshPending = true;
     return;
   }
+  // 用户搜索 / 视图切换在途：后台刷新会抢占 requestId，让在途搜索的
+  // 成功响应被当作过期丢弃；后台刷新失败还会把用户刚输入的查询回滚
+  // 成旧词。交给在途请求自己渲染，下一次自然刷新再补本回合的改动。
+  if (state.sessionsLoading) return;
   await loadSessions();
 }
 
@@ -4436,7 +4477,11 @@ async function sendMessage(text, options = {}) {
   if (!state.sessionId && leaveArchivedViewForNewConversation()) {
     // 与 newSession 同口径：归档 / 搜索过滤下发首条消息时立即切回普通
     // 列表，否则整轮生成期间侧栏仍显示归档分组 / 旧搜索的过滤结果
-    loadSessions("", { reset: true, silentFailure: true });
+    loadSessions("", {
+      reset: true,
+      silentFailure: true,
+      keepCleared: true,
+    });
   }
   state.lastUserText = message;
   state.controller = new AbortController();
@@ -9054,7 +9099,9 @@ function bindEvents() {
       // 定时器触发时再复查合成状态并读当时的输入值（调度时的值可能
       // 已被继续输入的候选词取代）
       if (state.historyComposing) return;
-      loadSessions(els.historySearch.value, { reset: true });
+      const value = els.historySearch.value;
+      // 搜索框被清空（✕ / 退格）是有意离开过滤视图：失败时不回滚旧词
+      loadSessions(value, { reset: true, keepCleared: !value.trim() });
     }, 250);
   };
   els.historySearch.addEventListener("input", (event) => {
@@ -9477,7 +9524,7 @@ function bindEvents() {
       if (document.activeElement === els.historySearch && els.historySearch.value) {
         clearTimeout(searchTimer);
         els.historySearch.value = "";
-        loadSessions("", { reset: true });
+        loadSessions("", { reset: true, keepCleared: true });
         return;
       }
       closeMemorySheet();

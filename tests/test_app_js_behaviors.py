@@ -98,6 +98,13 @@ def test_frontend_render_helpers():
     assert results["highlight_dotted"] == "<mark>İstanbul</mark> 出差", (
         "İ 关键字按原文长度命中并高亮"
     )
+    assert (
+        results["highlight_dotted_cross"]
+        == "推荐顺路去 <mark>İstanbul</mark> 看看"
+    ), "服务端 re.IGNORECASE 的 İ/ı 与 i 互配，前端高亮必须同口径"
+    assert (
+        results["highlight_fullwidth"] == "会议在<mark>2026</mark>年3月举行"
+    ), "全角查询对半角正文命中时（服务端 NFKC 兜底）必须产生高亮"
     # 斜杠日期与后端 trip_interval 的身份口径一致：徽标不能只在后端有
     assert results["date_unpadded"] == "2026-01-05", results["date_unpadded"]
     assert results["date_slash"] == "2026-03-12", results["date_slash"]
@@ -1194,6 +1201,48 @@ def test_session_refresh_keeps_expanded_list():
     assert "limit=250" in data["first_url"], data
     assert data["pending_requests"] == 0, data
     print("✓ 会话列表刷新一次取回已展开数量")
+
+
+def test_session_refresh_paginated_failure_keeps_old_list():
+    """补页失败时不提交新查询的半截数据，查询词与列表一起回滚。"""
+    data = _run_harness("sessionSearchR67")
+    assert data["returned"] is False, data
+    assert data["count"] == 250, data
+    assert data["first_id"] == "old-0", data
+    assert data["searchQuery"] == "", data
+    assert data["loadedQuery"] == "", data
+    assert "q=q2" in data["second_url"], data
+    print("✓ 会话补页失败保留旧列表并回滚查询词")
+
+
+def test_session_refresh_skipped_while_search_loading():
+    """在途搜索期间，回合结束的后台刷新不抢占 requestId。"""
+    data = _run_harness("sessionRefreshGuard")
+    assert data["queued_before"] == 1, data
+    assert data["queued_after"] == 1, data
+    assert data["in_flight"]["searchQuery"] == "q2", data
+    assert data["in_flight"]["loading"] is True, data
+    print("✓ 在途搜索期间后台刷新不抢占请求")
+
+
+def test_session_keep_cleared_failure_shows_empty_state():
+    """有意清空过滤视图后的刷新失败：不回滚旧视图，显示失败空态。"""
+    data = _run_harness("sessionKeepCleared")
+    assert data["returned"] is False, data
+    assert data["count"] == 0, data
+    assert data["loaded"] is None, data
+    assert data["archived"] is False, data
+    assert "加载会话列表失败" in data["html"], data
+    print("✓ 清空视图刷新失败显示空态而非回滚旧词")
+
+
+def test_archive_refresh_keeps_expanded_window():
+    """归档收尾刷新与置顶 / 重命名同口径，不把展开窗口截回首屏 50 条。"""
+    data = _run_harness("archiveRefreshWindow")
+    assert "limit=250" in data["url"], data
+    assert data["count"] == 250, data
+    assert data["offset"] == 250, data
+    print("✓ 归档后刷新保留已展开的会话窗口")
 
 
 def test_open_session_confirms_pending_edit():
@@ -2336,4 +2385,8 @@ if __name__ == "__main__":
     test_kb_delete_unknown_outcome_refreshes()
     test_sessions_non_reset_failure_rolls_back_query()
     test_trip_form_reset_clears_field_errors()
+    test_session_refresh_paginated_failure_keeps_old_list()
+    test_session_refresh_skipped_while_search_loading()
+    test_session_keep_cleared_failure_shows_empty_state()
+    test_archive_refresh_keeps_expanded_window()
     print("\n全部通过")

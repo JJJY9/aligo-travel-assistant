@@ -55,6 +55,7 @@ from utils.preference_values import (
 from utils.progress import format_progress_event
 from utils.trip_dedupe import trip_id_text
 from utils.session_title import (
+    DEFAULT_SESSION_TITLE,
     auto_title_from_messages,
     normalized_preview_from_content,
     session_title_from_content,
@@ -62,6 +63,7 @@ from utils.session_title import (
 from utils.timestamps import chronological_key
 from utils.text_search import ci_find as _ci_find
 from utils.text_search import collapsed_whitespace as _collapsed_whitespace
+from utils.text_search import visible_match_snippet as _visible_match_snippet
 from utils.turn_meta import attach_turn_meta, build_turn_meta, strip_turn_meta
 from utils.usage import add_usage
 from utils.version import APP_VERSION
@@ -5590,7 +5592,9 @@ def _session_summaries(store, *, needle: str = "") -> list[dict]:
     for entry in grouped.values():
         entry.pop("_query_hit", None)
         entry["title"] = str(
-            titles.get(entry["session_id"]) or entry["title"] or "新对话"
+            titles.get(entry["session_id"])
+            or entry["title"]
+            or DEFAULT_SESSION_TITLE
         )
         entry["pinned"] = entry["session_id"] in pinned
         entry["archived"] = entry["session_id"] in archived
@@ -5658,14 +5662,16 @@ def run_sessions_list_standalone(
     if needle:
         matched = []
         for item in summaries:
-            hit = next(
-                (part for part in item["_parts"] if _ci_find(part, needle) >= 0),
-                None,
-            )
-            if hit is not None:
-                position = _ci_find(hit, needle)
-                start = max(0, position - 20)
-                item["_snippet"] = hit[start : start + 40]
+            # 与 Web _match_snippet 同口径：剥离 Markdown 记号后的可见文本
+            # 命中也算（`- **09:00** 出发` 这类跨记号词组），片段围绕命中
+            # 位置截取并清洗记号；标题与正文共用同一 helper
+            snippet = ""
+            for part in item["_parts"]:
+                snippet = _visible_match_snippet(part, needle, radius=20)
+                if snippet:
+                    break
+            if snippet:
+                item["_snippet"] = snippet
                 matched.append(item)
         summaries = matched
     if include_all:
@@ -6414,7 +6420,7 @@ def run_session_export_standalone(
     # 换行会伪造导出结构：先折叠空白；尖括号的转义按出口区分——HTML 导出
     # 由 render_session_html 统一 _escape（预转义会双重转义成 &amp;lt;），
     # Markdown 导出用 sanitize_title
-    title = " ".join(title.split()) or "Aligo 对话"
+    title = " ".join(title.split()) or DEFAULT_SESSION_TITLE
 
     if html:
         from utils.session_html import render_session_html
