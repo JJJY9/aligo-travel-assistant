@@ -1926,7 +1926,80 @@ def test_rag_search_top_k_bounds():
     assert search(fake, "住宿", top_k=-3) == []
     search(fake, "住宿")
     assert fake.milvus_client.limits == [5]
+    # 实例 top_k 非法（直接构造 / 外部技能调用）同样早退，不能把 0 传给
+    # Milvus（ParamError 会被 strict 检索当成后端故障）或负切片过度召回
+    fake.top_k = 0
+    assert search(fake, "住宿") == []
+    assert fake.milvus_client.limits == [5], "非法实例 top_k 不得触达 Milvus"
+    fake.top_k = 5
     print("✓ search_knowledge top_k 边界")
+
+
+def test_bm25_backoff_uses_write_time(monkeypatch):
+    """退避标记按写入实时时间：扫描耗时超过 TTL 时退避仍然生效。"""
+    from config import RAG_CONFIG
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent.initialized = True
+    agent.top_k = 5
+    agent.collection_name = "kb"
+    agent.knowledge_base_path = Path(tempfile.mkdtemp())
+    agent._milvus_db_path = str(agent.knowledge_base_path / "milvus_lite.db")
+    agent._fetch_all_documents = lambda limit, should_abort=None: [
+        {"id": 1, "content": "住宿标准", "metadata": {}}
+    ]
+    clock = {"t": 1000.0}
+    calls = {"n": 0}
+
+    class _BoomIndex:
+        def __init__(self, rows):
+            calls["n"] += 1
+            clock["t"] += 5.0  # 模拟扫描 / 建索引耗时超过 TTL
+            raise MemoryError("index too large")
+
+    monkeypatch.setattr(module, "BM25Index", _BoomIndex)
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setitem(RAG_CONFIG, "bm25_ttl_sec", 1)
+    module._BM25_CACHE.clear()
+    module._BM25_FAILED_AT.clear()
+    assert agent._get_bm25_index() is None
+    assert calls["n"] == 1
+    assert agent._get_bm25_index() is None
+    assert calls["n"] == 1, "退避须以写实时时间生效（扫描耗时不计入过期）"
+    print("✓ BM25 退避按写实时时间")
+
+
+def test_rerank_failure_log_is_redacted(monkeypatch, caplog):
+    """重排失败日志脱敏并单行化：本地模型路径不进日志、换行不能伪造日志行。"""
+    import logging
+
+    import utils.reranker_model as reranker_model
+    from config import RAG_CONFIG
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent._reranker = None
+    agent._reranker_failed = False
+
+    def _loader(name):
+        raise RuntimeError(
+            "failed to load C:\\Users\\someone\\models\\reranker\nsecond line"
+        )
+
+    monkeypatch.setattr(reranker_model, "get_shared_cross_encoder", _loader)
+    monkeypatch.setitem(
+        RAG_CONFIG, "rerank_model", "C:\\Users\\someone\\models\\reranker"
+    )
+    docs = [{"id": 1, "content": "住宿标准", "distance": 0.8}]
+    with caplog.at_level(logging.WARNING):
+        agent._rerank_documents("住宿标准", [dict(doc) for doc in docs])
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages, "加载失败必须留下日志"
+    joined = "\n".join(messages)
+    assert "C:\\Users" not in joined, joined
+    assert all("\n" not in message for message in messages), messages
+    print("✓ 重排失败日志脱敏且单行")
 
 
 def test_rag_hybrid_search_includes_bm25_only_documents(monkeypatch):

@@ -158,21 +158,79 @@ def default_embedding_model_dir() -> Path:
     for resolved in _model_dir_candidates(candidate, anchor):
         if resolved.exists():
             return resolved
-    # 都不存在：源码 checkout 返回技能安装根口径（历史行为，路径形如
-    # <仓库>/data/models/...）；wheel / ALIGO_DATA_DIR 下返回数据根口径
-    # <数据根>/models/...（任意相对路径，不再只认 data/ 前缀——否则
-    # ``./models/x`` 这类配置的「未下载」提示会指向安装前缀，用户把模型
-    # 放进去后 pipx reinstall / 重建 venv 即丢失），与上面的搜索位置一致
+    # 都不存在：源码 checkout 且未覆盖数据根时返回技能安装根口径（历史
+    # 行为，路径形如 <仓库>/data/models/...）；wheel 或显式 ALIGO_DATA_DIR
+    # 时返回数据根口径 <数据根>/models/...（任意相对路径，不再只认 data/
+    # 前缀——否则 ``./models/x`` 这类配置的「未下载」提示会指向安装前缀，
+    # 用户把模型放进去后 pipx reinstall / 重建 venv 即丢失），与上面的
+    # 搜索位置一致
     try:
-        from utils.paths import default_data_root, is_source_checkout
+        from utils.paths import (
+            clean_env_abs_path,
+            default_data_root,
+            is_source_checkout,
+        )
 
-        if not is_source_checkout():
+        if not is_source_checkout() or clean_env_abs_path("ALIGO_DATA_DIR") is not None:
             stripped = _strip_data_prefix(candidate)
             relative = stripped if stripped is not None else candidate
             return default_data_root() / relative
     except Exception:  # noqa: BLE001 - 旧版本无 utils.paths
         pass
     return anchor / candidate
+
+
+# 默认配置的本地模型路径：未下载时 RAGKnowledgeAgent 会回退到同名 HF 模型
+DEFAULT_LOCAL_MODEL = "data/models/bge-small-zh-v1.5"
+
+
+def looks_like_filesystem_path(value: str) -> bool:
+    """区分本地路径与 HuggingFace 模型 ID（与 RAGKnowledgeAgent 同口径）。
+
+    路径：以 . / ~ / 盘符 / 斜杠开头、含反斜杠，或含多于一个 ``/``
+    （例如默认的 ``data/models/bge-small-zh-v1.5``）；HF ID 恰好是
+    ``组织/名称`` 两段。
+    """
+    if value.startswith((".", "/", "\\", "~")):
+        return True
+    if "\\" in value:
+        return True
+    if len(value) >= 2 and value[1] == ":" and value[0].isalpha():
+        return True
+    return value.count("/") >= 2
+
+
+def configured_embedding_problem() -> str | None:
+    """显式配置的本地嵌入模型确定不可用时返回原因（否则 None）。
+
+    与 ``RAGKnowledgeAgent`` 的构造规则对齐：显式配置的本地路径缺失是
+    硬失败（不会静默换成别的模型——同维模型查不出来、检索会静默失真）。
+    ``default_embedding_model_dir()`` 能命中（模型已下载到任一候选位置）、
+    HuggingFace 模型 ID（首次使用联网下载）以及默认模型的同名 HF 回退
+    都返回 None，避免误伤 wheel / CI。
+    """
+    configured = ""
+    try:
+        from config import RAG_CONFIG
+
+        configured = str(RAG_CONFIG.get("embedding_model") or "").strip()
+    except Exception:  # noqa: BLE001 - 配置缺失按默认模型处理
+        configured = ""
+    if not configured:
+        configured = DEFAULT_LOCAL_MODEL
+    try:
+        if default_embedding_model_dir().exists():
+            return None
+    except Exception:  # noqa: BLE001 - 路径解析失败时按「无法确认」放行
+        return None
+    if not looks_like_filesystem_path(configured):
+        return None
+    if configured == DEFAULT_LOCAL_MODEL:
+        return None
+    return (
+        f"配置的本地嵌入模型路径不存在：{configured}"
+        "（请下载该模型，或修改 RAG_CONFIG['embedding_model']）"
+    )
 
 
 def get_embedding_model(model_path: str) -> Any:

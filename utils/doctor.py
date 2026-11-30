@@ -765,6 +765,20 @@ def check_knowledge_base(db_path: Path | str | None = None) -> CheckResult:
                 f"与当前嵌入模型配置（{configured_dim}）不一致，请重新初始化知识库",
             )
         if configured_dim is None:
+            # 显式配置的本地模型确定不可用（RAG 构造必失败）：与「嵌入
+            # 模型文件」检查同口径告警，而非笼统的「无法校验」
+            try:
+                from utils.embedding_model import configured_embedding_problem
+
+                problem = configured_embedding_problem()
+            except Exception:  # noqa: BLE001 - 可选依赖缺失按未知处理
+                problem = None
+            if problem:
+                return CheckResult(
+                    "RAG 知识库",
+                    STATUS_WARN,
+                    f"已初始化 {count} 个片段；{problem}",
+                )
             # HuggingFace 模型 ID 未下载到本地缓存时无法推断维度：此时
             # 不能对维度一致性给出 ok（假绿），明确提示未校验
             try:
@@ -791,6 +805,15 @@ def check_knowledge_base(db_path: Path | str | None = None) -> CheckResult:
                     "尚未下载到本地缓存，无法校验向量维度"
                     "（首次检索下载后若维度不一致会失败）",
                 )
+            # 其余无法推断维度的形态（本地路径 / 目录在但缺 1_Pooling/
+            # config.json / 目录不存在）同样不能判 ok，否则是假绿
+            return CheckResult(
+                "RAG 知识库",
+                STATUS_WARN,
+                f"已初始化 {count} 个片段；无法从嵌入模型目录推断维度"
+                "（缺少 1_Pooling/config.json 或模型路径不存在），"
+                "无法校验向量维度（首次检索维度不一致会失败）",
+            )
     return CheckResult("RAG 知识库", STATUS_OK, f"已初始化，{count} 个知识片段")
 
 

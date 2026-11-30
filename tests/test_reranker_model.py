@@ -89,7 +89,10 @@ def test_load_failure_enters_cooldown(monkeypatch):
     with pytest.raises(reranker_model.RerankerCooldownError):
         reranker_model.get_shared_cross_encoder("missing")
     assert calls == ["missing"], "冷却期内不得重复构造"
-    print("✓ 重排模型加载失败进入冷却（独立异常类型）")
+    # 失败摘要只存文本：异常对象持有 traceback，会钉住构造期局部变量
+    stored = reranker_model._FAILURES["missing"][1]
+    assert isinstance(stored, str) and "model not found" in stored
+    print("✓ 重排模型加载失败进入冷却（独立异常类型 / 只存文本摘要）")
 
 
 def test_loading_wait_is_bounded(monkeypatch):

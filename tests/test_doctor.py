@@ -1114,6 +1114,58 @@ def test_knowledge_base_hf_model_unverified_warns(monkeypatch):
     print("✓ HF 模型未缓存 → 维度未校验警告")
 
 
+def test_knowledge_base_unverified_config_dimension_warns(monkeypatch):
+    """本地模型目录在但缺 1_Pooling 配置：维度无法推断也必须 warn。"""
+    from config import RAG_CONFIG
+    from utils import knowledge_stats
+    from utils.doctor import check_knowledge_base
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model_dir = Path(tmp) / "model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setitem(RAG_CONFIG, "embedding_model", str(model_dir))
+        monkeypatch.setattr(
+            knowledge_stats,
+            "knowledge_status",
+            lambda path=None, **kwargs: {
+                "collection": "c",
+                "available": True,
+                "documents": 5,
+                "dimension": 512,
+            },
+        )
+        result = check_knowledge_base(Path("x"))
+    assert result.status == STATUS_WARN, result
+    assert "无法从嵌入模型目录推断维度" in result.detail, result.detail
+    print("✓ 目录缺 1_Pooling 配置 → 维度未校验警告")
+
+
+def test_knowledge_base_missing_local_model_warns(monkeypatch):
+    """显式配置的本地模型不存在：RAG 必失败，doctor 不能只报「无法校验」。"""
+    from config import RAG_CONFIG
+    from utils import knowledge_stats
+    from utils.doctor import check_knowledge_base
+
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = Path(tmp) / "no-model"
+        monkeypatch.setitem(RAG_CONFIG, "embedding_model", str(missing))
+        monkeypatch.setattr(
+            knowledge_stats,
+            "knowledge_status",
+            lambda path=None, **kwargs: {
+                "collection": "c",
+                "available": True,
+                "documents": 5,
+                "dimension": 512,
+            },
+        )
+        result = check_knowledge_base(Path("x"))
+    assert result.status == STATUS_WARN, result
+    assert "路径不存在" in result.detail and str(missing) in result.detail, result.detail
+    print("✓ 显式本地模型缺失 → 知识库告警")
+
+
 def test_skills_check_duplicate_frontmatter_names(monkeypatch):
     """两个 SKILL.md 写同名时加载互相覆盖，doctor 必须报出来。"""
     from utils import skill_paths
@@ -1406,6 +1458,8 @@ if __name__ == "__main__":
         test_configured_model_dimension_reads_pooling_config,
         test_knowledge_base_config_dimension_mismatch_warns,
         test_knowledge_base_hf_model_unverified_warns,
+        test_knowledge_base_unverified_config_dimension_warns,
+        test_knowledge_base_missing_local_model_warns,
         test_skills_check_warns_on_broken_skill_md,
         test_skills_check_warns_on_broken_agent_script,
         test_skills_check_distinguishes_problem_sources,

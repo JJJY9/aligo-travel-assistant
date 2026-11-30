@@ -184,6 +184,39 @@ def test_configured_dimension_check_opt_in(monkeypatch):
         assert stats_module.configured_dimension_mismatch(None) is None
     print("✓ 冷进程按配置维度判定 mismatch（opt-in）")
 
+def test_configured_embedding_problem_marks_unavailable(monkeypatch):
+    """显式本地模型缺失：维度推不出也不能报 available（RAG 构造必失败）。"""
+    import utils.knowledge_stats as stats_module
+
+    class _Client:
+        def has_collection(self, name):
+            return True
+
+        def get_collection_stats(self, name):
+            return {"row_count": 3}
+
+        def describe_collection(self, name):
+            return {"fields": [{"name": "vector", "params": {"dim": 512}}]}
+
+    monkeypatch.setattr(stats_module, "get_milvus_client", lambda path: _Client())
+    monkeypatch.setattr(stats_module, "_loaded_embedding_dim", lambda: None)
+    monkeypatch.setattr(stats_module, "_configured_embedding_dim", lambda: None)
+    monkeypatch.setattr(
+        stats_module,
+        "_configured_embedding_problem",
+        lambda: "配置的本地嵌入模型路径不存在：/missing/model",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "milvus_lite.db"
+        db.write_bytes(b"x")
+        status = knowledge_status(db)
+        assert status["available"], "默认调用方保持既有 best-effort 契约"
+        status = knowledge_status(db, check_configured_dim=True)
+        assert status["available"] is False
+        assert "路径不存在" in status["reason"]
+    print("✓ 显式本地模型缺失 → 状态不可用（不假绿）")
+
+
 def test_dimension_probe_and_collection_errors(monkeypatch):
     """维度探测失败 / 集合不存在 / 统计失败都按可用性语义返回，不抛异常。"""
     import utils.knowledge_stats as stats_module
@@ -404,6 +437,7 @@ if __name__ == "__main__":
     for case in (
         test_dimension_mismatch_best_effort,
         test_configured_dimension_check_opt_in,
+        test_configured_embedding_problem_marks_unavailable,
         test_dimension_probe_and_collection_errors,
         test_write_lock_import_failure_falls_back,
         test_loaded_dimension_probe_failure,

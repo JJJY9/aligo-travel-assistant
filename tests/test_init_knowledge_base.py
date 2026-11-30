@@ -8,6 +8,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
@@ -1170,6 +1171,277 @@ def test_cli_kb_init_dispatch_rejects_empty_documents(monkeypatch):
     print("✓ kb-init 空 --documents 按用法错误拒绝")
 
 
+def test_source_identity_uses_stable_filename(monkeypatch):
+    """编辑跳过键用稳定文件名：目录位置变化后仍能匹配同一源文件。"""
+    module = _load_init_module()
+    keys = [
+        module._source_identity(
+            {"file_path": "/old/place/02_edited.txt", "parent_doc": "02_edited.txt"}
+        ),
+        module._source_identity({"file_path": "/new/place/02_edited.txt"}),
+        module._source_identity({"file_path": "02_edited.txt"}),
+    ]
+    assert keys[0] == keys[1] == keys[2] == os.path.normcase("02_edited.txt")
+    assert module._source_identity({}) == ""
+    # 收集侧与过滤侧同口径
+    import utils.knowledge_admin as admin_module
+
+    rows = [
+        {
+            "content": "我改过的内容",
+            "metadata": {
+                "source": "商旅知识库文档",
+                "file_path": "/old/place/02_edited.txt",
+                "parent_doc": "02_edited.txt",
+                "user_edited": "1",
+            },
+        }
+    ]
+    monkeypatch.setattr(admin_module, "export_documents", lambda directory=None: rows)
+    _preserved, _warnings, edited_files = module._collect_preserved_documents(
+        Path("/tmp/source-kb")
+    )
+    assert edited_files == {os.path.normcase("02_edited.txt")}
+    print("✓ 编辑跳过键按稳定文件名（目录移动不影响）")
+
+
+def test_edited_files_from_preserved_backup(monkeypatch):
+    """续跑并从备份补齐：备份里 user_edited 片段的源文件仍被跳过。"""
+    module = _load_init_module()
+    docs = [
+        {
+            "content": "编辑版",
+            "metadata": {
+                "source": "商旅知识库文档",
+                "file_path": "/x/02_edited.txt",
+                "parent_doc": "02_edited.txt",
+                "user_edited": "1",
+            },
+        },
+        {
+            "content": "普通片段",
+            "metadata": {"source": "商旅知识库文档", "file_path": "/x/03.txt"},
+        },
+        {"content": "面板知识", "metadata": {"category": "住宿"}},
+    ]
+    assert module._edited_files_from_preserved(docs) == {
+        os.path.normcase("02_edited.txt")
+    }
+    print("✓ 备份续跑补齐 edited_files")
+
+
+def test_backup_cleaned_after_writes_before_self_check(monkeypatch):
+    """写入全部成功后立即清理备份：自检失败重跑不复活已删除的面板知识。"""
+    module = _load_init_module()
+    calls = {"n": 0}
+
+    class FakeAgent(_RebuildAgent):
+        def __init__(self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError(
+                    "知识库向量维度 1024 与嵌入模型 512 不一致，请重新运行"
+                )
+            super().__init__(**kwargs)
+
+        def search_knowledge(self, query, top_k=None, strict=False):
+            return []  # 自检失败
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _prepare_dirs(module, tmp)
+        kb = Path(tmp) / "skill" / "data" / "rag_knowledge"
+        kb.mkdir(parents=True)
+        backup = module._preserved_backup_path(kb)
+        backup.write_text(
+            json.dumps({"created_at": "x", "documents": []}), encoding="utf-8"
+        )
+        monkeypatch.setattr(module, "create_chat_model", lambda: None)
+        monkeypatch.setattr(module, "RAGKnowledgeAgent", FakeAgent)
+        import utils.knowledge_admin as admin_module
+        import utils.milvus_client as milvus_module
+
+        monkeypatch.setattr(
+            admin_module,
+            "export_documents",
+            lambda directory=None: [{"content": "面板片段", "metadata": {}}],
+        )
+        monkeypatch.setattr(
+            milvus_module, "get_milvus_client", lambda path: object()
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = module.main()
+        assert code == 1, "自检失败仍按失败退出"
+        assert not backup.exists(), "写入成功后的备份必须在自检前清理"
+    print("✓ 自检失败不再保留陈旧备份")
+
+
+def test_half_initialized_source_collection_is_treated_empty(monkeypatch):
+    """来源库 db 在但集合缺失：按无保留内容继续，而不是永久中止。"""
+    module = _load_init_module()
+    dropped = []
+
+    class _Existing(_FakeMilvus):
+        def has_collection(self, name):
+            return True
+
+        def drop_collection(self, name):
+            dropped.append(name)
+
+        def create_collection(self, **kwargs):
+            return None
+
+    class FakeAgent(_RebuildAgent):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.milvus_client = _Existing()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _prepare_dirs(module, tmp)
+        kb = Path(tmp) / "skill" / "data" / "rag_knowledge"
+        (kb / "milvus_lite.db").mkdir(parents=True)
+        monkeypatch.setattr(module, "create_chat_model", lambda: None)
+        monkeypatch.setattr(module, "RAGKnowledgeAgent", FakeAgent)
+        monkeypatch.setattr(module, "_source_collection_missing", lambda d: True)
+        import utils.knowledge_admin as admin_module
+
+        def missing_collection(directory=None):
+            raise RuntimeError(
+                "读取现有知识失败：collection 'business_travel_knowledge' does not exist"
+            )
+
+        monkeypatch.setattr(admin_module, "export_documents", missing_collection)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = module.main()
+        assert code == 0, out.getvalue()
+        assert "来源知识库缺少集合" in out.getvalue()
+        assert dropped == [module.COLLECTION_NAME]
+    print("✓ 半初始化来源库按空集继续（不再永久中止）")
+
+
+def test_recovery_branch_merges_orphan_backup(monkeypatch):
+    """不可读集合恢复路径：并入上次中断的备份，并把真正不可读的来源库改名。"""
+    module = _load_init_module()
+    written = []
+    builds = {"n": 0}
+
+    class FakeAgent(_RebuildAgent):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            builds["n"] += 1
+
+            class _Existing(_FakeMilvus):
+                def has_collection(self, name):
+                    return True
+
+                def drop_collection(self, name):
+                    return None
+
+                def create_collection(self, **kwargs):
+                    return None
+
+            self.milvus_client = _Existing()
+
+        def add_documents(self, documents):
+            written.extend(doc["content"] for doc in documents)
+            return {"status": "success", "added_count": len(documents)}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _prepare_dirs(module, tmp)
+        target = Path(tmp) / "skill" / "data" / "rag_knowledge"
+        target.mkdir(parents=True)
+        legacy = Path(tmp) / "legacy" / "rag_knowledge"
+        (legacy / "milvus_lite.db").mkdir(parents=True)
+        backup = module._preserved_backup_path(target)
+        backup.write_text(
+            json.dumps(
+                {
+                    "created_at": "x",
+                    "documents": [
+                        {
+                            "content": "上次中断遗留的面板片段",
+                            "metadata": {"category": "住宿"},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        module._resolve_knowledge_base_path = lambda skill_root: target
+        module._resolve_knowledge_source_dir = lambda kb: legacy
+        # 集合存在但不可加载（released）：探测不能把它误判成「半初始化空库」
+        monkeypatch.setattr(module, "_source_collection_missing", lambda d: False)
+        monkeypatch.setattr(module, "create_chat_model", lambda: None)
+        monkeypatch.setattr(module, "RAGKnowledgeAgent", FakeAgent)
+        import utils.knowledge_admin as admin_module
+
+        def unreadable(directory=None):
+            raise RuntimeError(
+                "读取现有知识失败：Collection 'business_travel_knowledge' "
+                "is in state 'released'; call load() before search/get/query"
+            )
+
+        monkeypatch.setattr(admin_module, "export_documents", unreadable)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = module.main()
+        assert code == 0, out.getvalue()
+        assert "上次中断遗留的面板片段" in written, written
+        renamed = list(legacy.glob("milvus_lite.db.unreadable-*"))
+        assert len(renamed) == 1, "改名的必须是不可读的来源库"
+        assert (target / "milvus_lite.db").exists() is False
+        assert not backup.exists(), "补写成功后备份应清理"
+    print("✓ 恢复路径并入中断备份并改名来源库")
+
+
+def test_main_normalizes_target_and_source_paths(monkeypatch):
+    """目标 / 来源物理同目录但字符串不同时统一 resolve，避免同进程自锁。"""
+    module = _load_init_module()
+    seen = {}
+
+    class _Existing(_FakeMilvus):
+        def has_collection(self, name):
+            return True
+
+        def drop_collection(self, name):
+            return None
+
+        def create_collection(self, **kwargs):
+            return None
+
+    class FakeAgent(_RebuildAgent):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            seen["kb"] = Path(kwargs["knowledge_base_path"])
+            self.milvus_client = _Existing()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _prepare_dirs(module, tmp)
+        module._resolve_knowledge_base_path = (
+            lambda skill_root: Path(str(skill_root)) / "data" / "rag_knowledge"
+        )
+        module._resolve_knowledge_source_dir = lambda kb: Path(
+            str(module.current_dir.parent)
+        ) / "data" / ".." / "data" / "rag_knowledge"
+
+        def fake_collect(source_dir):
+            seen["source"] = source_dir
+            return [], [], set()
+
+        monkeypatch.setattr(module, "_collect_preserved_documents", fake_collect)
+        monkeypatch.setattr(module, "create_chat_model", lambda: None)
+        monkeypatch.setattr(module, "RAGKnowledgeAgent", FakeAgent)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = module.main()
+        assert code == 0, out.getvalue()
+        assert seen["kb"] == seen["source"], (seen["kb"], seen["source"])
+        assert ".." not in str(seen["source"])
+    print("✓ 目标 / 来源路径统一 resolve")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1348,6 +1620,19 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_symbol_only_document_hard_split_not_dropped()
+    for _case in (
+        test_source_identity_uses_stable_filename,
+        test_edited_files_from_preserved_backup,
+        test_backup_cleaned_after_writes_before_self_check,
+        test_half_initialized_source_collection_is_treated_empty,
+        test_recovery_branch_merges_orphan_backup,
+        test_main_normalizes_target_and_source_paths,
+    ):
+        _mp = pytest.MonkeyPatch()
+        try:
+            _case(_mp)
+        finally:
+            _mp.undo()
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")
     print("\n全部通过")

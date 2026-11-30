@@ -214,6 +214,28 @@ def _is_managed_metadata(metadata: dict) -> bool:
     )
 
 
+def _source_collection_missing(source_dir: Path) -> bool:
+    """来源库 db 文件存在但集合缺失（初始化中断的半初始化旧库）。
+
+    只复用导出路径已打开的共享客户端（peek，不新建）：导出失败但客户端
+    都没打开说明打不开 / 被锁，探测不可靠，保持「导出失败即中止」的
+    fail-closed 语义。
+    """
+    try:
+        from utils.knowledge_paths import knowledge_db_path
+        from utils.milvus_client import peek_milvus_client
+
+        db = Path(knowledge_db_path(source_dir))
+        if not db.exists():
+            return False
+        client = peek_milvus_client(str(db))
+        if client is None:
+            return False
+        return not bool(client.has_collection(COLLECTION_NAME))
+    except Exception:  # noqa: BLE001 - 探测不可靠时不改变原错误路径
+        return False
+
+
 def _collect_preserved_documents(
     source_dir: Path,
 ) -> tuple[list[dict], list[str], set[str]]:
@@ -237,6 +259,7 @@ def _collect_preserved_documents(
     「重建 = 源文件重新导入」会把用户的编辑静默还原成原文。保留标记让
     之后每次重建都继续跳过源文件，直到用户在面板删除该文档。
     """
+    missing_collection = False
     try:
         from utils.knowledge_admin import export_documents
 
@@ -245,7 +268,14 @@ def _collect_preserved_documents(
         # 来源库尚未初始化：没有可保留的内容，不视为失败
         rows = []
     except Exception as exc:  # noqa: BLE001 - 导出失败必须中止重建
-        raise RuntimeError(f"读取现有知识失败：{exc}") from exc
+        if _source_collection_missing(source_dir):
+            # 半初始化旧库：db 文件在但没有集合，导出必然失败。按「无内容」
+            # 继续才能在迁移时修好它（目标库会新建集合），而不是每次 init
+            # 都中止、用户只能手工删库
+            rows = []
+            missing_collection = True
+        else:
+            raise RuntimeError(f"读取现有知识失败：{exc}") from exc
     groups: dict[str, list[dict]] = {}
     singles: list[dict] = []
     seen_singles: set[str] = set()
@@ -268,7 +298,7 @@ def _collect_preserved_documents(
             # 与编辑版并存（README 承诺的恢复方式是在面板删除该文档）
             file_path = str(metadata.get("file_path") or "")
             if file_path:
-                edited_files.add(file_path)
+                edited_files.add(_source_identity(metadata))
         entry = {"content": content, "metadata": metadata}
         group = str(metadata.get("group") or "")
         if group:
@@ -302,6 +332,10 @@ def _collect_preserved_documents(
             continue
         preserved.extend(pieces)
     warnings: list[str] = []
+    if missing_collection:
+        warnings.append(
+            "来源知识库缺少集合（初始化中断的半初始化库）：按无保留内容处理"
+        )
     if dropped_groups:
         warnings.append(f"丢弃 {dropped_groups} 个残缺分片组（parts 声明与实际不符）")
     if edited_files:
@@ -346,6 +380,41 @@ def _dedupe_preserved(docs: list[dict]) -> list[dict]:
             seen_single.add(key)
         merged.append({"content": content, "metadata": metadata})
     return merged
+
+
+def _edited_files_from_preserved(preserved: list[dict]) -> set[str]:
+    """保留片段里「被用户编辑过的内置文档」的源文件集合。
+
+    与 :func:`_collect_preserved_documents` 同一判定规则；上次运行中断后
+    从备份续跑时，集合导不出这些标记，必须由备份补齐，否则内置原文会与
+    编辑版同时入库。
+    """
+    files: set[str] = set()
+    for doc in preserved:
+        metadata = doc.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if (
+            _is_managed_metadata(metadata)
+            and str(metadata.get("user_edited") or "") == "1"
+        ):
+            file_path = str(metadata.get("file_path") or "")
+            if file_path:
+                files.add(_source_identity(metadata))
+    return files
+
+
+def _source_identity(metadata: dict) -> str:
+    """受管片段的源文件稳定身份：优先 parent_doc 文件名，回退 file_path 尾名。
+
+    不能直接用截断到 200 字的绝对 file_path 做键：仓库 / 文档目录移动、
+    junction 或大小写变体都会让同一文件的两个字符串不相等，编辑版被保留
+    而源文件重新导入。文件名在同一文档目录内稳定且唯一。
+    """
+    file_path = str(metadata.get("file_path") or "")
+    name = str(metadata.get("parent_doc") or "").strip()
+    if not name and file_path:
+        name = Path(file_path).name
+    return os.path.normcase(name) if name else ""
 
 
 def _quarantine_unreadable_backup(path: Path) -> Path | None:
@@ -431,6 +500,21 @@ def _write_preserved_backup(
     return write_text_atomic(
         path, json.dumps(payload, ensure_ascii=False), encoding="utf-8"
     )
+
+
+def _cleanup_preserved_backup(backup_path: Path | None) -> None:
+    """写入全部成功后立即清理备份：此后集合本身是权威来源。
+
+    备份只兜底「写入尚未完成」的窗口；保留到自检之后，自检失败（如检索
+    后端瞬时故障）时的重跑会把两次运行之间用户在面板删除的片段从旧快照
+    复活。
+    """
+    if backup_path is None or not backup_path.exists():
+        return
+    try:
+        backup_path.unlink()
+    except OSError as exc:
+        print(f"   ⚠️  清理保留片段备份失败：{exc}")
 
 
 def _batch_by_group(rows: list[dict], size: int) -> list[list[dict]]:
@@ -680,8 +764,12 @@ def main(documents_dir: str | None = None) -> int:
             print(f"❌ 文档目录不存在：{documents_dir}")
             print("   请用 --documents <目录> 或 ALIGO_KB_DOCS_DIR 指向存放 .txt 文档的目录")
             return 1
-        knowledge_base_path = _resolve_knowledge_base_path(skill_root)
-        source_knowledge_dir = _resolve_knowledge_source_dir(knowledge_base_path)
+        # 目标 / 来源统一规范化为同一真实绝对路径：两者物理上是同一目录时
+        # （源码 checkout 直接运行脚本、cwd 大小写与磁盘不一致、junction /
+        # 符号链接），字符串不同会让共享客户端按两个键各建一个 Milvus Lite
+        # server，同进程自锁成「知识库正被另一个进程使用」
+        knowledge_base_path = _resolve_knowledge_base_path(skill_root).resolve()
+        source_knowledge_dir = _resolve_knowledge_source_dir(knowledge_base_path).resolve()
 
         # Windows 非 ASCII 路径：milvus-lite 的索引写盘会失败，但同进程的
         # 自检检索走内存索引、仍然「全部命中」——退出码 0 的库在重启后
@@ -774,6 +862,9 @@ def main(documents_dir: str | None = None) -> int:
             preserved, backup_notes = _merge_preserved_backup(
                 knowledge_base_path, preserved
             )
+            # 备份里可能带 user_edited 的受管片段：它们对应的源文件必须
+            # 继续跳过，否则续跑会把内置原文与用户的编辑版一起写入
+            edited_files |= _edited_files_from_preserved(preserved)
             for note in backup_notes:
                 print(f"   ⚠️  {note}")
             try:
@@ -834,13 +925,19 @@ def main(documents_dir: str | None = None) -> int:
                 except RuntimeError as export_error:
                     if _unreadable_collection_error(export_error):
                         print(f"   ⚠️  {export_error}")
-                        renamed, rename_error = _rename_unreadable_db(
-                            knowledge_base_path
+                        # 不可读的是「来源」库（迁移场景 source != target）：
+                        # 改名对象必须是实际打不开的那个库，改错目标库会
+                        # 把刚新建的空库移走、旧库原封不动继续遮蔽
+                        rename_dir = (
+                            source_knowledge_dir
+                            if source_knowledge_dir != knowledge_base_path
+                            else knowledge_base_path
                         )
+                        renamed, rename_error = _rename_unreadable_db(rename_dir)
                         if renamed is None:
                             print(
                                 f"❌ 旧库无法自动移走（{rename_error}）；请停止占用它的"
-                                f"进程后手动把 {knowledge_base_path / 'milvus_lite.db'}"
+                                f"进程后手动把 {rename_dir / 'milvus_lite.db'}"
                                 " 重命名或删除，再重新运行本脚本"
                             )
                             return 1
@@ -867,6 +964,7 @@ def main(documents_dir: str | None = None) -> int:
                     preserved, backup_notes = _merge_preserved_backup(
                         knowledge_base_path, preserved
                     )
+                    edited_files |= _edited_files_from_preserved(preserved)
                     for note in backup_notes:
                         print(f"   ⚠️  {note}")
                     try:
@@ -897,13 +995,41 @@ def main(documents_dir: str | None = None) -> int:
                         auto_id=False,
                     )
                     print("   ✓ Collection 重建完成")
+                if collection_recovered:
+                    # 恢复路径导不出旧库内容，但上次中断留下的备份独立于
+                    # 该库、仍然可读：不并入就既不补写也不清理，脚本却以
+                    # 0 退出，备份里的面板 / CLI 片段永远丢失
+                    preserved, backup_notes = _merge_preserved_backup(
+                        knowledge_base_path, preserved
+                    )
+                    edited_files |= _edited_files_from_preserved(preserved)
+                    for note in backup_notes:
+                        print(f"   ⚠️  {note}")
+                    try:
+                        backup_path = _write_preserved_backup(
+                            knowledge_base_path, preserved
+                        )
+                    except OSError as backup_error:
+                        print(
+                            f"❌ 保留片段备份写入失败：{backup_error}，已中止"
+                        )
+                        return 1
+                    if preserved:
+                        print(
+                            f"   已并入上次中断留下的 {len(preserved)} 个片段"
+                            "（重建后补写）"
+                        )
 
         # 5. 写入文档（内置文件 + 重建前导出的已有片段）
         if edited_files:
             documents = [
                 doc
                 for doc in documents
-                if str((doc.get("metadata") or {}).get("file_path") or "")
+                if _source_identity(
+                    (doc.get("metadata") or {})
+                    if isinstance(doc.get("metadata"), dict)
+                    else {}
+                )
                 not in edited_files
             ]
         print("5. 将文档添加到RAG知识库...")
@@ -924,6 +1050,9 @@ def main(documents_dir: str | None = None) -> int:
                     f"{hint}重跑脚本会自动并入并补齐"
                 )
             return 1
+        # 写入已全部成功：备份完成使命，立即清理（自检失败重跑时集合导出
+        # 已包含这些片段，旧备份只会把期间删除的片段复活）
+        _cleanup_preserved_backup(backup_path)
         print(f"✓ 成功写入 {len(documents)} 个内置片段")
         if preserved:
             print(f"✓ 成功补写 {len(preserved)} 个库内已有片段")
@@ -977,12 +1106,6 @@ def main(documents_dir: str | None = None) -> int:
             print("❌ 自检检索全部未命中，知识库可能不可用")
             return 1
 
-        # 全部写入与自检都成功：保留片段备份已完成使命，清理掉
-        if backup_path is not None and backup_path.exists():
-            try:
-                backup_path.unlink()
-            except OSError as exc:
-                print(f"   ⚠️  清理保留片段备份失败：{exc}")
         print()
         print("=" * 70)
         print("知识库初始化完成！")
