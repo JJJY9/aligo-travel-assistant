@@ -6805,6 +6805,7 @@ def create_app(model: Any = None) -> FastAPI:
                     "已有知识库导入任务在处理，请稍后再试"
                     f"（请求 ID：{_request_id(request)}）"
                 ),
+                headers={"Retry-After": "5"},
             )
         try:
             loop = asyncio.get_running_loop()
@@ -6865,6 +6866,7 @@ def create_app(model: Any = None) -> FastAPI:
                     "已有知识库导入任务在处理，请稍后再试"
                     f"（请求 ID：{_request_id(request)}）"
                 ),
+                headers={"Retry-After": "5"},
             )
         try:
             loop = asyncio.get_running_loop()
@@ -7165,10 +7167,20 @@ def create_app(model: Any = None) -> FastAPI:
             except Exception:  # noqa: BLE001 - 读不到就只删精确键
                 existing = None
             removed = store.delete_preference(pref_type)
+            target_type = pref_type
+            if not removed:
+                # PUT 会把带首尾空白的类型规范化后写入：同一 URL 的 DELETE
+                # 精确键未命中时回退删除规范键，避免返回 2xx 却什么也没删。
+                # 精确命中优先（删除面板行对应的影子键时不能误删规范键）
+                normalized = pref_type.strip()
+                if normalized and normalized != pref_type:
+                    if store.delete_preference(normalized):
+                        removed = True
+                        target_type = normalized
             # 删除规范键后同时清理首尾空白的影子行：否则被删偏好仍以
             # 「 home_location」形态回显并占用类型名额（best-effort）
             if removed and isinstance(existing, dict):
-                shadows = shadow_preference_types(existing, pref_type)
+                shadows = shadow_preference_types(existing, target_type)
                 if shadows:
                     delete_many = getattr(store, "delete_preferences", None)
                     try:
@@ -7185,7 +7197,7 @@ def create_app(model: Any = None) -> FastAPI:
         finally:
             _close_long_term(store)
         _invalidate_preference_caches(user_id)
-        return {"type": pref_type, "deleted": removed}
+        return {"type": target_type, "deleted": removed}
 
     @app.get("/api/sessions", dependencies=[Depends(_cross_site_side_effect)])
     def list_sessions(
@@ -7426,20 +7438,33 @@ def create_app(model: Any = None) -> FastAPI:
         _enforce_write_rate_limit(state, request)
         # strict：回退 JSON 里没有该会话时会误报 404；元数据也不能写错库
         store = _open_long_term(payload.user_id, strict=True)
+        read_warning: str | None = None
         try:
             # 存在性检查与写入在存储层的同一把写锁内完成：
             # 并发 DELETE 落在两者之间时不会写入幽灵标题
-            if not store.set_session_title(session_id, payload.title):
-                raise LookupError("会话不存在")
-            saved = (store.get_session_titles() or {}).get(session_id, "")
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail="会话不存在") from exc
-        except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
-            logger.warning("设置会话标题失败: %s", redact_paths(exc))
-            raise _storage_failure("保存失败", exc) from exc
+            try:
+                if not store.set_session_title(session_id, payload.title):
+                    raise LookupError("会话不存在")
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail="会话不存在") from exc
+            except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
+                logger.warning("设置会话标题失败: %s", redact_paths(exc))
+                raise _storage_failure("保存失败", exc) from exc
+            # 写后读回失败≠保存失败（与偏好 / 行程 PUT 同口径）：UPSERT 已
+            # 提交，读回只用于回显存储态；PG 断连时不能把已生效的写入报成
+            # 「保存失败」让客户端进入结果未知态
+            try:
+                saved = (store.get_session_titles() or {}).get(session_id, "")
+            except Exception as exc:  # noqa: BLE001 - 写后读回失败
+                logger.warning("设置会话标题后读取失败: %s", redact_paths(exc))
+                saved = payload.title
+                read_warning = "标题已保存，但暂时无法读取，请稍后刷新"
         finally:
             _close_long_term(store)
-        return {"session_id": session_id, "title": saved}
+        result: dict[str, Any] = {"session_id": session_id, "title": saved}
+        if read_warning:
+            result["warning"] = read_warning
+        return result
 
     @app.put("/api/sessions/{session_id}/pin")
     def pin_session(
@@ -7451,20 +7476,36 @@ def create_app(model: Any = None) -> FastAPI:
         _enforce_write_rate_limit(state, request)
         # strict：同标题接口，PG 故障期不能作用在回退 JSON 上
         store = _open_long_term(payload.user_id, strict=True)
+        pinned_ids: list[str] | None = None
+        read_warning: str | None = None
         try:
-            if not store.set_session_pinned(session_id, payload.pinned):
-                raise LookupError("会话不存在")
-            pinned = store.get_pinned_sessions()
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail="会话不存在") from exc
-        except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
-            logger.warning("设置会话置顶失败: %s", redact_paths(exc))
-            raise _storage_failure("保存失败", exc) from exc
+            try:
+                if not store.set_session_pinned(session_id, payload.pinned):
+                    raise LookupError("会话不存在")
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail="会话不存在") from exc
+            except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
+                logger.warning("设置会话置顶失败: %s", redact_paths(exc))
+                raise _storage_failure("保存失败", exc) from exc
+            # 写后读回失败≠保存失败：读回失败降级为回显提交值 + warning
+            try:
+                pinned_ids = store.get_pinned_sessions()
+            except Exception as exc:  # noqa: BLE001 - 写后读回失败
+                logger.warning("设置会话置顶后读取失败: %s", redact_paths(exc))
+                read_warning = "置顶状态已保存，但暂时无法读取，请稍后刷新"
         finally:
             _close_long_term(store)
         # 读回按字符串归一（与 _group_sessions 的置顶标记同口径）：
         # 历史整数置顶条目下精确成员判断会把已置顶的会话报成 pinned=false
-        return {"session_id": session_id, "pinned": session_id in _id_set(pinned)}
+        pinned_value = (
+            payload.pinned
+            if pinned_ids is None
+            else session_id in _id_set(pinned_ids)
+        )
+        result: dict[str, Any] = {"session_id": session_id, "pinned": pinned_value}
+        if read_warning:
+            result["warning"] = read_warning
+        return result
 
     @app.put("/api/sessions/{session_id}/archive")
     def archive_session(
@@ -7476,20 +7517,33 @@ def create_app(model: Any = None) -> FastAPI:
         _enforce_write_rate_limit(state, request)
         # strict：同标题接口，PG 故障期不能作用在回退 JSON 上
         store = _open_long_term(payload.user_id, strict=True)
+        read_warning: str | None = None
         try:
-            if not store.set_session_archived(session_id, payload.archived):
-                raise HTTPException(status_code=404, detail="会话不存在或没有消息")
-            # 读回存储态再回显：历史脏条目（整数 / 首尾空白）下写入结果
-            # 可能与入参不同，直接回显会把失败报成成功（与 pin 端点同口径）
-            archived = session_id in _id_set(store.get_archived_sessions())
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
-            logger.warning("归档会话失败: %s", redact_paths(exc))
-            raise _storage_failure("操作失败", exc) from exc
+            try:
+                if not store.set_session_archived(session_id, payload.archived):
+                    raise HTTPException(
+                        status_code=404, detail="会话不存在或没有消息"
+                    )
+            except HTTPException:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 写入失败统一提示
+                logger.warning("归档会话失败: %s", redact_paths(exc))
+                raise _storage_failure("操作失败", exc) from exc
+            # 写后读回失败≠保存失败：只影响回显权威值，降级为提交值 + warning
+            try:
+                # 读回存储态再回显：历史脏条目（整数 / 首尾空白）下写入结果
+                # 可能与入参不同，直接回显会把失败报成成功（与 pin 端点同口径）
+                archived = session_id in _id_set(store.get_archived_sessions())
+            except Exception as exc:  # noqa: BLE001 - 写后读回失败
+                logger.warning("归档会话后读取失败: %s", redact_paths(exc))
+                archived = payload.archived
+                read_warning = "归档状态已保存，但暂时无法读取，请稍后刷新"
         finally:
             _close_long_term(store)
-        return {"session_id": session_id, "archived": archived}
+        result: dict[str, Any] = {"session_id": session_id, "archived": archived}
+        if read_warning:
+            result["warning"] = read_warning
+        return result
 
     @app.get("/api/sessions/{session_id}/export", dependencies=[Depends(_cross_site_side_effect)])
     @_export_guard()
@@ -8332,6 +8386,17 @@ def create_app(model: Any = None) -> FastAPI:
                             status_code=404,
                             detail="会话已删除，请开始新对话",
                         )
+                    # 回放同样要在响应体开始前复检断连：取锁后到此处的
+                    # 墓碑复查是 Redis 往返（故障时可达秒级），期间客户端
+                    # 可能已断开——回放帧无人接收却按 200 完成记账
+                    if await request.is_disconnected():
+                        await asyncio.to_thread(
+                            _refund_rate_limit, state, payload.user_id, request
+                        )
+                        raise HTTPException(
+                            status_code=499,
+                            detail=f"客户端已断开（请求 ID：{rid}）",
+                        )
 
                     replay_state = {"terminal_delivered": False}
 
@@ -8370,7 +8435,13 @@ def create_app(model: Any = None) -> FastAPI:
                                 )
                                 + "\n\n"
                             )
-                            # 消费方取下一项才执行：走到这里说明终态帧已送达
+                            # yield 恢复只说明 send 返回，不代表已送达（uvicorn
+                            # 断连后 send 静默成功）：与 live 分支同口径补一次
+                            # 探测，未送达时由响应包装器按断连（499）记账
+                            if not await _terminal_frame_delivered(request):
+                                return
+                            # error 终态确认送达才计入对话错误率（与 live 同口径）
+                            REQUEST_METRICS.record_sse_error()
                             replay_state["terminal_delivered"] = True
                             return
                         yield (
@@ -8383,6 +8454,8 @@ def create_app(model: Any = None) -> FastAPI:
                             )
                             + "\n\n"
                         )
+                        if not await _terminal_frame_delivered(request):
+                            return
                         replay_state["terminal_delivered"] = True
 
                     return _LeasedStreamingResponse(
@@ -8566,10 +8639,17 @@ def create_app(model: Any = None) -> FastAPI:
                             rid,
                             redact_paths(exc),
                         )
+                        # 与非流式端点同源分类：409 是永久、用户可修正的
+                        # 状态（清理历史 / 改用户 ID），503 才可稍后重试；
+                        # 200 已发出只能把状态放进事件，让客户端（含脚本）
+                        # 不必按中文文案猜测是否值得重试
+                        persist_status = _persistence_failure_status(exc)
                         _emit_terminal(
                             {
                                 "type": "error",
                                 "message": _persistence_failure_detail(exc, rid),
+                                "status": persist_status,
+                                "retryable": persist_status == 503,
                             }
                         )
                     except UserFacingError as exc:
@@ -8927,6 +9007,7 @@ def create_app(model: Any = None) -> FastAPI:
                     "该来源已有导入任务在处理，请稍后再试"
                     f"（请求 ID：{_request_id(request)}）"
                 ),
+                headers={"Retry-After": "5"},
             )
         if not state.import_queue_slots.acquire(blocking=False):
             state.end_import(import_client)
@@ -8938,6 +9019,7 @@ def create_app(model: Any = None) -> FastAPI:
                     "已有导入任务在处理，请稍后再试"
                     f"（请求 ID：{_request_id(request)}）"
                 ),
+                headers={"Retry-After": "5"},
             )
         try:
 
@@ -8987,6 +9069,20 @@ def create_app(model: Any = None) -> FastAPI:
                         "可安全重跑"
                         f"（请求 ID：{_request_id(request)}）"
                     ),
+                ) from exc
+            except MemoryPersistenceError as exc:
+                # 与 /api/import 同口径：保留「另一个导入正在进行」等用户能
+                # 行动的原因（_import_exclusion 6 秒锁超时 / PG advisory 锁
+                # 冲突），不能吞成通用「导入行程失败，请稍后再试」；503 带
+                # Retry-After 与其它导入忙路径一致
+                logger.warning("导入行程失败: %s", redact_paths(exc))
+                status = _persistence_failure_status(exc)
+                raise HTTPException(
+                    status_code=status,
+                    detail=_persistence_failure_detail(
+                        exc, _request_id(request)
+                    ),
+                    headers={"Retry-After": "5"} if status == 503 else None,
                 ) from exc
             except Exception as exc:  # noqa: BLE001 - 读取 / 写入失败统一提示
                 logger.warning("导入行程失败: %s", redact_paths(exc))
@@ -9083,7 +9179,15 @@ def create_app(model: Any = None) -> FastAPI:
                     end = None
             if fields.get("end_date") and start is None:
                 raise HTTPException(status_code=422, detail="填写返程日期前请先设置出发日期")
-            if start is not None and end is not None and end < start:
+            # 倒置复核只针对本次请求提交的日期：备份恢复会保真保留倒置的
+            # 存量日期（见 user_import「按原样保留」），只改目的 / 出发地等
+            # 无关字段不应被存量脏日期挡住（与存储层「脏日期不参与」同口径）
+            if (
+                ("start_date" in fields or "end_date" in fields)
+                and start is not None
+                and end is not None
+                and end < start
+            ):
                 raise HTTPException(status_code=422, detail="结束日期不能早于出发日期")
 
             try:
@@ -10264,11 +10368,15 @@ def create_app(model: Any = None) -> FastAPI:
                         user_id,
                         redact_paths(exc),
                     )
+                    status = _persistence_failure_status(exc)
+                    # 瞬时占用类 503 给出退避提示；409（大小写冲突 /
+                    # 聊天条数上限）是永久状态，不能带 Retry-After
                     raise HTTPException(
-                        status_code=_persistence_failure_status(exc),
+                        status_code=status,
                         detail=_persistence_failure_detail(
                             exc, _request_id(request)
                         ),
+                        headers={"Retry-After": "5"} if status == 503 else None,
                     ) from exc
                 except Exception as exc:  # noqa: BLE001 - 写入失败统一可重试提示
                     # 恢复可能部分成功（按条目写入）：详情只写日志，避免把
