@@ -4374,8 +4374,12 @@ async function scenarioTripExportQuality(source) {
   };
   mockDownload({
     "x-aligo-export-skipped": "1",
+    "x-aligo-export-bad-start": "1",
+    "x-aligo-export-inverted-end": "1",
+    "x-aligo-export-duplicate-uid": "2",
     "x-aligo-export-truncated-end": "2",
     "x-aligo-export-unimportable": "1",
+    "x-aligo-export-over-limit": "rows",
     "content-disposition": 'attachment; filename="aligo_u_trips.ics"',
   });
   await run(

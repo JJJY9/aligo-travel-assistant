@@ -4799,6 +4799,19 @@ def test_markdown_export_strips_terminal_controls():
     print("✓ Markdown 导出剥离终端控制序列")
 
 
+def test_markdown_inline_folds_cr_and_escapes_amp():
+    """孤立 CR 先折成空格（不粘连）；& 转义防实体解码。"""
+    from webapp import server as server_module
+
+    assert server_module._md_inline("北京\r上海") == "北京 上海"
+    assert server_module._md_inline("A\r\nB") == "A B"
+    assert server_module._md_inline("&lt;b&gt;") == "&amp;lt;b&amp;gt;"
+    assert server_module._md_inline("A&NewLine;B") == "A&amp;NewLine;B"
+    # 既有尖括号转义不受 & 转义影响
+    assert server_module._md_inline("<script>") == "&lt;script&gt;"
+    print("✓ Web Markdown 内联折叠孤立 CR 并转义 &")
+
+
 def test_user_data_markdown_tolerates_non_string_fields():
     """历史脏数据（非字符串日期 / archived_sessions 含 dict）不能让 MD 导出 500。"""
     from webapp import server as server_module
@@ -8469,6 +8482,117 @@ def test_trips_export_reports_truncated_end_and_unimportable():
         _cleanup(clean_user)
 
 
+def test_trips_export_reports_bad_start_inverted_and_duplicate_uid():
+    """出发日期无法解析 / 返程倒置 / 重复 UID：Web 导出用响应头区分提示。"""
+    from context.storage import create_long_term_memory
+
+    user_id = _unique_user("web_test_ics_bad_start")
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            # 出发日期真缺失：只计入 skipped
+            store.save_trip_history(
+                {
+                    "origin": "北京",
+                    "destination": "上海",
+                    "start_date": "",
+                    "end_date": "",
+                    "purpose": "待定",
+                }
+            )
+            # 出发日期存在但无法解析：只计入 bad-start，不得双计
+            # skipped / truncated-end
+            store.save_trip_history(
+                {
+                    "origin": "北京",
+                    "destination": "杭州",
+                    "start_date": "2026-02-30",
+                    "end_date": "待定",
+                    "purpose": "脏日期",
+                }
+            )
+            # 返程早于出发：单日导出并计入 inverted-end
+            store.save_trip_history(
+                {
+                    "origin": "北京",
+                    "destination": "成都",
+                    "start_date": "2026-11-12",
+                    "end_date": "2026-11-10",
+                    "purpose": "倒置",
+                }
+            )
+            # 历史重复行程（同 trip_id + 同路线日期）：导出后 UID 重复，
+            # save API 不会产生这种形态，直接构造存量数据
+            store.data.setdefault("trip_history", []).extend(
+                [
+                    {
+                        "trip_id": "trip_90",
+                        "origin": "北京",
+                        "destination": "广州",
+                        "start_date": "2026-11-15",
+                        "end_date": "2026-11-16",
+                        "purpose": "副本A",
+                        "timestamp": "2026-11-01T09:00:00",
+                    },
+                    {
+                        "trip_id": "trip_90",
+                        "origin": "北京",
+                        "destination": "广州",
+                        "start_date": "2026-11-15",
+                        "end_date": "2026-11-16",
+                        "purpose": "副本B",
+                        "timestamp": "2026-11-02T09:00:00",
+                    },
+                ]
+            )
+            store._persist()
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+
+        calendar = _client().get(
+            "/api/trips/calendar", params={"user_id": user_id}
+        )
+        assert calendar.status_code == 200
+        assert calendar.text.count("BEGIN:VEVENT") == 3
+        assert calendar.headers.get("x-aligo-export-skipped") == "1", (
+            "只统计真缺失"
+        )
+        assert calendar.headers.get("x-aligo-export-bad-start") == "1"
+        assert calendar.headers.get("x-aligo-export-truncated-end") == "0", (
+            "无出发日期的行程不能计入返程截断"
+        )
+        assert calendar.headers.get("x-aligo-export-inverted-end") == "1"
+        assert calendar.headers.get("x-aligo-export-duplicate-uid") == "1", (
+            "两条同 trip_id 副本共用 UID"
+        )
+
+        filtered = _client().get(
+            "/api/trips/export", params={"user_id": user_id, "format": "ics"}
+        )
+        assert filtered.status_code == 200
+        assert filtered.headers.get("x-aligo-export-bad-start") == "1"
+        assert filtered.headers.get("x-aligo-export-inverted-end") == "1"
+        assert filtered.headers.get("x-aligo-export-duplicate-uid") == "1"
+        assert filtered.headers.get("x-aligo-export-skipped") == "1"
+
+        # 单条导出：无法解析的出发日期返回可区分的 400 文案
+        bad_single = _client().get(
+            "/api/trips/trip_2/calendar", params={"user_id": user_id}
+        )
+        assert bad_single.status_code == 400
+        assert "出发日期无法解析" in bad_single.text
+        inverted_single = _client().get(
+            "/api/trips/trip_3/calendar", params={"user_id": user_id}
+        )
+        assert inverted_single.status_code == 200
+        assert inverted_single.headers.get("x-aligo-export-inverted-end") == "1"
+        print("✓ Web 导出通报出发日期无法解析 / 返程倒置 / 重复 UID")
+    finally:
+        _cleanup(user_id)
+
+
 def test_trips_csv_export_reports_unimportable_rows():
     """CSV 台账导出的回导自检响应头与 CLI trips-export 同口径。"""
     from context.storage import create_long_term_memory
@@ -10347,9 +10471,21 @@ def test_trips_csv_export():
         assert response.content.startswith(b"\xef\xbb\xbf"), "缺少 UTF-8 BOM"
         rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
         assert rows[0] == ["出发地", "目的地", "出发日期", "返程日期", "目的"]
-        assert rows[1] == ["北京", "上海", "2026-12-05", "2026-12-07", "出差,客户拜访"]
-        assert rows[2][1] == '\'=HYPERLINK("http://example.invalid")', "公式前缀应被转义"
-        assert rows[2][4] == "'@SUM(1)"
+        # 导出按出发日期倒序（与 HTML / 面板列表一致）：12-11 在前，
+        # 断言与插入序无关
+        assert [row[2] for row in rows[1:]] == ["2026-12-11", "2026-12-05"]
+        by_date = {row[2]: row for row in rows[1:]}
+        assert by_date["2026-12-05"] == [
+            "北京",
+            "上海",
+            "2026-12-05",
+            "2026-12-07",
+            "出差,客户拜访",
+        ]
+        assert (
+            by_date["2026-12-11"][1] == '\'=HYPERLINK("http://example.invalid")'
+        ), "公式前缀应被转义"
+        assert by_date["2026-12-11"][4] == "'@SUM(1)"
 
         html_export = _client().get(
             "/api/trips/export", params={"user_id": user_id, "format": "html"}

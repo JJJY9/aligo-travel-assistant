@@ -1836,6 +1836,32 @@ async function downloadFromApi(url, fallbackName, trigger) {
     if (skippedTrips > 0) {
       notices.push(`有 ${skippedTrips} 条行程缺少出发日期，未包含在日历中`);
     }
+    // 出发日期存在但无法解析（备份恢复保真的 2026-02-30 之类）与真缺失
+    // 是两种数据问题，提示必须区分：用户才知道该补日期还是改非法日期
+    const badStart = Number(
+      response.headers.get("x-aligo-export-bad-start") || 0,
+    );
+    if (badStart > 0) {
+      notices.push(`有 ${badStart} 条行程的出发日期无法解析，未包含在日历中`);
+    }
+    // 返程早于出发的行程同样按单日导出：不能只在 CLI 提示
+    const invertedEnd = Number(
+      response.headers.get("x-aligo-export-inverted-end") || 0,
+    );
+    if (invertedEnd > 0) {
+      notices.push(
+        `有 ${invertedEnd} 条行程的返程早于出发日期，日历按单日导出`,
+      );
+    }
+    // 历史重复行程的 UID 相同：日历客户端按同事件合并，其中一条会丢
+    const duplicateUids = Number(
+      response.headers.get("x-aligo-export-duplicate-uid") || 0,
+    );
+    if (duplicateUids > 0) {
+      notices.push(
+        `有 ${duplicateUids} 个重复 UID，日历客户端会按同一事件合并，其中部分行程可能不显示；请先运行 trips-dedupe`,
+      );
+    }
     // 返程日期无法解析的行程按单日导出（日历里会少几天）：CLI 有同等
     // 提示，面板不能静默截断
     const truncatedEnd = Number(
@@ -1861,6 +1887,10 @@ async function downloadFromApi(url, fallbackName, trigger) {
     if (overImportLimit === "cli") {
       notices.push(
         "导出文件超过 CLI 单次导入上限（500 万字符），回导会被整份拒绝，请拆分或用 JSON 备份恢复",
+      );
+    } else if (overImportLimit === "rows") {
+      notices.push(
+        "导出条数超过单次导入上限（5000 条行程），回导会被整份拒绝；账号总量上限同为 5000 条，拆分文件也无法整体迁移到新账号，请改用 JSON 备份恢复回原账号或先清理行程",
       );
     } else if (overImportLimit) {
       notices.push(

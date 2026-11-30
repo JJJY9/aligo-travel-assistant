@@ -37,7 +37,11 @@ from utils.preference_values import (
     preference_value_problem,
 )
 from utils.timestamps import chronological_key, localize_naive, parse_iso_datetime
-from utils.trip_export import normalized_uid_token
+from utils.trip_export import (
+    LEGACY_UID_KEY,
+    is_calendar_uid,
+    normalized_uid_token,
+)
 from utils.trip_sort import trip_sort_key
 from utils.turn_meta import extract_turn_meta
 
@@ -1933,6 +1937,10 @@ class PostgresLongTermMemory:
             # 已占用行的 token（备份恢复更新分支：既有行缺失 token 时继承
             # 备份里的合法值；既有合法 token 一律不覆盖）
             token_by_id: dict[int, str] = {}
+            # 同库已占用的完整日历 UID（从 ICS 导入的行程）：批量新增再带
+            # 同一 UID 时必须让位，否则两条行程导出后共用 UID，日历客户端
+            # 会按同事件合并、其中一条丢失
+            used_calendar_uids: set[str] = set()
             # 已占用的 trip_id：备份原编号只在未被其它行程占用时沿用，
             # 否则两趟不同行程共享 trip_id（按 id 删除 / 更新会误伤）
             used_trip_ids: set[str] = set()
@@ -1945,6 +1953,8 @@ class PostgresLongTermMemory:
                 if match:
                     max_number = max(max_number, int(match.group(1)))
                 token_by_id[int(row_id)] = str(uid_token or "")
+                if is_calendar_uid(uid_token):
+                    used_calendar_uids.add(str(uid_token))
                 key = _key(destination, origin, start, end)
                 if key is not None:
                     index.setdefault(key, int(row_id))
@@ -2007,7 +2017,8 @@ class PostgresLongTermMemory:
                             else None
                         )
                         # 既有行缺失 token 时继承备份里的合法值（恢复后
-                        # 日历 UID 与备份一致）；既有合法 token 不覆盖
+                        # 日历 UID 与备份一致）；既有合法 token 不覆盖。
+                        # 完整日历 UID 已被同库另一条行程占用时不继承
                         incoming_token = normalized_uid_token(
                             trip.get("uid_token")
                         )
@@ -2016,6 +2027,10 @@ class PostgresLongTermMemory:
                             and not normalized_uid_token(
                                 token_by_id.get(existing_id)
                             )
+                            and not (
+                                is_calendar_uid(incoming_token)
+                                and incoming_token in used_calendar_uids
+                            )
                         )
                         token_set = ", uid_token = %s" if inherit_token else ""
                         token_params = (
@@ -2023,6 +2038,8 @@ class PostgresLongTermMemory:
                         )
                         if inherit_token:
                             token_by_id[existing_id] = incoming_token
+                            if is_calendar_uid(incoming_token):
+                                used_calendar_uids.add(incoming_token)
                         if "session_id" in trip:
                             self._execute(
                                 "UPDATE aligo_trips SET "
@@ -2078,6 +2095,23 @@ class PostgresLongTermMemory:
                         and parse_iso_datetime(created_timestamp) is not None
                         else None
                     )
+                    # 备份里的 token 合法时沿用（恢复后日历 UID 一致），
+                    # 缺失 / 非法时补发；去重更新路径不刷新既有 token。
+                    # LEGACY_UID_KEY：升级前导出的备份没有 token，不得
+                    # 补发（恢复不是日期 / 路线改写，补发会切换整库日历
+                    # UID）。完整 UID 已被同库另一条行程占用时回退随机 token
+                    insert_token = normalized_uid_token(trip.get("uid_token"))
+                    if trip.pop(LEGACY_UID_KEY, False):
+                        insert_token = ""
+                    elif (
+                        insert_token
+                        and is_calendar_uid(insert_token)
+                        and insert_token in used_calendar_uids
+                    ):
+                        insert_token = ""
+                    insert_token = insert_token or secrets.token_hex(8)
+                    if is_calendar_uid(insert_token):
+                        used_calendar_uids.add(insert_token)
                     inserted = self._fetchone(
                         "INSERT INTO aligo_trips "
                         "(user_id, trip_id, origin, destination, start_date, end_date, purpose, session_id, uid_token, created_at) "
@@ -2093,10 +2127,7 @@ class PostgresLongTermMemory:
                             if trip.get("purpose") is not None
                             else default_new_purpose,
                             trip.get("session_id"),
-                            # 备份里的 token 合法时沿用（恢复后日历 UID 一致），
-                            # 缺失 / 非法时补发；去重更新路径不刷新既有 token
-                            normalized_uid_token(trip.get("uid_token"))
-                            or secrets.token_hex(8),
+                            insert_token,
                             created_at,
                         ),
                         # 非幂等写入：连接在提交后丢失时无法区分是否已写入，重放会
