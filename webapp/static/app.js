@@ -1689,8 +1689,15 @@ async function regenerate(node, text) {
     try {
       const turnId =
         (node && node.dataset && node.dataset.turnId) || "";
-      const rollbackId =
-        (node && node.dataset && node.dataset.rollbackId) || randomId();
+      let rollbackId =
+        (node && node.dataset && node.dataset.rollbackId) || "";
+      if (!rollbackId) {
+        // 实时消息节点（createAssistantMessage）同样回写：DELETE 已执行
+        // 但响应丢失时，再次点击「重新生成」必须复用同一令牌，服务端
+        // 才能按 replay_key 回放首次删除结果
+        rollbackId = randomId();
+        if (node && node.dataset) node.dataset.rollbackId = rollbackId;
+      }
       mismatched = await deleteLastTurn(text, turnId, rollbackId);
     } catch (error) {
       setBusy(false);
@@ -2460,7 +2467,7 @@ async function addTrip(event) {
           state.userId === requestUserId
         ) {
           // 服务端返回的保存后行程：刷新在途 / 失败时再次编辑也回填新值
-          state.tripLatest.set(result.trip.trip_id, result.trip);
+          rememberTripInLocalState(result.trip, false);
         }
         message += conflictNote(result.conflicts);
       }
@@ -2473,8 +2480,23 @@ async function addTrip(event) {
       message =
         result.created === false ? "已存在相同行程，已更新该记录" : "行程已添加";
       message += conflictNote(result.conflicts);
+      // POST 不返回整行：用提交值拼出本地行，收尾刷新失败时列表仍显示
+      // 新行程（created===false 为去重更新，不增加总数）
+      if (result && result.trip_id && state.userId === requestUserId) {
+        rememberTripInLocalState(
+          {
+            trip_id: result.trip_id,
+            origin: payload.origin,
+            destination: payload.destination,
+            start_date: payload.start_date,
+            end_date: payload.end_date || "",
+            purpose: payload.purpose || "",
+          },
+          result.created !== false,
+        );
+      }
     }
-    toast(message);
+    if (state.userId === requestUserId) toast(message);
     // 请求期间用户可能已开始编辑另一条行程 / 录入下一条：不能把正在
     // 填写的表单关掉并清空
     const unchanged =
@@ -2506,7 +2528,7 @@ async function addTrip(event) {
       }
       await refreshStatus({ silentFailure: true });
     } else {
-      toast(error.message);
+      if (state.userId === requestUserId) toast(error.message);
     }
   } finally {
     els.tripSubmit.removeAttribute("aria-busy");
@@ -3107,6 +3129,7 @@ function newSession() {
   state.sessionLoadingId = null;
   state.sessionId = null;
   state.partialHistory = false;
+  state.renderedStart = null;
   state.retiredThreadVisible = false;
   safeStorageRemove("session", "aligo.sessionId");
   syncSessionControls();
@@ -3522,6 +3545,13 @@ async function togglePin(session) {
       body: JSON.stringify({ user_id: state.userId, pinned: !session.pinned }),
     });
     toast(session.pinned ? "已取消置顶" : "已置顶会话");
+    // 先本地同步置顶位：收尾静默刷新若失败（旧数据保留策略）也必须与
+    // 「已置顶」提示一致，不能停在旧分组 / 旧按钮文案
+    const pinnedRow = state.sessions.find(
+      (item) => item.session_id === session.session_id,
+    );
+    if (pinnedRow) pinnedRow.pinned = !session.pinned;
+    renderHistory();
     // 静默：收尾刷新失败不能覆盖刚显示的操作结果
     await loadSessions(state.searchQuery, { silentFailure: true });
   } catch (error) {
@@ -3570,15 +3600,28 @@ async function toggleArchive(session) {
       },
     );
     toast(archived ? "会话已归档" : "会话已恢复");
+    // 先发起刷新（它按发起时的已加载数量取整窗），再做本地同步：
+    // 收尾静默刷新若失败（旧数据保留策略），侧栏不能停在旧分组，且
+    // 「已归档（N）」计数要与提示一致（刷新成功时仍以服务端为准）
+    const refresh = loadSessions(state.searchQuery, { silentFailure: true });
+    const beforeCount = state.sessions.length;
+    state.sessions = state.sessions.filter(
+      (item) => item.session_id !== session.session_id,
+    );
+    if (state.sessions.length !== beforeCount) {
+      state.sessionTotal = Math.max(0, state.sessionTotal - 1);
+      state.sessionsOffset = Math.max(0, state.sessionsOffset - 1);
+      state.archivedCount = Math.max(
+        0,
+        Number(state.archivedCount || 0) + (archived ? 1 : -1),
+      );
+      updateArchivedToggle();
+      renderHistory();
+    }
     // 与置顶 / 重命名 / 删除同一分页口径：非 reset 刷新按已加载数量取
     // 整窗，归档行因服务端默认排除 archived 仍会立即消失；reset 会把
     // 「加载更多」展开的窗口截回首屏 50 条
-    await Promise.all([
-      loadSessions(state.searchQuery, {
-        silentFailure: true,
-      }),
-      refreshStatus({ silentFailure: true }),
-    ]);
+    await Promise.all([refresh, refreshStatus({ silentFailure: true })]);
   } catch (error) {
     const status = Number((error && error.status) || 0);
     if (status && status < 500) {
@@ -4145,6 +4188,20 @@ async function openSession(sessionId, options = {}) {
           if (hadFocus) focusBatchEdge(newer.nodes[0]);
           // 会话末尾重新进入 DOM：编辑 / 重新生成恢复指向真正的最后一轮
           state.partialHistory = false;
+          // 首屏窗口（partialHistory）不挂追问建议：补到会话末尾后按最新
+          // 回答补挂；末尾是未回答的用户提问时同样不挂
+          const newerTail = data.messages[totalMessages - 1];
+          if (
+            newerTail &&
+            newerTail.role === "assistant" &&
+            newer.lastAssistantNode &&
+            newer.lastAssistantMeta
+          ) {
+            addFollowUps(
+              newer.lastAssistantNode,
+              newer.lastAssistantMeta.agents || [],
+            );
+          }
         } else {
           updateLaterButton();
         }
@@ -4154,7 +4211,18 @@ async function openSession(sessionId, options = {}) {
       });
     }
 
-    if (lastAssistantNode && lastAssistantMeta) {
+    // 与 trimRegenButtons / refreshEditButtons 同口径：窗口未渲染到会话末尾
+    // （搜索命中 partialHistory）时 DOM 末尾不是会话最后一条回答，建议会挂
+    // 在中间回答下且补批到末尾后不会迁移；会话以未回答的用户提问结尾
+    // （停止 / 中断）时，上一轮回答的建议夹在最新提问上方同样不对应
+    const tailMessage = data.messages[totalMessages - 1];
+    if (
+      !state.partialHistory &&
+      tailMessage &&
+      tailMessage.role === "assistant" &&
+      lastAssistantNode &&
+      lastAssistantMeta
+    ) {
       addFollowUps(lastAssistantNode, lastAssistantMeta.agents || []);
     }
     trimRegenButtons();
@@ -4310,6 +4378,27 @@ function startRenameSession(item, session, initialValue) {
         );
       }
     } catch (error) {
+      const status = Number((error && error.status) || 0);
+      if (!status || status >= 500) {
+        // 超时 / 断连 / 5xx（写入成功但读回失败、或响应在回程丢失）：
+        // 标题可能已在服务端保存，不能当作确定失败。刷新列表对账，
+        // Esc 取消时行内标题以刷新后的服务端值为准
+        const reconciled = await loadSessions(state.searchQuery, {
+          silentFailure: true,
+        });
+        toast(
+          reconciled === true
+            ? `重命名结果未知：${error.message}（已按服务端列表刷新，请确认标题）`
+            : `重命名结果未知：${error.message}；请刷新页面确认是否已生效`,
+        );
+        // 列表未重建（刷新失败）时输入框仍是旧闭包：复位 settled，
+        // 回车重试与 Esc 取消继续可用
+        if (input.isConnected) {
+          settled = false;
+          input.focus();
+        }
+        return;
+      }
       settled = false;
       toast(`重命名失败：${error.message}`);
       input.focus();
@@ -4361,6 +4450,11 @@ async function deleteSession(sessionId) {
   // 响应返回前可能已切换用户：迟到响应不能改写新用户的会话列表 / 总数 /
   // 游标（会话按用户隔离，B 的列表与 A 的删除无关）
   const requestUserId = state.userId;
+  // 对账结论只在同一过滤口径下成立：DELETE 等待期间（默认 120s 超时，
+  // 期间 UI 可继续操作）用户改了搜索词或切换归档视图时，「当前列表里
+  // 找不到」不代表服务端已删除
+  const requestQuery = state.searchQuery;
+  const requestArchived = state.showArchived;
   state.deletingSessions.add(sessionId);
   // 只在删除的正是「正在加载的会话」时作废这次加载；删除其它会话不能
   // 把用户刚点击的会话切换静默丢弃（之后消息会写进错误的会话）
@@ -4411,14 +4505,17 @@ async function deleteSession(sessionId) {
     const reconciled = await loadSessions(state.searchQuery, {
       silentFailure: true,
     });
+    const sameView =
+      state.searchQuery === requestQuery &&
+      Boolean(state.showArchived) === Boolean(requestArchived);
     const stillListed = state.sessions.some(
       (item) => item.session_id === sessionId,
     );
-    if (reconciled === true && !stillListed) {
+    if (reconciled === true && sameView && !stillListed) {
       clearDeletedSessionView(sessionId);
       refreshStatus({ silentFailure: true }).catch(() => {});
       toast("会话已删除（响应中断，已按服务端列表确认）");
-    } else if (reconciled === true) {
+    } else if (reconciled === true && sameView) {
       toast(`删除失败：${error.message}（已刷新，会话仍在，请重试）`);
     } else {
       toast(`删除结果未知：${error.message}；请刷新页面确认会话是否仍在`);
@@ -4541,6 +4638,9 @@ async function sendMessage(text, options = {}) {
       // 上一轮回答因会话被删除而未落库：可见线程不属于接下来的新会话，
       // 从干净线程开始，避免两个服务端会话的历史混在一起
       state.retiredThreadVisible = false;
+      // 消息区被整段清空：旧会话的渲染窗口状态随之失效，
+      // 否则新会话的打印预检会拿旧窗口起点误报「只打印已显示消息」
+      state.renderedStart = null;
       els.messages.innerHTML = "";
       clearedRetiredThread = true;
     }
@@ -4978,8 +5078,9 @@ async function reconcileStoppedTurnImpl(sessionId, message, token, turnId, reaso
         });
         if (sessionLoadToken !== tokenBefore + 1) {
           // 期间用户点击了其它会话（会话加载序号被额外推进）：不能认领
-          // 那次加载的 token 把旧会话的提问写进新会话的输入框
-          return;
+          // 那次加载的 token 把旧会话的提问写进新会话的输入框；
+          // 登记必须保留，等用户回到该会话时再对账（与同函数其它分支一致）
+          return "deferred";
         }
         // openSession 自增了 sessionLoadToken：后续检查认新 token
         expectedToken = sessionLoadToken;
@@ -5034,7 +5135,7 @@ async function reconcileStoppedTurnImpl(sessionId, message, token, turnId, reaso
   // 判定期内始终拿不到有效响应（连续超时 / 服务不可达）：落库结果未知。
   // 不把提问塞回输入框——服务端 drain 可能已经落库，诱导重发会产生重复
   // 问答；期间用户可能已切换会话 / 用户，也要避免写进新的输入框
-  if (!canSync()) return shouldDefer() ? "deferred" : "done";
+  if (!canSync()) return !sameSession() || shouldDefer() ? "deferred" : "done";
   if (!sawValidResponse) {
     toast(`${reason}，暂未确认保存结果，请稍后刷新查看，避免重复发送`);
     return;
@@ -5316,7 +5417,12 @@ function storageParts(storage) {
 function updateUserCard() {
   const userId = state.userId;
   els.userLabel.textContent = userId;
-  els.userAvatar.textContent = (userId || "旅").slice(0, 1).toUpperCase();
+  // 按码点取首字符：slice 会劈开代理对（补充平面字母显示成替换字符），
+  // ß 等 toUpperCase 后还会展开成两个字母；与 clampText / exportSafeName
+  // 的 Array.from 口径一致，大小写展开后仍只保留一个字形
+  const avatarChars = Array.from(String(userId || "旅"));
+  const avatarUpper = avatarChars.length ? avatarChars[0].toUpperCase() : "";
+  els.userAvatar.textContent = Array.from(avatarUpper)[0] || "旅";
   const storage = (state.status && state.status.storage) || (state.health && state.health.storage);
   els.storageLabel.textContent = storageParts(storage).join(" · ");
 }
@@ -5550,6 +5656,36 @@ function forgetTripInLocalState(tripId) {
   }
   if (state.tripLatest && typeof state.tripLatest.delete === "function") {
     state.tripLatest.delete(id);
+  }
+}
+
+// 行程保存成功后同步本地数据源：收尾 refreshStatus 失败会按「保留旧数据」
+// 策略用旧 state.status 重绘，并把 tripLatest 覆盖回旧值（与偏好 / 删除
+// 同口径）。created 为 true 时总数 +1（去重命中的更新不算新增）
+function rememberTripInLocalState(trip, created) {
+  const id = trip && trip.trip_id ? String(trip.trip_id) : "";
+  if (!id) return;
+  const mergeRow = (item) =>
+    String(item && item.trip_id) === id ? { ...item, ...trip } : item;
+  const hasRow = (list) =>
+    list.some((item) => String(item && item.trip_id) === id);
+  if (state.status && Array.isArray(state.status.trips)) {
+    // 状态接口按记录顺序（旧→新）返回最近 5 条：新增追加在末尾
+    state.status.trips = hasRow(state.status.trips)
+      ? state.status.trips.map(mergeRow)
+      : [...state.status.trips, trip].slice(-5);
+  }
+  if (Array.isArray(state.tripsAll) && state.tripsAll.length) {
+    // 展开列表按 order=desc（新→旧）：新增插到最前
+    state.tripsAll = hasRow(state.tripsAll)
+      ? state.tripsAll.map(mergeRow)
+      : [trip, ...state.tripsAll];
+  }
+  if (state.status && created) {
+    state.status.trip_count = Number(state.status.trip_count || 0) + 1;
+  }
+  if (state.tripLatest && typeof state.tripLatest.set === "function") {
+    state.tripLatest.set(id, trip);
   }
 }
 
@@ -8820,6 +8956,9 @@ function openMemorySheet() {
       ? active
       : els.memoryBtn || null;
   els.userIdInput.value = state.userId;
+  // 程序化回填不发 input/change：上一次空提交 / 非法 ID 留下的错误标记
+  // 不能挂在已恢复为当前合法 ID 的字段上（与 startEditKnowledge 同款）
+  clearFieldError(els.userIdInput);
   els.memorySheet.hidden = false;
   els.closeMemory.focus();
   refreshStatus();
@@ -9298,7 +9437,9 @@ function bindEvents() {
   const warnPartialPrint = () => {
     if (
       state.partialHistory ||
-      (state.renderedStart && state.renderedStart.start > 0)
+      (state.renderedStart &&
+        state.renderedStart.sessionId === state.sessionId &&
+        state.renderedStart.start > 0)
     ) {
       // 面板 DOM 只渲染已显示的窗口：打印 / 导出 PDF 会静默截断更早
       // 或更新的历史（partialHistory 覆盖会话末尾未渲染的搜索命中窗口）
@@ -9403,9 +9544,16 @@ function bindEvents() {
           }
           return;
         }
+        // 清理成功 / 结果未知都会 resetTripForm 退出编辑并清空表单：
+        // 有未提交草稿时必须在确认框里明说，不能静默丢弃
+        const draftWarning = tripFormDirty()
+          ? "\n\n注意：正在编辑的行程表单有未提交内容，清理后将退出编辑并清空表单。"
+          : "";
         if (
           !window.confirm(
-            `发现 ${count} 条重复行程（同路线 + 同起止日期），将保留最早一条。继续清理？`,
+            `发现 ${count} 条重复行程（同路线 + 同起止日期），将保留最早一条。` +
+              draftWarning +
+              "继续清理？",
           )
         ) {
           toast("已取消清理重复行程");

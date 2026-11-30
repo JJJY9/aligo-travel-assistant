@@ -970,6 +970,13 @@ def test_trips_dedupe_panel_flow():
     assert applied["toasts"] == ["已清理 2 条重复行程"]
     assert applied["refreshed"] == 1, "执行成功后刷新一次数据概览"
     assert applied["button"] == {"text": "清理重复", "disabled": False}
+
+    draft = results["draft"]
+    assert "未提交内容" in draft["confirmMessage"], (
+        "清理会退出编辑并清空表单，有草稿时必须在确认框里说明",
+        draft,
+    )
+    assert draft["toasts"] == ["已清理 2 条重复行程"]
     print("✓ 行程去重面板（空 / 取消 / 执行）")
 
 
@@ -1171,6 +1178,8 @@ def test_reconcile_confirms_after_open_session():
     interleaved = data["interleaved"]
     assert interleaved["input"] == "", interleaved
     assert interleaved["toasts"] == [], interleaved
+    # 登记必须保留：token 被额外推进时返回 deferred，不能清掉待恢复提问
+    assert interleaved["pending"] == 1, interleaved
     print("✓ 停止对账按最终确认结果判定是否保存")
 
 
@@ -1574,6 +1583,9 @@ def test_webapp_round_interaction_fixes():
     timeout = results["regenerateTimeout"]
     assert timeout["disabled"] is False
     assert any("结果未知" in item for item in timeout["toasts"]), timeout
+    # 结果未知后再点一次：必须复用同一回退令牌，服务端才能回放首次删除
+    assert timeout["firstRollbackId"], timeout
+    assert timeout["secondRollbackId"] == timeout["firstRollbackId"], timeout
 
     pref = results["preference"]
     assert pref["latest"] == ["汉庭", "如家"], "保存成功后必须写回合并基线"
@@ -1766,7 +1778,71 @@ def test_trip_edit_partial_payload_and_cross_row_draft():
     cross = data["crossRow"]
     assert cross["confirmCalls"] == 0, "未改动的跨行切换不应弹未提交确认"
     assert cross["dest"] == "成都", cross
+
+    # 保存成功后同步本地数据源：收尾静默刷新失败时列表也回显新值
+    edited = data["localSyncEdit"]
+    assert edited["purposes"] == ["客户会议"], edited
+    assert edited["latest"] == "客户会议", edited
+    assert edited["count"] == 1, "编辑不增加总数"
+    created = data["localSyncCreate"]
+    assert created["ids"] == ["trip_9"], created
+    assert created["count"] == 1, created
+    assert created["latest"] == "杭州", created
     print("✓ 行程编辑只提交改动字段，跨行未改动不弹确认")
+
+
+def test_follow_ups_attach_to_real_last_answer():
+    """追问建议只挂在会话真正最后一条回答下：窗口补全覆盖后再挂。"""
+    data = _run_harness("followUpsWindow")
+    windowed = data["windowed"]
+    assert windowed["initial"] == [], (
+        "搜索命中窗口不能把建议挂在窗口中段的旧回答上",
+        windowed,
+    )
+    assert windowed["mid"] == [], windowed
+    assert [item["text"] for item in windowed["end"]] == ["回答 599"], windowed
+    assert windowed["partial"] is False, windowed
+    assert data["tailUser"] == [], "会话以未回答的提问结尾时不挂建议"
+    assert [item["text"] for item in data["tailAssistant"]] == ["回答 1"], data
+    print("✓ 追问建议挂在会话最后一条回答下")
+
+
+def test_rename_unknown_outcome_not_reported_as_failure():
+    """重命名超时 / 5xx：提示结果未知并刷新对账，输入框仍可重试。"""
+    data = _run_harness("renameUnknownOutcome")
+    after = data["afterUnknown"]
+    assert after["loads"] == 1, after
+    assert any("重命名结果未知" in item for item in after["toasts"]), after
+    assert not any(item.startswith("重命名失败") for item in after["toasts"]), after
+    assert data["retried"] is True, data
+    print("✓ 重命名结果未知不谎报失败，可重试")
+
+
+def test_avatar_uses_codepoint_first_character():
+    """头像首字符按码点取：不劈代理对，ß 不展开成两个字母。"""
+    data = _run_harness("avatarCodepoint")
+    assert data["astral"] == "\U0001d400", data
+    assert data["sharpS"] == "S", data
+    assert data["cjk"] == "张", data
+    assert data["empty"] == "旅", data
+    print("✓ 头像首字符按码点截取")
+
+
+def test_new_session_clears_rendered_window_start():
+    """新建对话清掉上一会话的渲染窗口起点，避免 Ctrl+P 误报。"""
+    data = _run_harness("renderedStartReset")
+    assert data["renderedStart"] is None, data
+    assert data["partial"] is False, data
+    assert data["sessionId"] is None, data
+    print("✓ 新建对话清理渲染窗口起点")
+
+
+def test_memory_sheet_clears_user_field_error():
+    """重新打开记忆面板回填合法 ID 时清掉上一篇错误标记。"""
+    data = _run_harness("userFieldErrorReset")
+    assert data["cleared"] is True, data
+    assert data["value"] == "web_user", data
+    print("✓ 记忆面板回填用户 ID 时清理错误标记")
 
 
 def test_trip_dedupe_result_respects_request_user():
@@ -1845,6 +1921,13 @@ def test_delete_session_unknown_outcome_reconciles():
     assert conflict["list_requests"] == 0, "409 是确定失败，不应额外对账"
     assert any(item.startswith("删除失败") for item in conflict["toasts"]), conflict
     assert conflict["sessions"] == ["A", "B"], conflict
+    # 对账时过滤口径已被用户改动：列表里找不到不代表已删除
+    changed_view = data["viewChanged"]
+    assert changed_view["sessionId"] == "A", changed_view
+    assert changed_view["welcome"] == 0, changed_view
+    assert any("删除结果未知" in item for item in changed_view["toasts"]), (
+        changed_view
+    )
     print("✓ 删除会话结果未知时对账")
 
 
@@ -2189,6 +2272,15 @@ def test_session_toggle_unknown_outcome_reconciles():
     archive = data["archiveApplied"]
     assert "会话已归档（响应中断，已按服务端确认）" in archive["toasts"][-1], archive
     assert archive["refreshes"] == 1, archive
+    # PUT 成功但收尾静默刷新失败：本地列表必须先同步，不能与提示矛盾
+    pin_local = data["pinRefreshFailed"]
+    assert pin_local["sessions"][0] == {"id": "A", "pinned": True}, pin_local
+    assert pin_local["loads"] == 1, pin_local
+    archive_local = data["archiveRefreshFailed"]
+    assert [item["id"] for item in archive_local["sessions"]] == ["B"], archive_local
+    assert archive_local["total"] == 1, archive_local
+    assert archive_local["offset"] == 1, archive_local
+    assert archive_local["archivedCount"] == 1, archive_local
     print("✓ 置顶/归档响应中断按服务端对账")
 
 
@@ -2464,4 +2556,9 @@ if __name__ == "__main__":
     test_session_refresh_skipped_while_search_loading()
     test_session_keep_cleared_failure_shows_empty_state()
     test_archive_refresh_keeps_expanded_window()
+    test_follow_ups_attach_to_real_last_answer()
+    test_rename_unknown_outcome_not_reported_as_failure()
+    test_avatar_uses_codepoint_first_character()
+    test_new_session_clears_rendered_window_start()
+    test_memory_sheet_clears_user_field_error()
     print("\n全部通过")

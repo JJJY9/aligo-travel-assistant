@@ -264,6 +264,7 @@ function buildEnv(source) {
     globalThis.__origRefreshEditButtons = refreshEditButtons;
     globalThis.__origMarkActiveHistory = markActiveHistory;
     globalThis.__origGetJSON = getJSON;
+    globalThis.__origNewSession = newSession;
     getJSON = (...args) =>
       new Promise((resolve, reject) => {
         __requests.push({ args, resolve, reject });
@@ -1137,7 +1138,7 @@ function scenarioTripsExport(source) {
 }
 
 async function scenarioTripsDedupe(source) {
-  const runScenario = async (preview, confirmResult, applyResult) => {
+  const runScenario = async (preview, confirmResult, applyResult, draft = false) => {
     const env = buildEnv(source);
     const run = (code) => runIn(env, code);
     run(`
@@ -1161,6 +1162,8 @@ async function scenarioTripsDedupe(source) {
         return Promise.resolve(data);
       };
       state.userId = "u-dedupe";
+      els.tripForm.hidden = ${draft ? "false" : "true"};
+      els.tripOrigin.value = ${draft ? JSON.stringify("北京") : '""'};
       bindEvents();
     `);
     run("els.tripsDedupe.click();");
@@ -1201,6 +1204,7 @@ async function scenarioTripsDedupe(source) {
     ),
     cancel: await runScenario({ would_remove: 2 }, "false", { removed: 2 }),
     applied: await runScenario({ would_remove: 2 }, "true", { removed: 2 }),
+    draft: await runScenario({ would_remove: 2 }, "true", { removed: 2 }, true),
   };
 }
 
@@ -1477,9 +1481,9 @@ async function scenarioReconcile(source) {
   const lastPollFailed = await runLastPollFailed();
 
   // 对账期间用户点击了另一个会话：openSession 自增 token 后又被用户点击
-  // 推进一次，不能认领该 token 把旧提问写进新会话的输入框
+  // 推进一次，不能认领该 token 把旧提问写进新会话的输入框；登记必须保留
   run(
-    '__toasts.length = 0; globalThis.__openCalls = 0; els.input.value = ""; sessionLoadToken = 5; globalThis.__extra = 1;'
+    '__toasts.length = 0; globalThis.__openCalls = 0; els.input.value = ""; sessionLoadToken = 5; globalThis.__extra = 1; state.pendingStoppedTurns = []; rememberStoppedTurn("s1", "你好", "turn-1", "已停止");'
   );
   const interleavedPromise = run('reconcileStoppedTurn("s1", "你好", 5, "turn-1")');
   for (let i = 0; i < 10; i += 1) {
@@ -1494,6 +1498,7 @@ async function scenarioReconcile(source) {
     input: run("els.input.value"),
     toasts: run("__toasts.slice()"),
     open_calls: run("__openCalls"),
+    pending: run("state.pendingStoppedTurns.length"),
   };
 
   return {
@@ -5147,7 +5152,59 @@ async function scenarioTripEditPartial(source) {
     dest: els.tripDestination.value,
   })`);
 
-  return { partial, noop, crossRow };
+  // 保存成功后同步本地数据源：收尾静默刷新失败时列表回显新值，
+  // tripLatest 不被旧快照覆盖（与偏好 / 删除同口径）
+  run(`
+    __toasts = [];
+    resetTripForm();
+    els.tripOrigin.value = ""; els.tripDestination.value = "";
+    els.tripStart.value = ""; els.tripEnd.value = ""; els.tripPurpose.value = "";
+    state.status = {
+      preferences: {},
+      trips: [{ trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01", end_date: "2026-12-03", purpose: "出差" }],
+      trip_count: 1,
+      statistics: {}, storage: {}, usage: {},
+    };
+    state.tripsAll = [];
+    state.tripLatest.clear();
+    refreshStatus = async () => {};
+    startEditTrip({ trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01", end_date: "2026-12-03", purpose: "出差" });
+    els.tripPurpose.value = "客户会议";
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  const localSyncEdit = run(`({
+    purposes: state.status.trips.map((item) => item.purpose),
+    latest: state.tripLatest.get("trip_1") && state.tripLatest.get("trip_1").purpose,
+    count: state.status.trip_count,
+  })`);
+
+  run(`
+    resetTripForm();
+    els.tripOrigin.value = ""; els.tripDestination.value = "";
+    els.tripStart.value = ""; els.tripEnd.value = ""; els.tripPurpose.value = "";
+    state.status.trips = [];
+    state.status.trip_count = 0;
+    state.tripLatest.clear();
+    els.tripOrigin.value = "杭州";
+    els.tripDestination.value = "成都";
+    els.tripStart.value = "2026-12-10";
+    els.tripEnd.value = "";
+    els.tripPurpose.value = "培训";
+    getJSON = async (url, options) => {
+      const body = JSON.parse(options.body || "{}");
+      __puts.push({ url, body });
+      return { trip_id: "trip_9", created: true, conflicts: [] };
+    };
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  const localSyncCreate = run(`({
+    ids: state.status.trips.map((item) => item.trip_id),
+    count: state.status.trip_count,
+    latest: state.tripLatest.get("trip_9") && state.tripLatest.get("trip_9").origin,
+    toasts: __toasts.slice(),
+  })`);
+
+  return { partial, noop, crossRow, localSyncEdit, localSyncCreate };
 }
 
 async function scenarioPanelRound(source) {
@@ -5483,8 +5540,10 @@ async function scenarioWebappRound(source) {
     };
     globalThis.__chipRemoved = 0;
     globalThis.__sent = 0;
+    globalThis.__deleteCalls = [];
     sendMessage = async () => { __sent += 1; };
-    deleteLastTurn = () => new Promise((resolve, reject) => {
+    deleteLastTurn = (text, turnId, rollbackId) => new Promise((resolve, reject) => {
+      __deleteCalls.push({ text, turnId, rollbackId });
       globalThis.__pendingDelete = { resolve, reject };
     });
     state.sessionId = "s1";
@@ -5527,11 +5586,22 @@ async function scenarioWebappRound(source) {
   await tick();
   run('__pendingDelete.reject(new Error("timeout"));');
   await promise;
-  results.regenerateTimeout = run(`({
+  const timeoutState = run(`({
     disabled: __chip.disabled,
     label: __chip.label.textContent,
     toasts: __toasts.slice(),
   })`);
+  const firstRollbackId = run("__deleteCalls[0].rollbackId");
+  // 结果未知后再点一次：实时节点必须复用同一回退令牌，服务端才能回放
+  promise = run('regenerate(__chip, "问题")');
+  await tick();
+  const secondRollbackId = run("__deleteCalls[1] && __deleteCalls[1].rollbackId");
+  run("__pendingDelete.resolve(true);");
+  await promise;
+  results.regenerateTimeout = Object.assign({}, timeoutState, {
+    firstRollbackId,
+    secondRollbackId,
+  });
 
   // 5) 列表型偏好保存成功后写回合并基线与状态缓存（刷新失败也不覆盖）
   results.preference = await run(`
@@ -6202,7 +6272,7 @@ async function scenarioDeleteSessionLateResponse(source) {
 
 async function scenarioSessionDeleteUnknown(source) {
   // 删除响应中断（超时 / 5xx）：服务端可能已删除，必须按服务端列表对账
-  const runCase = async (status) => {
+  const runCase = async (status, changeView = false) => {
     const env = buildEnv(source);
     const run = (code) => runIn(env, code);
     run(`
@@ -6210,6 +6280,7 @@ async function scenarioSessionDeleteUnknown(source) {
       confirm = () => true;
       refreshStatus = async () => {};
       loadSessions = async () => {
+        ${changeView ? 'state.searchQuery = "新词";' : ""}
         state.sessions = [{ session_id: "B" }];
         state.sessionTotal = 1;
         state.sessionsOffset = 1;
@@ -6248,6 +6319,7 @@ async function scenarioSessionDeleteUnknown(source) {
     timeout: await runCase(0),
     serverError: await runCase(502),
     conflict: await runCase(409),
+    viewChanged: await runCase(0, true),
   };
 }
 
@@ -7386,11 +7458,51 @@ async function scenarioSessionToggleUnknown(source) {
       "({ loads: __loads, refreshes: __refreshes, toasts: __toasts.slice() })"
     );
   };
+  // PUT 成功但收尾静默刷新失败：本地列表必须先同步，不能与成功提示矛盾
+  const runCaseRefreshFailed = async (action) => {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      document.querySelector = () => null;
+      globalThis.__loads = 0;
+      globalThis.__refreshes = 0;
+      state.userId = "u1";
+      state.searchQuery = "";
+      state.showArchived = false;
+      state.sessions = [{ session_id: "A", pinned: false, archived: false }, { session_id: "B" }];
+      state.sessionTotal = 2;
+      state.sessionsOffset = 2;
+      state.archivedCount = 0;
+      loadSessions = async () => { __loads += 1; return false; };
+      refreshStatus = async () => { __refreshes += 1; };
+      renderHistory = () => {};
+    `);
+    const promise = run(
+      action === "pin" ? "togglePin(state.sessions[0])" : "toggleArchive(state.sessions[0])"
+    );
+    const request = await waitRequest(env);
+    request.resolve({});
+    await promise;
+    return run(`({
+      loads: __loads,
+      refreshes: __refreshes,
+      sessions: state.sessions.map((item) => ({
+        id: item.session_id,
+        pinned: !!item.pinned,
+      })),
+      total: state.sessionTotal,
+      offset: state.sessionsOffset,
+      archivedCount: state.archivedCount,
+      toasts: __toasts.slice(),
+    })`);
+  };
   return {
     pinApplied: await runCase("pin", 0, true),
     pinFailed: await runCase("pin", 502, false),
     pinRejected: await runCase("pin", 429, false),
     archiveApplied: await runCase("archive", 0, true),
+    pinRefreshFailed: await runCaseRefreshFailed("pin"),
+    archiveRefreshFailed: await runCaseRefreshFailed("archive"),
   };
 }
 
@@ -7964,6 +8076,247 @@ async function scenarioArchiveRefreshWindow(source) {
   };
 }
 
+async function scenarioFollowUpsWindow(source) {
+  // 追问建议必须挂在会话真正最后一条回答下：搜索命中窗口（partialHistory）
+  // 不挂、补到末尾后补挂；会话以未回答的用户提问结尾时不挂
+  const buildEnvForMessages = (messages, options) => {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.userId = "u1";
+      state.busy = false;
+      state.sessions = [];
+      state.sessionTotal = 1;
+      globalThis.__follow = [];
+      els.messages = {
+        children: [],
+        set innerHTML(value) { if (value === "") this.children.length = 0; },
+        get innerHTML() { return ""; },
+        get firstChild() { return this.children[0] || null; },
+        appendChild(node) { this.children.push(node); return node; },
+        insertBefore(node, ref) {
+          const index = ref ? this.children.indexOf(ref) : -1;
+          if (index >= 0) this.children.splice(index, 0, node);
+          else this.children.push(node);
+          return node;
+        },
+        querySelectorAll() { return this.children.filter((n) => n.__msg); },
+        querySelector() { return null; },
+      };
+      renderUserNode = (text) => ({ __msg: true, role: "user", text });
+      renderAssistantNode = (text) => ({ __msg: true, role: "assistant", text });
+      addFollowUps = (node, agents) => {
+        __follow.push({ text: node && node.text, agents: agents.length });
+      };
+      const originalCreate = document.createElement.bind(document);
+      document.createElement = (tag) => {
+        const node = originalCreate(tag);
+        node.remove = () => {
+          const index = els.messages.children.indexOf(node);
+          if (index >= 0) els.messages.children.splice(index, 1);
+        };
+        return node;
+      };
+      closeMobileSidebar = () => {};
+      loadSessions = async () => {};
+      refreshStatus = () => {};
+      trimRegenButtons = () => {};
+      refreshEditButtons = () => {};
+    `);
+    const promise = run(`openSession("s1", ${JSON.stringify(options)})`);
+    return { env, run, promise };
+  };
+  const clickLater = (run) =>
+    run(`(() => {
+      const button = els.messages.children.find(
+        (n) => n.className === "earlier-more" && n.textContent.startsWith("显示更新消息"),
+      );
+      if (button) button.click();
+    })()`);
+
+  const longMessages = [];
+  for (let i = 0; i < 600; i += 1) {
+    if (i % 2 === 0) longMessages.push({ role: "user", content: "问题 " + i });
+    else {
+      longMessages.push({
+        role: "assistant",
+        content: "回答 " + i,
+        meta: { client_turn_id: "turn-" + i, agents: [{ name: "itinerary_planning" }] },
+      });
+    }
+  }
+  const windowed = buildEnvForMessages(longMessages, { matchIndex: 10 });
+  (await waitRequest(windowed.env)).resolve({ messages: longMessages });
+  await windowed.promise;
+  const initialFollow = windowed.run("__follow.slice()");
+  clickLater(windowed.run);
+  const midFollow = windowed.run("__follow.slice()");
+  clickLater(windowed.run);
+  const endFollow = windowed.run("__follow.slice()");
+  const windowedResult = {
+    initial: initialFollow,
+    mid: midFollow,
+    end: endFollow,
+    partial: windowed.run("state.partialHistory"),
+  };
+
+  const tailUserMessages = [
+    { role: "user", content: "问题 0" },
+    {
+      role: "assistant",
+      content: "回答 1",
+      meta: { client_turn_id: "turn-1", agents: [{ name: "itinerary_planning" }] },
+    },
+    { role: "user", content: "未被回答的问题" },
+  ];
+  const tailUser = buildEnvForMessages(tailUserMessages, {});
+  (await waitRequest(tailUser.env)).resolve({ messages: tailUserMessages });
+  await tailUser.promise;
+  const tailUserResult = tailUser.run("__follow.slice()");
+
+  const tailAssistantMessages = [
+    { role: "user", content: "问题 0" },
+    {
+      role: "assistant",
+      content: "回答 1",
+      meta: { client_turn_id: "turn-1", agents: [{ name: "itinerary_planning" }] },
+    },
+  ];
+  const tailAssistant = buildEnvForMessages(tailAssistantMessages, {});
+  (await waitRequest(tailAssistant.env)).resolve({
+    messages: tailAssistantMessages,
+  });
+  await tailAssistant.promise;
+  const tailAssistantResult = tailAssistant.run("__follow.slice()");
+
+  return {
+    windowed: windowedResult,
+    tailUser: tailUserResult,
+    tailAssistant: tailAssistantResult,
+  };
+}
+
+async function scenarioRenameUnknownOutcome(source) {
+  // 重命名超时 / 5xx：标题可能已在服务端保存，提示「结果未知」并刷新对账
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.userId = "u1";
+    state.searchQuery = "";
+    globalThis.__loads = 0;
+    loadSessions = async () => { __loads += 1; return false; };
+    globalThis.__created = [];
+    const origCreate = document.createElement.bind(document);
+    document.createElement = (tag) => {
+      const node = origCreate(tag);
+      __created.push(node);
+      return node;
+    };
+    globalThis.__titleEl = { replaceWith() {}, isConnected: true, focus() {} };
+    globalThis.__item = {
+      querySelector(selector) {
+        return selector === ".hi-title" ? __titleEl : null;
+      },
+      isConnected: true,
+      focus() {},
+    };
+  `);
+  run('startRenameSession(__item, { session_id: "s1", title: "旧标题" })');
+  run('__created[__created.length - 1].value = "新标题";');
+  run(
+    '__created[__created.length - 1].dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });'
+  );
+  const first = await waitRequest(env);
+  first.reject(
+    Object.assign(new Error("请求失败（HTTP 502）"), { status: 502 })
+  );
+  await tick();
+  await tick();
+  const afterUnknown = run(`({
+    loads: __loads,
+    toasts: __toasts.slice(),
+  })`);
+  // 结果未知后输入框仍可用：回车重试会再发一次 PUT
+  run(
+    '__created[__created.length - 1].dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });'
+  );
+  const retry = await waitRequest(env);
+  const retryBody = (retry.args[1] && JSON.parse(retry.args[1].body)) || null;
+  retry.resolve({ title: "新标题" });
+  await tick();
+  return {
+    afterUnknown,
+    retried: retryBody !== null,
+    retryBody,
+  };
+}
+
+function scenarioAvatarCodepoint(source) {
+  // 头像首字符按码点截取：补充平面字母不劈代理对，ß 不展开成两个字母
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  return run(`(() => {
+    state.status = { storage: {} };
+    state.health = { storage: {} };
+    const out = {};
+    const cases = [
+      ["astral", String.fromCodePoint(0x1d400) + "lpha"],
+      ["sharpS", String.fromCharCode(223) + "eta"],
+      ["cjk", "张三"],
+      ["empty", ""],
+    ];
+    for (const pair of cases) {
+      state.userId = pair[1];
+      updateUserCard();
+      out[pair[0]] = els.userAvatar.textContent;
+    }
+    return out;
+  })()`);
+}
+
+function scenarioRenderedStartReset(source) {
+  // 新建对话必须清掉上一会话的渲染窗口起点（否则 Ctrl+P 误报只打印窗口）
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.userId = "u1";
+    state.sessionId = "s1";
+    state.partialHistory = false;
+    state.renderedStart = { sessionId: "s1", start: 150, end: 350 };
+    state.retiredThreadVisible = false;
+    state.busy = false;
+    document.querySelector = () => null;
+    newSession = __origNewSession;
+  `);
+  run("newSession()");
+  return run(`({
+    renderedStart: state.renderedStart,
+    partial: state.partialHistory,
+    sessionId: state.sessionId,
+    welcome: __showWelcome,
+  })`);
+}
+
+function scenarioUserFieldErrorReset(source) {
+  // 重新打开记忆面板：程序化回填合法 ID 时清掉上一次校验失败的错误标记
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  return run(`(() => {
+    state.userId = "web_user";
+    globalThis.__cleared = 0;
+    const originalClear = clearFieldError;
+    clearFieldError = (input) => { __cleared += 1; return originalClear(input); };
+    els.userIdInput.value = "bad id!";
+    markFieldError(els.userIdInput, "请输入用户 ID（留空不会切换账号）");
+    openMemorySheet();
+    return {
+      cleared: __cleared >= 1,
+      value: els.userIdInput.value,
+      focusClose: true,
+    };
+  })()`);
+}
+
 async function main() {
   let source = fs.readFileSync(appPath, "utf8");
   const stripped = source.replace(/\ninit\(\);\s*$/, "\n// init() disabled by harness\n");
@@ -8196,6 +8549,16 @@ async function main() {
     payload = await scenarioSessionRefreshGuard(source);
   } else if (scenario === "sessionKeepCleared") {
     payload = await scenarioSessionKeepCleared(source);
+  } else if (scenario === "followUpsWindow") {
+    payload = await scenarioFollowUpsWindow(source);
+  } else if (scenario === "renameUnknownOutcome") {
+    payload = await scenarioRenameUnknownOutcome(source);
+  } else if (scenario === "avatarCodepoint") {
+    payload = scenarioAvatarCodepoint(source);
+  } else if (scenario === "renderedStartReset") {
+    payload = scenarioRenderedStartReset(source);
+  } else if (scenario === "userFieldErrorReset") {
+    payload = scenarioUserFieldErrorReset(source);
   } else if (scenario === "archiveRefreshWindow") {
     payload = await scenarioArchiveRefreshWindow(source);
   } else {
