@@ -123,6 +123,27 @@ def test_model_problem_precheck_before_empty_and_agent(monkeypatch):
     print("✓ eval 模型缺失先于空集合与 Agent 构造")
 
 
+def test_model_problem_precheck_before_collection_missing(monkeypatch):
+    """集合缺失 + 显式模型路径缺失：先报模型原因，初始化指引才不会必然失败。"""
+    from utils import embedding_model
+
+    monkeypatch.setattr(
+        knowledge_stats, "knowledge_status", lambda: _status(False, "集合不存在")
+    )
+    monkeypatch.setattr(
+        embedding_model,
+        "configured_embedding_problem",
+        lambda: "配置的本地嵌入模型路径不存在：/missing/model",
+    )
+    code, out = _run(monkeypatch)
+    assert code == 1
+    assert "路径不存在" in out and "集合不存在" not in out, out
+    code, out = _run(monkeypatch, as_json=True)
+    payload = json.loads(out)
+    assert code == 1 and payload["model_unavailable"] is True
+    print("✓ eval 模型缺失先于「集合不存在」的初始化指引")
+
+
 def test_failure_when_agent_import_breaks(monkeypatch):
     """agents.rag_knowledge_agent 导入失败（依赖装坏）→ 友好失败而非 traceback。"""
     import sys as _sys
@@ -413,7 +434,26 @@ def test_json_output(monkeypatch):
     payload = json.loads(out)
     assert code == 1
     assert payload["ok"] is False and "Fail" in payload["reason"]
+    # 统一失败字段：脚本按 .error 取原因，不必区分是哪个分支
+    assert "Fail" in payload["error"]
     print("✓ eval --json 四种状态与退出码")
+
+
+def test_threshold_display_does_not_contradict_itself(monkeypatch):
+    """取整后得分与阈值相同（76.7% / 0.77）时不能输出「低于阈值 >= 77%」。"""
+    monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status(True))
+    monkeypatch.setattr(
+        rag_knowledge_agent, "RAGKnowledgeAgent", lambda **kw: _FakeAgent()
+    )
+    monkeypatch.setattr(
+        rag_eval, "evaluate_retrieval", lambda search, **kwargs: _fake_result(0.7667)
+    )
+    code, out = _run(monkeypatch, min_hit5=0.77)
+    assert code == 1
+    assert "hit@5 77%" in out
+    assert "76.7%" in out and "阈值 0.77" in out, out
+    assert "低于阈值 hit@5 >= 77%" not in out
+    print("✓ eval 阈值显示撞车时升精度")
 
 
 if __name__ == "__main__":
@@ -429,13 +469,14 @@ if __name__ == "__main__":
         test_collection_missing_is_failure,
         test_failure_on_infra_error,
         test_failure_when_agent_init_raises,
-
         test_model_problem_precheck_before_empty_and_agent,
+        test_model_problem_precheck_before_collection_missing,
         test_failure_when_agent_import_breaks,
         test_error_detail_is_redacted,
         test_failure_when_search_backend_raises,
         test_pass_and_fail_thresholds,
         test_min_hit5_flag_changes_threshold,
+        test_threshold_display_does_not_contradict_itself,
         test_eval_dispatch_passes_threshold,
         test_hint_when_all_miss,
         test_text_mode_shows_rag_eval_warning,

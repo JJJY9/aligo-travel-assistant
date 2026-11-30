@@ -6435,9 +6435,15 @@ def create_app(model: Any = None) -> FastAPI:
                 check_configured_dim=True,
             )
             if not status.get("available"):
+                reason = str(status.get("reason", "未知原因"))
+                # 导入持写锁时的忙态是瞬时的：与搜索 / 评测途中同一忙态
+                # （_knowledge_unavailable）口径一致，附 Retry-After；
+                # 空集合 / 维度不一致等永久 503 保持无头
+                busy = "正在写入" in reason or "导入进行中" in reason
                 raise HTTPException(
                     status_code=503,
-                    detail=f"知识库不可用：{status.get('reason', '未知原因')}",
+                    detail=f"知识库不可用：{reason}",
+                    headers={"Retry-After": "5"} if busy else None,
                 )
             if int(status.get("documents") or 0) <= 0:
                 # 空集合跑 30 题必然 0%：白加载嵌入模型还会给出误导性的
@@ -6483,7 +6489,11 @@ def create_app(model: Any = None) -> FastAPI:
                 # 全部评测问题逐个检索，首次会加载嵌入模型；接口为 sync，
                 # FastAPI 在线程池执行
                 from config import RAG_CONFIG
+                # 评测与知识写入不互斥（写端点不碰评测锁）：记录写入版本，
+                # 中途发生新增 / 编辑 / 删除 / 导入时结果会混合新旧内容
+                from utils.hybrid_retrieval import bm25_cache_epoch
 
+                epoch_before = bm25_cache_epoch()
                 result = evaluate_retrieval(
                     lambda query, top_k: agent.search_knowledge(
                         query, top_k=top_k, strict=True
@@ -6508,23 +6518,30 @@ def create_app(model: Any = None) -> FastAPI:
                 lock_lost = bool(getattr(state.eval_lock, "lost", False))
                 lock_degraded = bool(getattr(state.eval_lock, "degraded", False))
                 lock_expected = bool(STORAGE_CONFIG.get("redis_url"))
-                if (
-                    lock_lost or (lock_degraded and lock_expected)
-                ) and isinstance(result, dict):
-                    logger.warning(
-                        "检索评测期间共享锁不可用（lost=%s, degraded=%s），"
-                        "结果可能受并发评测影响",
-                        lock_lost,
-                        lock_degraded,
-                    )
-                    prev_warning = str(result.get("warning") or "").strip()
-                    result["warning"] = "；".join(
-                        part
-                        for part in (
-                            prev_warning,
-                            "评测期间共享锁不可用（可能存在并发评测），结果仅供参考",
+                kb_changed = bm25_cache_epoch() != epoch_before
+                lock_warning = lock_lost or (lock_degraded and lock_expected)
+                if (lock_warning or kb_changed) and isinstance(result, dict):
+                    warning_parts = [str(result.get("warning") or "").strip()]
+                    if lock_warning:
+                        logger.warning(
+                            "检索评测期间共享锁不可用（lost=%s, degraded=%s），"
+                            "结果可能受并发评测影响",
+                            lock_lost,
+                            lock_degraded,
                         )
-                        if part
+                        warning_parts.append(
+                            "评测期间共享锁不可用（可能存在并发评测），结果仅供参考"
+                        )
+                    if kb_changed:
+                        logger.warning(
+                            "检索评测期间知识库发生写入，结果可能混合新旧内容"
+                        )
+                        warning_parts.append(
+                            "评测期间知识库发生了写入（新增/编辑/删除/导入），"
+                            "结果可能混合新旧内容，仅供参考"
+                        )
+                    result["warning"] = "；".join(
+                        part for part in warning_parts if part
                     )
                 return result
             except Exception as exc:  # noqa: BLE001 - 检索失败统一提示

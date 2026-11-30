@@ -107,6 +107,21 @@ def test_judge_invalid_scores_are_unscored_not_crash():
     )
     assert result["judge_score"] is None
     assert "Judge 调用失败" in " ".join(result["reasons"])
+
+    # 0–100 分制的越界分数不能按 ≥0.6 静默判通过，也不能污染 judge_mean
+    def _out_of_range_judge(case, answer):
+        return 85
+
+    result = evaluate_case(
+        case,
+        {"intents": ["itinerary_planning"], "answer": "ok"},
+        judge=_out_of_range_judge,
+    )
+    assert result["judge_score"] is None
+    assert "Judge 调用失败" in " ".join(result["reasons"])
+    summary = run_eval([case], lambda c: {"intents": ["itinerary_planning"]}, judge=_out_of_range_judge)
+    assert summary["passed"] == 1
+    assert summary["judge_mean"] is None
     print("✓ 非法 Judge 分数按未评分处理")
 
 
@@ -182,8 +197,72 @@ def test_build_cases_covers_all_categories():
             assert case["expected_intents"], case
         assert isinstance(case["required_keywords"], list)
         assert isinstance(case["forbidden_keywords"], list)
+        # 唯一化后缀只用于标识，自然问句另存 base_query
+        assert "（第" not in case["base_query"]
+        assert case["base_query"] in case["query"]
     assert build_cases(count=500) == cases, "同参数生成必须确定性一致"
     print("✓ 500 条分层用例：全部类别、唯一 id / query、确定性")
+
+
+def test_policy_rag_keywords_follow_template_wording():
+    """「报销…上限」用例必须要求「上限」：模板参数漏传时恒为「标准」。"""
+    policy = [c for c in build_cases(500) if c["category"] == "policy_rag"]
+    assert policy
+    upper = [c for c in policy if "上限" in c["query"]]
+    assert upper, "默认题库应含「上限」措辞的 policy_rag 用例"
+    for case in policy:
+        expected = ["上限"] if "上限" in case["query"] else ["标准"]
+        assert case["required_keywords"] == expected, case
+    answer = {"intents": ["rag_knowledge"], "answer": "餐饮报销上限为每人100元"}
+    upper_case = dict(upper[0], required_keywords=upper[0]["required_keywords"])
+    assert evaluate_case(upper_case, answer)["passed"] is True, upper_case
+    print("✓ policy_rag 关键词随模板措辞（上限 / 标准）")
+
+
+def test_build_cases_avoid_same_origin_and_destination():
+    """出发地 / 目的地的槽位独立抽样：同城出行不是有效评测问题。"""
+    for case in build_cases(500):
+        if case["category"] in {"event_collection", "multi_intent"}:
+            keywords = case["required_keywords"]
+            assert len(set(keywords)) == len(keywords), case
+    print("✓ 出行用例不出现出发地=目的地")
+
+
+def test_run_eval_falsy_prediction_is_invalid_not_pass():
+    """预测返回假值非对象（None / "" / 0 / [] / False）不能按空预测白送通过。"""
+    case = _case(
+        category="greeting",
+        expected_intents=[],
+        required_keywords=[],
+        forbidden_keywords=[],
+    )
+    for value in (None, "", 0, [], False):
+        summary = run_eval([case], lambda c, v=value: v)
+        assert summary["passed"] == 0, value
+        assert "预测返回类型非法" in " ".join(summary["failures"][0]["reasons"])
+    # 空 dict 仍是合法预测（无意图），问候用例照常通过
+    assert run_eval([case], lambda c: {})["passed"] == 1
+    print("✓ 假值预测判失败，空 dict 仍按合法空预测计分")
+
+
+def test_intent_names_are_trimmed_before_compare():
+    """意图名带首尾空白时按同一标准归一，纯空白项仍视为空集合。"""
+    padded = _case(
+        expected_intents=[" itinerary_planning "],
+        required_keywords=[],
+        forbidden_keywords=[],
+    )
+    assert evaluate_case(
+        padded, {"intents": ["itinerary_planning"], "answer": ""}
+    )["passed"] is True
+    blank = _case(
+        category="greeting",
+        expected_intents=["   "],
+        required_keywords=[],
+        forbidden_keywords=[],
+    )
+    assert evaluate_case(blank, {"intents": [], "answer": ""})["passed"] is True
+    print("✓ 意图名首尾空白归一")
 
 
 def test_build_cases_cover_every_runnable_skill():
@@ -274,12 +353,16 @@ if __name__ == "__main__":
     test_evaluate_case_reports_reasons()
     test_judge_score_and_failure()
     test_judge_invalid_scores_are_unscored_not_crash()
+    test_run_eval_falsy_prediction_is_invalid_not_pass()
+    test_intent_names_are_trimmed_before_compare()
     test_prediction_error_is_failure_even_for_empty_expectations()
     test_empty_expected_intents_still_checked()
     test_invalid_case_is_failure_not_pass()
     test_run_eval_isolates_invalid_case()
     test_run_eval_aggregates_and_handles_errors()
     test_build_cases_covers_all_categories()
+    test_policy_rag_keywords_follow_template_wording()
+    test_build_cases_avoid_same_origin_and_destination()
     test_build_cases_cover_every_runnable_skill()
     test_dump_cases_jsonl_roundtrip()
     print("\n全部通过")

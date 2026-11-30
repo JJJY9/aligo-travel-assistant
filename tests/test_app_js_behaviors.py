@@ -832,7 +832,30 @@ def test_knowledge_eval_panel_states():
     assert results["timeout_text"] == (
         "评测结果未知：服务端可能仍在评测，请稍后再试"
     ), results["timeout_text"]
+    assert results["lock_text"] == (
+        "评测仍在进行中：已有检索评测在运行，请等待当前评测完成后再试"
+    ), results["lock_text"]
     print("✓ 检索评测面板状态")
+
+
+def test_knowledge_eval_result_marked_stale_after_kb_write():
+    """知识库写入成功后，仍展示的旧评测指标必须标注已变更；查重复占用时不误标。"""
+    results = _run_harness("kbEvalStale")
+    assert "hit@5 100%" in results["eval_text"], results["eval_text"]
+    assert "知识库已变更" not in results["eval_text"]
+    assert results["after_delete"] == (
+        f"{results['eval_text']} · 知识库已变更，建议重新评测"
+    ), results["after_delete"]
+    assert results["reeval_text"] == results["eval_text"], (
+        "重新评测后应恢复展示最新指标"
+    )
+    assert results["after_add"] == (
+        f"{results['reeval_text']} · 知识库已变更，建议重新评测"
+    ), results["after_add"]
+    assert results["after_dedupe_delete"] == results["dedupe_text"], (
+        "查重复占用结果条时不能把评测失效标注写到重复检查结果上"
+    )
+    print("✓ 知识库变更后评测结果标注已失效")
 
 
 def test_session_html_export_uses_full_server_endpoint():
@@ -2485,6 +2508,7 @@ if __name__ == "__main__":
     test_history_heading_and_list_summary()
     test_startup_does_not_override_user_session_click()
     test_knowledge_eval_panel_states()
+    test_knowledge_eval_result_marked_stale_after_kb_write()
     test_panel_fixes_cursor_stale_session_and_import_batches()
     test_reconcile_confirms_after_open_session()
     test_knowledge_import_skip_summary_distinguishes_conflicts()

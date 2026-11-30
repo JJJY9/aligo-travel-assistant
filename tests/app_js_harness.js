@@ -624,6 +624,91 @@ async function scenarioEval(source) {
   env.__requests[3].reject(new Error("请求超时，请稍后重试"));
   await promise;
   results.timeout_text = run("els.kbEvalResult.textContent");
+
+  // 评测锁 429：另一标签页 / 超时重试撞锁是「仍在进行中」，不是失败
+  promise = run("runKbEval()");
+  await tick();
+  env.__requests[4].reject(
+    Object.assign(new Error("已有检索评测在运行，请稍后再试"), { status: 429 }),
+  );
+  await promise;
+  results.lock_text = run("els.kbEvalResult.textContent");
+  return results;
+}
+
+async function scenarioKbEvalStale(source) {
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const results = {};
+  const evalPayload = {
+    total: 30,
+    hit1: 0.6,
+    hit3: 0.9,
+    hit5: 1.0,
+    mrr: 0.8,
+    rows: [],
+  };
+  run(`
+    globalThis.__toasts = [];
+    toast = (message) => { __toasts.push(message); };
+    confirm = () => true;
+    state.kbDeleting = new Set();
+    state.kbItems = [5, 6];
+    state.kbTotal = 2;
+    state.kbQuery = "";
+    state.kbEditingId = null;
+    state.kbEditingMetadata = null;
+    state.kbSaving = false;
+    els.kbList = { querySelector: () => null, querySelectorAll: () => [], focus() {} };
+    refreshKnowledge = async () => {};
+    refreshKnowledgeDocuments = async () => {};
+  `);
+
+  let promise = run("runKbEval()");
+  await tick();
+  env.__requests[0].resolve(evalPayload);
+  await promise;
+  results.eval_text = run("els.kbEvalResult.textContent");
+
+  // 删除片段成功：仍展示的旧评测指标必须标注已失效
+  promise = run("removeKnowledgeDocument({id: 5, metadata: {}})");
+  await tick();
+  env.__requests[1].resolve({ id: 5, deleted: true, group: false, count: 1 });
+  await promise;
+  results.after_delete = run("els.kbEvalResult.textContent");
+
+  // 重新评测后新增片段成功：同样标注已失效
+  promise = run("runKbEval()");
+  await tick();
+  env.__requests[2].resolve(evalPayload);
+  await promise;
+  results.reeval_text = run("els.kbEvalResult.textContent");
+
+  run(`
+    els.kbContent = { value: "新的知识片段" };
+    els.kbCategory = { value: "" };
+    els.kbSubmit = { disabled: false, textContent: "" };
+    els.kbCancel = { disabled: false };
+    markFieldError = () => {};
+    resetKnowledgeForm = () => {};
+  `);
+  promise = run("addKnowledgeDocument({ preventDefault() {} })");
+  await tick();
+  env.__requests[3].resolve({ parts: 1 });
+  await promise;
+  results.after_add = run("els.kbEvalResult.textContent");
+
+  // 结果条被查重复占用时，删除不能把「已变更」标注写到重复检查结果上
+  promise = run("runKbDuplicates()");
+  await tick();
+  env.__requests[4].resolve({ groups: [], total_groups: 0, total_fragments: 0 });
+  await promise;
+  results.dedupe_text = run("els.kbEvalResult.textContent");
+  promise = run("removeKnowledgeDocument({id: 6, metadata: {}})");
+  await tick();
+  env.__requests[5].resolve({ id: 6, deleted: true, group: false, count: 1 });
+  await promise;
+  results.after_dedupe_delete = run("els.kbEvalResult.textContent");
   return results;
 }
 
@@ -8630,6 +8715,8 @@ async function main() {
     payload = await scenarioPreferenceEditConflict(source);
   } else if (scenario === "networkErrorText") {
     payload = await scenarioNetworkErrorText(source);
+  } else if (scenario === "kbEvalStale") {
+    payload = await scenarioKbEvalStale(source);
   } else if (scenario === "sessionToggleUnknown") {
     payload = await scenarioSessionToggleUnknown(source);
   } else if (scenario === "kbSaveRestoresLockedRowButtons") {

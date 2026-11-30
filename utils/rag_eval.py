@@ -15,16 +15,20 @@ from typing import Any, Callable
 
 
 def keyword_hit(keyword: str, text: str) -> bool:
-    """关键词命中判定：含数字的关键词要求两侧不再接数字。
+    """关键词命中判定：含数字的关键词要求两侧不再接数字或区间前缀。
 
     裸子串匹配会让「500元」命中「1500元」、「30天」命中「130天」、
     「90%」命中「190%」——片段里恰好出现更长的数字时评测给出假命中。
+    区间写法「50-100元」「21-30天」的端点同样不是独立数字：前一位是
+    连字符、前两位是「数字+连字符」时也不算命中。
     """
     lowered = keyword.lower()
     if not any(ch.isdigit() for ch in lowered):
         return lowered in text
     return (
-        re.search(r"(?<!\d)" + re.escape(lowered) + r"(?!\d)", text)
+        re.search(
+            r"(?<!\d)(?<!\d[-–—])" + re.escape(lowered) + r"(?!\d)", text
+        )
         is not None
     )
 
@@ -49,7 +53,7 @@ class EvalCase:
 # 覆盖全部 8 份文档（差旅标准 / 报销制度 / 预订指南 / FAQ / 紧急处理 /
 # 平台指南 / 城市贴士 / 环保倡议），由 test_rag_eval 的离线用例守护。
 EVAL_CASES: tuple[EvalCase, ...] = (
-    EvalCase("北京出差的住宿标准是多少？", ("500元", "一线城市住宿"), "01_travel_standards.txt"),
+    EvalCase("北京出差的住宿标准是多少？", ("500元/晚", "一线城市住宿"), "01_travel_standards.txt"),
     EvalCase("杭州、南京这类二线城市住宿标准呢？", ("400元", "二线城市住宿"), "01_travel_standards.txt"),
     EvalCase("出差午餐和晚餐每餐能报销多少？", ("100元", "午餐和晚餐"), "01_travel_standards.txt"),
     EvalCase("出差结束后多久内必须提交报销？", ("30个自然日", "30天"), "02_reimbursement_policy.txt"),
@@ -61,7 +65,7 @@ EVAL_CASES: tuple[EvalCase, ...] = (
     EvalCase("绿色出差有哪些建议？", ("绿色出行", "低碳"), "08_environmental_initiatives.txt"),
     EvalCase("报销审批通过后多久到账？", ("3-5个工作日", "工资卡"), "02_reimbursement_policy.txt"),
     EvalCase("出差申请需要提前几个工作日提交？", ("3个工作日",), "04_faq.txt"),
-    EvalCase("业务招待费怎么报销？", ("业务招待", "500元"), "01_travel_standards.txt"),
+    EvalCase("业务招待费怎么报销？", ("业务招待",), "01_travel_standards.txt"),
     EvalCase("签证费用可以报销吗？", ("签证费",), "02_reimbursement_policy.txt"),
     # 04 FAQ
     EvalCase("出差申请被驳回了怎么办？", ("驳回原因",), "04_faq.txt"),

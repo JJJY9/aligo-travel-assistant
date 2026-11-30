@@ -99,6 +99,62 @@ def test_build_cases_rejects_zero():
     print("✓ build_cases(0) 拒绝且不截断既有文件")
 
 
+def test_run_eval_cases_json_contract_and_overwrite_guard():
+    """--json 负载、文件已存在 / --force 出口与独立问题数。"""
+    root = tempfile.mkdtemp(prefix="chailv_eval_cases_json_")
+    try:
+        path = os.path.join(root, "cases.jsonl")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.run_eval_cases_standalone(12, 7, path, as_json=True)
+        assert code == 0, output.getvalue()
+        payload = json.loads(output.getvalue())
+        assert payload["ok"] is True and payload["count"] == 12
+        assert payload["seed"] == 7 and payload["path"] == str(Path(path))
+        assert isinstance(payload["categories"], dict)
+        # 独立问题数：去掉「（第 N 次确认）」后缀后的自然问句数量
+        assert 1 <= payload["unique_queries"] <= 12
+
+        # 已存在且未加 --force：JSON 失败对象 / 文本提示，都不截断原文件
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.run_eval_cases_standalone(3, 7, path, as_json=True)
+        assert code == 1
+        payload = json.loads(output.getvalue())
+        assert payload["ok"] is False and "文件已存在" in payload["error"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.run_eval_cases_standalone(3, 7, path)
+        assert code == 1 and "文件已存在" in output.getvalue()
+        assert len(Path(path).read_text(encoding="utf-8").splitlines()) == 12
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.run_eval_cases_standalone(3, 7, path, force=True)
+        assert code == 0 and "已写入" in output.getvalue()
+        assert len(Path(path).read_text(encoding="utf-8").splitlines()) == 3
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ eval-cases --json 契约、已存在守卫与 --force 覆盖")
+
+
+def test_eval_cases_strips_terminal_controls_from_output():
+    """--out 路径回显必须剥离终端控制 / 双向格式符（RLO 可伪装文件名）。"""
+    root = tempfile.mkdtemp(prefix="chailv_eval_cases_safe_")
+    try:
+        path = os.path.join(root, "a‮b.jsonl")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.run_eval_cases_standalone(1, 7, path)
+        assert code == 0, output.getvalue()
+        text = output.getvalue()
+        assert "‮" not in text and "\x1b" not in text, repr(text)
+        assert "已写入" in text
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ eval-cases 回显剥离控制字符")
+
+
 def test_eval_cases_dispatch(monkeypatch):
     """CLI dispatch 把参数传给生成函数。"""
     calls: dict = {}
@@ -155,6 +211,8 @@ if __name__ == "__main__":
     test_parse_eval_cases_args()
     test_run_eval_cases_writes_jsonl()
     test_run_eval_cases_write_failure_is_error()
+    test_run_eval_cases_json_contract_and_overwrite_guard()
+    test_eval_cases_strips_terminal_controls_from_output()
     test_build_cases_rejects_zero()
     mp = pytest.MonkeyPatch()
     try:
