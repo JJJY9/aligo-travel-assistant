@@ -17,7 +17,10 @@ _MODELS: dict[str, Any] = {}
 # 加载失败短时记忆：模型未下载 / 网络不可达时，每个请求都重跑一次完整的
 # 加载（含带内部重试的下载，数十秒到分钟级）会把请求线程持续钉住——
 # 冷却窗口内直接按上次的失败快速报错
-_FAILURES: dict[str, tuple[float, Exception]] = {}
+# 失败摘要只存文本：异常对象持有 traceback，会钉住构造过程中的局部变量
+# （transformers 加载失败时可能是部分权重 / 分词器状态），实例被闩死后
+# 冷却项可能保留到进程结束
+_FAILURES: dict[str, tuple[float, str]] = {}
 _LOAD_FAILURE_COOLDOWN_SEC = 30.0
 # 等待其它线程完成首次加载的上限：嵌入模型是 RAG 的必需依赖（不能像
 # 重排模型那样降级继续），所以给足正常加载时间；但无界等锁会把请求线程
@@ -255,11 +258,11 @@ def get_embedding_model(model_path: str) -> Any:
         if model is None:
             failed = _FAILURES.get(key)
             if failed is not None:
-                failed_at, error = failed
+                failed_at, error_text = failed
                 if time.monotonic() - failed_at < _LOAD_FAILURE_COOLDOWN_SEC:
                     raise RuntimeError(
-                        f"嵌入模型加载失败（{error}），请稍后重试"
-                    ) from error
+                        f"嵌入模型加载失败（{error_text}），请稍后重试"
+                    )
                 del _FAILURES[key]
             from sentence_transformers import SentenceTransformer
 
@@ -267,7 +270,7 @@ def get_embedding_model(model_path: str) -> Any:
             try:
                 model = SentenceTransformer(key)
             except Exception as exc:
-                _FAILURES[key] = (time.monotonic(), exc)
+                _FAILURES[key] = (time.monotonic(), str(exc))
                 raise
             _MODELS[key] = model
         return model

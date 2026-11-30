@@ -800,9 +800,17 @@ def test_knowledge_eval_panel_states():
     assert "共享锁不可用" in results["low_text"], "告警文案必须展示"
     assert results["low_warn"] is True, "低于基线 / 有告警时必须标黄"
 
+    assert "首次使用需加载向量模型" in results["pending"], results["pending"]
+    assert results["timeout"] == 600000, (
+        "冷进程评测可超过 120s：默认超时会让服务端仍持锁时前端先报失败"
+    )
+
     assert results["error"] == "评测失败：服务暂不可用"
     assert results["error_button"] == "检索评测"
     assert results["error_busy"] is None, "失败后 aria-busy 必须移除"
+    assert results["timeout_text"] == (
+        "评测结果未知：服务端可能仍在评测，请稍后再试"
+    ), results["timeout_text"]
     print("✓ 检索评测面板状态")
 
 
@@ -1187,12 +1195,17 @@ def test_retry_checks_turn_persisted_first():
     assert persisted["sent"] == [], persisted
     assert persisted["opened"] == 1 and persisted["removed"] == 1, persisted
     assert any("已保存" in item for item in persisted["toasts"]), persisted
-    assert persisted["timeout"] == 5000, persisted
+    assert persisted["timeout"] == 15000, persisted
 
     missing = data["missing"]
     assert missing["sent"] == ["你好"], missing
     assert missing["opened"] == 0, missing
-    assert missing["timeout"] == 5000, missing
+    assert missing["timeout"] == 15000, missing
+
+    unknown = data["unknown"]
+    assert unknown["sent"] == [], "探针失败时不能重发（可能二次落库）"
+    assert unknown["removed"] == 0, unknown
+    assert any("无法确认" in item for item in unknown["toasts"]), unknown
     print("✓ 重试前检查本轮是否已落库（避免重复问答）")
 
 

@@ -554,6 +554,8 @@ async function scenarioEval(source) {
   // 达标：hit@5 = 100%，但有 1 个未命中问题
   let promise = run("runKbEval()");
   await tick();
+  results.pending = run("els.kbEvalResult.textContent");
+  results.timeout = env.__requests[0].args[2];
   env.__requests[0].resolve({
     total: 30,
     hit1: 0.64,
@@ -594,6 +596,13 @@ async function scenarioEval(source) {
   results.error = run("els.kbEvalResult.textContent");
   results.error_button = run("els.kbEval.textContent");
   results.error_busy = run("els.kbEval.getAttribute('aria-busy')");
+
+  // 超时：结果未知（服务端可能仍在评测），不能暗示立即重试
+  promise = run("runKbEval()");
+  await tick();
+  env.__requests[3].reject(new Error("请求超时，请稍后重试"));
+  await promise;
+  results.timeout_text = run("els.kbEvalResult.textContent");
   return results;
 }
 
@@ -1599,12 +1608,16 @@ async function scenarioRetryGuard(source) {
     run(
       '(() => { const d = document.createElement("div"); d.dataset.turnId = "turn-1"; d.remove = () => { globalThis.__removed += 1; }; globalThis.__node = d; return d; })()'
     );
-  const runCase = async (messages) => {
+  const runCase = async (messages, options = {}) => {
     makeTurnNode();
     run("__toasts.length = 0; __sent = []; __opened = 0; __removed = 0;");
     const promise = run('retryFailed(__node, "你好")');
     const request = await waitRequest(env);
-    request.resolve({ messages });
+    if (options.reject) {
+      request.reject(new Error("请求超时，请稍后重试"));
+    } else {
+      request.resolve({ messages });
+    }
     await promise;
     await tick();
     return {
@@ -1620,7 +1633,8 @@ async function scenarioRetryGuard(source) {
     { role: "assistant", content: "回答", meta: { client_turn_id: "turn-1" } },
   ]);
   const missing = await runCase([{ role: "user", content: "旧提问" }]);
-  return { persisted, missing };
+  const unknown = await runCase(undefined, { reject: true });
+  return { persisted, missing, unknown };
 }
 
 async function scenarioDownloadGuards(source) {

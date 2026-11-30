@@ -8,6 +8,7 @@
 """
 import asyncio
 import json
+import types
 
 from agentscope.message import Msg
 
@@ -238,6 +239,71 @@ def test_web_search_mixed_empty_and_error_is_not_failure(monkeypatch):
     assert result["results"].get("message") == "未找到相关结果", result
     assert "error" not in result["results"]
     print("✓ 部分后端报错 + 其它后端无结果仍按「未找到」处理")
+
+
+class _FakeStatusDDGS:
+    """模拟 ddgs：非 200 时抛 No results found，但引擎记录了状态码。"""
+
+    behavior: dict = {}
+    status_by_backend: dict = {}
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._engines: dict = {}
+
+    def _get_engines(self, kind, backend):
+        engine = self._engines.get(backend)
+        if engine is None:
+            code = self.status_by_backend.get(backend, 200)
+
+            class _Client:
+                def request(self, *args, **kwargs):
+                    return types.SimpleNamespace(status_code=code)
+
+            engine = types.SimpleNamespace(http_client=_Client())
+            self._engines[backend] = engine
+        return [engine]
+
+    def text(self, query, **kwargs):
+        backend = kwargs.get("backend")
+        engine = self._get_engines("text", backend)[0]
+        engine.http_client.request("GET", "https://example.com")
+        result = self.behavior.get(backend)
+        if isinstance(result, Exception):
+            raise result
+        return result or []
+
+
+def test_web_search_non_200_no_results_is_failure(monkeypatch):
+    """ddgs 把 429/403 折叠成 No results：必须按服务故障上报而不是「未找到」。"""
+    module_globals = InformationQueryAgent._web_search.__globals__
+    monkeypatch.setitem(module_globals, "DDGS", _FakeStatusDDGS)
+    monkeypatch.setitem(module_globals, "DDGS_AVAILABLE", True)
+    _FakeStatusDDGS.status_by_backend = {"duckduckgo": 429, "auto": 429}
+    _FakeStatusDDGS.behavior = {
+        "duckduckgo": Exception("No results found."),
+        "auto": Exception("No results found."),
+    }
+    result = asyncio.run(_query_agent()._web_search("上海迪士尼门票价格"))
+    error = result["results"].get("error", "")
+    assert "搜索失败" in error, result
+    assert "429" in error, result
+    print("✓ 非 200 的「无结果」按搜索故障上报")
+
+
+def test_web_search_200_empty_is_still_not_found(monkeypatch):
+    """真实 200 的空结果保持「未找到」语义。"""
+    module_globals = InformationQueryAgent._web_search.__globals__
+    monkeypatch.setitem(module_globals, "DDGS", _FakeStatusDDGS)
+    monkeypatch.setitem(module_globals, "DDGS_AVAILABLE", True)
+    _FakeStatusDDGS.status_by_backend = {"duckduckgo": 200, "auto": 200}
+    _FakeStatusDDGS.behavior = {
+        "duckduckgo": Exception("No results found."),
+        "auto": Exception("No results found."),
+    }
+    result = asyncio.run(_query_agent()._web_search("冷门查询"))
+    assert result["results"].get("message") == "未找到相关结果", result
+    assert "error" not in result["results"]
+    print("✓ 200 空结果仍按「未找到」处理")
 
 
 def test_web_search_continues_when_results_all_filtered(monkeypatch):

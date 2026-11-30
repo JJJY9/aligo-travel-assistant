@@ -313,7 +313,7 @@ def _forecast():
 def test_fetch_weather_and_cache(monkeypatch):
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         calls.append(url)
         return _Response(_geo() if "geocoding" in url else _forecast())
 
@@ -336,7 +336,7 @@ def test_fetch_weather_and_cache(monkeypatch):
 def test_forecast_uses_location_timezone(monkeypatch):
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         calls.append((url, dict(params or {})))
         if "geocoding" in url:
             return _Response(
@@ -393,7 +393,7 @@ def test_empty_city_raises():
 
 
 def test_http_error_maps_to_weather_error(monkeypatch):
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         return _Response({}, error=weather.requests.HTTPError("429 Too Many Requests"))
 
     monkeypatch.setattr(weather.requests, "get", fake_get)
@@ -424,7 +424,7 @@ def test_malformed_payload_raises(monkeypatch):
 def test_cache_is_bounded_and_prunes_expired(monkeypatch):
     monkeypatch.setattr(weather, "_CACHE_MAX_ENTRIES", 2)
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         if "geocoding" in url:
             return _Response(
                 {"results": [{"name": params["name"], "latitude": 1, "longitude": 2}]}
@@ -447,7 +447,7 @@ def test_concurrent_misses_share_upstream_request(monkeypatch):
     calls = []
     calls_lock = threading.Lock()
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         with calls_lock:
             calls.append(url)
         time.sleep(0.05)
@@ -545,7 +545,7 @@ def test_follower_uses_cached_result_or_failure(monkeypatch):
 def test_cache_key_ignores_case_and_extra_space(monkeypatch):
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         if "geocoding" in url:
             calls.append(params["name"])
             return _Response(
@@ -566,7 +566,7 @@ def test_cache_key_ignores_case_and_extra_space(monkeypatch):
 def test_failure_cache_prevents_repeat_requests(monkeypatch):
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         calls.append(url)
         return _Response({"results": []})
 
@@ -637,7 +637,7 @@ def test_follower_wait_exhaustion_not_cached(monkeypatch):
 def test_failure_cache_expires(monkeypatch):
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         calls.append(url)
         return _Response({"results": []})
 
@@ -659,7 +659,7 @@ def test_failure_cache_expires(monkeypatch):
 def test_success_clears_cached_failure(monkeypatch):
     recovered = {"ok": False}
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         if "geocoding" in url:
             return _Response(_geo("北京") if recovered["ok"] else {"results": []})
         return _Response(_forecast())
@@ -679,7 +679,7 @@ def test_success_clears_cached_failure(monkeypatch):
 
 
 def test_stale_cache_served_when_upstream_fails(monkeypatch):
-    def ok_get(url, params=None, timeout=None, headers=None):
+    def ok_get(url, params=None, timeout=None, headers=None, **kwargs):
         return _Response(_geo("北京") if "geocoding" in url else _forecast())
 
     monkeypatch.setattr(weather.requests, "get", ok_get)
@@ -692,7 +692,7 @@ def test_stale_cache_served_when_upstream_fails(monkeypatch):
     at, result = weather._cache[key]
     weather._cache[key] = (at - weather.CACHE_TTL_SEC - 1, result)
 
-    def fail_get(url, params=None, timeout=None, headers=None):
+    def fail_get(url, params=None, timeout=None, headers=None, **kwargs):
         raise weather.requests.ConnectionError("network down")
 
     monkeypatch.setattr(weather.requests, "get", fail_get)
@@ -709,7 +709,7 @@ def test_stale_cache_served_when_upstream_fails(monkeypatch):
 def test_stale_fallback_does_not_refresh_cache_timestamp(monkeypatch):
     """降级沿用旧数据不能刷新成功缓存的时间戳：1 小时窗口只锚定最近一次成功。"""
 
-    def ok_get(url, params=None, timeout=None, headers=None):
+    def ok_get(url, params=None, timeout=None, headers=None, **kwargs):
         return _Response(_geo("北京") if "geocoding" in url else _forecast())
 
     monkeypatch.setattr(weather.requests, "get", ok_get)
@@ -721,7 +721,7 @@ def test_stale_fallback_does_not_refresh_cache_timestamp(monkeypatch):
     shifted = at - weather.CACHE_TTL_SEC - 1
     weather._cache[key] = (shifted, result)
 
-    def fail_get(url, params=None, timeout=None, headers=None):
+    def fail_get(url, params=None, timeout=None, headers=None, **kwargs):
         raise weather.requests.ConnectionError("network down")
 
     monkeypatch.setattr(weather.requests, "get", fail_get)
@@ -744,7 +744,7 @@ def test_degraded_reuse_window_and_expiry(monkeypatch):
 
     calls = {"n": 0}
 
-    def ok_get(url, params=None, timeout=None, headers=None):
+    def ok_get(url, params=None, timeout=None, headers=None, **kwargs):
         calls["n"] += 1
         return _Response(_geo("北京") if "geocoding" in url else _forecast())
 
@@ -757,7 +757,7 @@ def test_degraded_reuse_window_and_expiry(monkeypatch):
     weather._cache[key] = (at - weather.CACHE_TTL_SEC - 1, result)
     ok_calls = calls["n"]
 
-    def fail_get(url, params=None, timeout=None, headers=None):
+    def fail_get(url, params=None, timeout=None, headers=None, **kwargs):
         calls["n"] += 1
         raise weather.requests.ConnectionError("network down")
 
@@ -784,7 +784,7 @@ def test_degraded_reuse_window_and_expiry(monkeypatch):
 
 
 def test_stale_cache_expires(monkeypatch):
-    def ok_get(url, params=None, timeout=None, headers=None):
+    def ok_get(url, params=None, timeout=None, headers=None, **kwargs):
         return _Response(_geo("北京") if "geocoding" in url else _forecast())
 
     monkeypatch.setattr(weather.requests, "get", ok_get)
@@ -795,7 +795,7 @@ def test_stale_cache_expires(monkeypatch):
     at, result = weather._cache[key]
     weather._cache[key] = (at - weather.STALE_TTL_SEC - 1, result)
 
-    def fail_get(url, params=None, timeout=None, headers=None):
+    def fail_get(url, params=None, timeout=None, headers=None, **kwargs):
         raise weather.requests.ConnectionError("network down")
 
     monkeypatch.setattr(weather.requests, "get", fail_get)
@@ -808,7 +808,7 @@ def test_stale_cache_expires(monkeypatch):
 def test_unknown_city_does_not_use_stale_cache(monkeypatch):
     known = {"ok": True}
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         if "geocoding" in url:
             return _Response(_geo("北京") if known["ok"] else {"results": []})
         return _Response(_forecast())
@@ -830,7 +830,7 @@ def test_unknown_city_does_not_use_stale_cache(monkeypatch):
 def test_stale_fallback_merges_concurrent_requests(monkeypatch):
     """上游故障沿用 stale 数据时并发等待者也复用同一份结果（单飞不失效）。"""
 
-    def ok_get(url, params=None, timeout=None, headers=None):
+    def ok_get(url, params=None, timeout=None, headers=None, **kwargs):
         return _Response(_geo("北京") if "geocoding" in url else _forecast())
 
     monkeypatch.setattr(weather.requests, "get", ok_get)
@@ -843,7 +843,7 @@ def test_stale_fallback_merges_concurrent_requests(monkeypatch):
     calls = []
     calls_lock = threading.Lock()
 
-    def fail_get(url, params=None, timeout=None, headers=None):
+    def fail_get(url, params=None, timeout=None, headers=None, **kwargs):
         with calls_lock:
             calls.append(url)
         time.sleep(0.05)
@@ -1101,7 +1101,7 @@ def test_follower_rounds_exhausted_reports_busy_without_upstream(monkeypatch):
 def test_non_finite_upstream_values_raise_weather_error(monkeypatch):
     """NaN / 1e400 等非有限数值不能进入缓存（JSON 序列化会 500）。"""
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         if "geocoding" in url:
             return _Response(_geo())
         data = _forecast()
@@ -1144,11 +1144,42 @@ def test_upstream_window_limits_rotating_cities(monkeypatch):
     print("✓ 全进程上游窗口限制生效")
 
 
+def test_upstream_window_charges_real_http_fanout(monkeypatch):
+    """全进程额度按真实上游请求记账：单次 fetch 预扣 2–4 个名额。"""
+    assert weather._max_upstream_requests("北京") == 3
+    assert weather._max_upstream_requests("东京") == 4
+    assert weather._max_upstream_requests("Tokyo") == 2
+
+    weather.clear_weather_cache()
+    weather._upstream_calls.clear()
+    calls = []
+
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
+        calls.append(url)
+        if "geocoding" in url:
+            return _Response(_geo(str((params or {}).get("name") or "北京")))
+        return _Response(_forecast())
+
+    monkeypatch.setattr(weather.requests, "get", fake_get)
+    fetches = 0
+    while True:
+        try:
+            weather.fetch_weather(f"测试城{fetches}")
+        except weather.UpstreamQuotaError:
+            break
+        fetches += 1
+        assert fetches < 500, "额度窗口未被触发"
+    # 每次按最坏 3 个名额预扣：窗口内真实 HTTP 请求数不超过每分钟额度
+    assert len(calls) <= weather._UPSTREAM_MAX_PER_MINUTE, len(calls)
+    assert fetches >= weather._UPSTREAM_MAX_PER_MINUTE // 4, fetches
+    print("✓ 上游额度按真实请求 fan-out 记账")
+
+
 def test_geocode_prefers_trusted_alias_for_foreign_city(monkeypatch):
     """中文境外城市：zh 索引只有同名小城（伦敦→加拿大 London）时以 en 为准。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         calls.append((url, params))
         if "geocoding" in url:
@@ -1198,7 +1229,7 @@ def test_geocode_skips_alias_for_trusted_chinese_city(monkeypatch):
     """中文国内城市 zh 索引已可信：不做英文别名的二次请求。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         calls.append((url, params))
         if "geocoding" in url:
@@ -1361,7 +1392,7 @@ def test_upstream_429_is_busy_without_failure_cache(monkeypatch):
     err = weather.requests.HTTPError("429 Too Many Requests")
     err.response = types.SimpleNamespace(status_code=429)
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         return _Response({}, error=err)
 
     monkeypatch.setattr(weather.requests, "get", fake_get)
@@ -1395,7 +1426,7 @@ def test_alias_geocode_en_first_not_blocked_by_zh_failure(monkeypatch):
     """别名境外城市先查 en：zh 索引瞬时失败不能阻断权威 en 查询。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         calls.append((url, params))
         if "geocoding" in url:
@@ -1439,7 +1470,7 @@ def test_geocode_prefers_trusted_city_variant_for_bare_name(monkeypatch):
     """裸名只命中同名村庄时补查「X市」并在可信候选里选行政中心。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         if "geocoding" in url:
             calls.append((params.get("name"), params.get("language")))
@@ -1486,7 +1517,7 @@ def test_geocode_variant_strips_city_suffix(monkeypatch):
     """「杭州市」在 zh 索引零结果时补查裸名「杭州」。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         if "geocoding" in url:
             calls.append(params.get("name"))
@@ -1507,7 +1538,7 @@ def test_geocode_keeps_untrusted_candidates_when_variant_empty(monkeypatch):
     """两个变体都只有不可信候选时保留原名结果（小镇 / 景区仍可查询）。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         if "geocoding" in url:
             calls.append(params.get("name"))
@@ -1539,7 +1570,7 @@ def test_washington_alias_resolves_to_district_of_columbia(monkeypatch):
     """「华盛顿」查 en 索引的 Washington D.C.，不能选中宾州同名小镇。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         if "geocoding" in url:
             calls.append((params.get("name"), params.get("language")))
@@ -1586,7 +1617,7 @@ def test_geocode_variant_rejects_cross_country_match(monkeypatch):
     """原名候选全是本国记录时，「X市」变体不能命中境外同名城市。"""
     calls = []
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         if "geocoding" in url:
             calls.append(params.get("name"))
@@ -1634,7 +1665,7 @@ def test_geocode_variant_rejects_cross_country_match(monkeypatch):
 def test_geocode_variant_accepts_same_country_match(monkeypatch):
     """同一国家的可信变体仍然采用，不误伤正常城市。"""
 
-    def fake_get(url, params=None, timeout=None, headers=None):
+    def fake_get(url, params=None, timeout=None, headers=None, **kwargs):
         params = dict(params or {})
         if "geocoding" in url:
             if params.get("name") == "青岛":
@@ -1772,6 +1803,7 @@ if __name__ == "__main__":
         test_follower_wait_exhaustion_not_cached,
         test_non_finite_upstream_values_raise_weather_error,
         test_upstream_window_limits_rotating_cities,
+        test_upstream_window_charges_real_http_fanout,
         test_geocode_prefers_trusted_alias_for_foreign_city,
         test_geocode_skips_alias_for_trusted_chinese_city,
         test_city_name_variant_guards,

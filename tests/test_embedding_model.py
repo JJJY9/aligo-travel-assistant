@@ -108,6 +108,7 @@ def test_load_failure_is_remembered_with_cooldown(monkeypatch):
 
         # 冷却过期后允许重试（仍失败说明确实在重新加载）
         failed_at, error = embedding_model._FAILURES["fake/model"]
+        assert isinstance(error, str), "失败冷却只存文本，不钉住异常/traceback"
         embedding_model._FAILURES["fake/model"] = (
             failed_at - embedding_model._LOAD_FAILURE_COOLDOWN_SEC - 1,
             error,

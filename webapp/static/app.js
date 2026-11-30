@@ -1566,6 +1566,12 @@ async function retryFailed(node, text) {
     } finally {
       setBusy(false);
     }
+    if (persisted === null) {
+      // 探针失败（超时 / 网络 / 429）时结果未知：既不能重发（可能二次
+      // 落库），也不能当作已保存，先让用户刷新会话确认
+      toast("暂时无法确认上一轮是否已保存，请先刷新会话后再重试");
+      return;
+    }
     if (persisted) {
       node.remove();
       const refreshed = await openSession(state.sessionId, {
@@ -1593,22 +1599,22 @@ async function retryFailed(node, text) {
 }
 
 async function turnPersistedTurn(sessionId, turnId) {
+  // 三态：true / false / null（null = 无法确认）。探针超时或响应形状异常
+  // 时不能回落成 false——大会话 / 慢链路（备份恢复可达 20 万条消息）下
+  // 整条会话读取可能超过 5s，误判「未落库」会触发重发并二次落库
   if (!sessionId || !turnId) return false;
   try {
     const data = await getJSON(
       `/api/sessions/${encodeURIComponent(sessionId)}?user_id=${encodeURIComponent(state.userId)}`,
       {},
-      5000,
+      15000,
     );
-    return Boolean(
-      data &&
-        Array.isArray(data.messages) &&
-        data.messages.some(
-          (item) => item && item.meta && item.meta.client_turn_id === turnId,
-        ),
+    if (!data || !Array.isArray(data.messages)) return null;
+    return data.messages.some(
+      (item) => item && item.meta && item.meta.client_turn_id === turnId,
     );
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -7624,9 +7630,15 @@ async function runKbEval() {
   els.kbEval.disabled = true;
   els.kbEval.setAttribute("aria-busy", "true");
   els.kbEval.textContent = "评测中…";
-  setKbPendingResult(seq, "检索评测中…（首次使用需加载向量模型）");
+  setKbPendingResult(
+    seq,
+    "检索评测中…（首次使用需加载向量模型，可能需要数分钟）",
+  );
   try {
-    const data = await getJSON("/api/knowledge/eval");
+    // 冷进程首次加载向量模型 + 30 题检索可超过 120s：默认超时会在服务端
+    // 仍持评测锁时前端先报失败，紧接着重试必撞 429「已有评测在运行」；
+    // 与备份恢复同口径放宽到 10 分钟（评测锁由心跳续期，服务端可超过 5 分钟）
+    const data = await getJSON("/api/knowledge/eval", undefined, 600000);
     const pct = (value) => `${Math.round(Number(value || 0) * 100)}%`;
     const hit5 = Number(data.hit5 || 0);
     const warning = String(data.warning || "").trim();
@@ -7663,7 +7675,10 @@ async function runKbEval() {
   } catch (error) {
     if (seq === kbActionResultSeq && els.kbEvalResult) {
       kbResultPending = null;
-      els.kbEvalResult.textContent = `评测失败：${error.message}`;
+      els.kbEvalResult.textContent =
+        error && error.message === "请求超时，请稍后重试"
+          ? "评测结果未知：服务端可能仍在评测，请稍后再试"
+          : `评测失败：${error.message}`;
     } else {
       clearKbPendingResult(seq);
     }

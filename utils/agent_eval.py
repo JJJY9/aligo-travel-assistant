@@ -93,9 +93,29 @@ async def collect_intent_predictions(
     selected = list(cases) if limit is None else list(cases)[: max(0, limit)]
     predictions: dict[str, dict[str, Any]] = {}
     failed = 0
+    resilience: Any = None
     for case in selected:
         try:
-            response = await intention_agent.reply(case_message(case))
+            if resilience is None:
+                # 延迟导入：评测命令不应在 import 阶段拉起整个配置/重试栈
+                from config import RESILIENCE_CONFIG
+                from utils.llm_resilience import retry_with_backoff
+
+                resilience = (RESILIENCE_CONFIG, retry_with_backoff)
+            rc, retry_with_backoff = resilience
+
+            async def _reply_once(case: dict[str, Any] = case) -> Any:
+                return await intention_agent.reply(case_message(case))
+
+            # 单条瞬时 429 / 超时不能直接记为「预测失败」污染 Pass@1：
+            # 只对可重试错误退避重试（与生产同口径），上限 2 次避免持续
+            # 故障时把评测总时长放大到 3 倍以上
+            response = await retry_with_backoff(
+                _reply_once,
+                max_retries=min(int(rc.get("max_retries", 3)), 2),
+                base_delay_sec=float(rc.get("retry_base_delay_sec", 1.0)),
+                max_delay_sec=float(rc.get("retry_max_delay_sec", 30.0)),
+            )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能中止整批评测
             failed += 1
             predictions[str(case.get("id"))] = {

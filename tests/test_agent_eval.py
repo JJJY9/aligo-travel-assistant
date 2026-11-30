@@ -232,6 +232,48 @@ def test_collect_isolates_single_failure_and_raises_when_all_fail():
     print("✓ 单条失败隔离，全部失败显式报错")
 
 
+def test_collect_retries_transient_error(monkeypatch):
+    """单条瞬时超时 / 429 走退避重试，不计为预测失败。"""
+    import config
+
+    monkeypatch.setitem(config.RESILIENCE_CONFIG, "retry_base_delay_sec", 0.0)
+
+    class _TransientOnce:
+        def __init__(self):
+            self.calls = 0
+
+        async def reply(self, message):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("read timeout")
+            return Msg(
+                name="Intention",
+                content=json.dumps({"agent_schedule": []}),
+                role="assistant",
+            )
+
+    cases = build_cases(1, 7)
+    agent = _TransientOnce()
+    predictions = asyncio.run(collect_intent_predictions(cases, agent))
+    assert agent.calls == 2, "瞬时超时应重试一次"
+    assert "error" not in predictions[cases[0]["id"]]
+
+    class _Permanent:
+        def __init__(self):
+            self.calls = 0
+
+        async def reply(self, message):
+            self.calls += 1
+            raise RuntimeError("status 401 unauthorized")
+
+    cases = build_cases(2, 7)
+    agent = _Permanent()
+    with pytest.raises(RuntimeError):
+        asyncio.run(collect_intent_predictions(cases, agent))
+    assert agent.calls == len(cases), "非可重试错误不能反复重试"
+    print("✓ 评测瞬时错误重试、永久错误直接失败")
+
+
 def test_parse_eval_agent_args():
     assert cli._parse_eval_agent_args([]) == (20, 7, 0.0, False)
     assert cli._parse_eval_agent_args(
@@ -325,6 +367,11 @@ if __name__ == "__main__":
     test_parse_failure_is_marked_error_not_empty_intents()
     test_other_cases_expect_no_scheduled_agent()
     test_collect_isolates_single_failure_and_raises_when_all_fail()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_collect_retries_transient_error(mp)
+    finally:
+        mp.undo()
     test_degraded_output_is_not_scored_as_prediction()
     test_default_min_pass_is_report_only_notice()
     test_parse_eval_agent_args()

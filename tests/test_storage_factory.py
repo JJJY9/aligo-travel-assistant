@@ -9362,6 +9362,50 @@ def test_pg_schema_drift_invalidates_schema_ready_flags():
     print("✓ PG 表结构漂移失效建表标记")
 
 
+def test_pg_schema_drift_rebuilds_and_replays_once():
+    """漂移请求本身自愈：重建表结构后重放一次，活实例不再钉死在 503。"""
+    import psycopg
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-schema-rebuild"
+    store.dsn = "postgresql://schema-rebuild"
+    store._retry_errors = (psycopg.OperationalError,)
+    store._non_retry_db_errors = ()
+    store._schema_drift_errors = (psycopg.errors.UndefinedTable,)
+    ensure_calls = []
+
+    def fake_ensure():
+        ensure_calls.append(1)
+        pg_module._SCHEMA_READY.add(store.dsn)
+
+    store._ensure_schema = fake_ensure
+    pg_module._SCHEMA_READY.add(store.dsn)
+    try:
+        attempts = {"n": 0}
+
+        def operation():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise psycopg.errors.UndefinedTable("relation does not exist")
+            return "ok"
+
+        assert store._run_with_retry(operation) == "ok"
+        assert attempts["n"] == 2, "重建表结构后应重放一次"
+        assert ensure_calls == [1], "每个漂移请求只重建一次"
+
+        # 非幂等操作（replay_safe=False）：重建表结构但不重放
+        attempts["n"] = 0
+        with pytest.raises(MemoryPersistenceError):
+            store._run_with_retry(operation, replay_safe=False)
+        assert attempts["n"] == 1, "非幂等操作不能重放"
+    finally:
+        pg_module._SCHEMA_READY.discard(store.dsn)
+    print("✓ PG 表结构漂移后重建并重放一次")
+
+
 def test_describe_recovers_cached_json_after_probe_success(monkeypatch):
     """回退缓存（json）同样按冷却复验：PG 恢复后健康轮询切回 postgres。"""
     _set("redis_url", "")

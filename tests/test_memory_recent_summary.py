@@ -340,6 +340,65 @@ def test_summary_trip_window_uses_dates_not_insertion_order():
         shutil.rmtree(storage, ignore_errors=True)
 
 
+def test_summary_rejects_provider_error_body():
+    """网关 HTTP 200 的 {"error": ...} 错误体不能当摘要缓存。"""
+    import json
+    import time as _time
+
+    body = json.dumps(
+        {
+            "error": {
+                "code": "invalid_api_key",
+                "message": "Incorrect API key provided: sk-live-SECRET123",
+            }
+        }
+    )
+    model = _CountingModel(response=body)
+    manager, storage = _manager(model)
+    try:
+        _add_turn(manager, "一", "二")
+        _add_turn(manager, "三", "四")
+        assert asyncio.run(manager.get_recent_summary_async()) == ""
+        assert manager._recent_summary_cache is None  # noqa: SLF001
+        assert manager._recent_summary_failure_until > _time.monotonic()  # noqa: SLF001
+        calls_after_failure = model.calls
+        assert asyncio.run(manager.get_recent_summary_async()) == ""
+        assert model.calls == calls_after_failure, "冷却期内不能重复调用模型"
+
+        manager._summary_inputs = lambda: (  # noqa: SLF001 - 注入窗口
+            [
+                {
+                    "session_id": "other",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "role": "user",
+                    "content": "hi",
+                }
+            ],
+            [],
+        )
+        assert asyncio.run(manager.get_long_term_summary_async()) == ""
+        assert manager._summary_cache is None  # noqa: SLF001
+        assert manager.last_summary_unavailable is True
+        print("✓ 200 错误体摘要被拒并进入冷却")
+    finally:
+        shutil.rmtree(storage, ignore_errors=True)
+
+
+def test_summary_accepts_normal_json_like_text():
+    """正常 JSON 形状摘要与含 error 字样的纯文本仍按成功处理。"""
+    for response in ('{"route": "北京→上海"}', "查询 error 后重试"):
+        model = _CountingModel(response=response)
+        manager, storage = _manager(model)
+        try:
+            _add_turn(manager, "一", "二")
+            _add_turn(manager, "三", "四")
+            assert asyncio.run(manager.get_recent_summary_async()) == response
+            assert manager._recent_summary_cache is not None  # noqa: SLF001
+        finally:
+            shutil.rmtree(storage, ignore_errors=True)
+    print("✓ 正常摘要不被误判为错误体")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -349,6 +408,8 @@ if __name__ == "__main__":
     test_summary_truncated_to_200_chars()
     test_summary_failure_cooldown()
     test_summary_failure_logs_are_redacted()
+    test_summary_rejects_provider_error_body()
+    test_summary_accepts_normal_json_like_text()
     test_recent_summary_fingerprint_covers_full_content()
     test_recent_summary_accumulates_previous_window()
     test_cross_process_delete_drops_previous_summary()
