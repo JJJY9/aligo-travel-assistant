@@ -2151,6 +2151,35 @@ def test_hybrid_search_threshold_precedes_rerank():
     print("✓ 证据门槛先于精排截断")
 
 
+def test_hybrid_bm25_evidence_independent_of_candidate_width():
+    """BM25 归一化证据不能取决于片段是否进了 BM25 top-N 候选带。
+
+    同一 (query, 片段) 的归一化 BM25 分数恒定：向量召回、含关键词但 BM25
+    原始排名在候选宽度之外的片段，此前被当作 0 关键字证据，只保留向量分。
+    """
+    module = _load_skill_module("ask-question")
+    agent_class = module.RAGKnowledgeAgent
+    contents = {i: f"出差住宿标准 第{i}条" for i in (1, 2, 3)}
+    index = module.BM25Index(
+        [{"id": i, "content": text} for i, text in contents.items()]
+    )
+    agent = object.__new__(agent_class)
+    # 候选宽度 2：同分下按 id 排序，id=3 必然落在 BM25 候选带之外
+    agent._hybrid_settings = lambda: (True, 2)
+    agent._get_bm25_index = lambda: index
+    agent._rerank_documents = lambda query, docs: docs
+    vector_docs = [{"id": 3, "content": contents[3], "distance": 0.02}]
+    result = agent._hybrid_search("出差", vector_docs, 5)
+    by_id = {doc["id"]: doc for doc in result}
+    assert 3 in by_id, result
+    expected = index.normalized_score("出差", contents[3])
+    assert expected > 0.02
+    assert by_id[3]["distance"] == pytest.approx(expected), (
+        "关键字证据与 BM25 候选截断无关"
+    )
+    print("✓ BM25 归一化证据与候选宽度解耦")
+
+
 def test_hybrid_vector_fallback_reranks():
     """纯向量回退同样执行精排：RAG_RERANK_MODEL 语义与混合开关无关。"""
     module = _load_skill_module("ask-question")
@@ -2929,6 +2958,31 @@ def test_rag_grouped_documents_keep_metadata():
     assert metadata["retrieved_parts"] == 2
     assert metadata["missing_parts"] == "2"
     print("✓ 拼装保留业务元数据与缺片标记")
+
+
+def test_rag_grouped_documents_dirty_group_without_part_not_deduped():
+    """有 group 但无有效 part 的脏行按独立片段保留：不能按 part=0 去重丢正文。"""
+    agent_class = _load_skill("ask-question", "RAGKnowledgeAgent")
+    agent = object.__new__(agent_class)
+    grouped = agent._assemble_grouped_documents(
+        [
+            {"id": 1, "content": "第一段", "metadata": {"group": "g1"}, "distance": 0.6},
+            {"id": 2, "content": "第二段", "metadata": {"group": "g1"}, "distance": 0.5},
+            {
+                "id": 3,
+                "content": "声明缺片",
+                "metadata": {"group": "g9", "parts": "2"},
+                "distance": 0.4,
+            },
+        ]
+    )
+    assert len(grouped) == 3, grouped
+    assert {item["id"] for item in grouped} == {1, 2, 3}
+    assert {item["content"] for item in grouped} == {"第一段", "第二段", "声明缺片"}
+    for item in grouped:
+        assert "group" not in item["metadata"], item
+        assert "parts" not in item["metadata"], item
+    print("✓ 无有效 part 的 group 脏行按独立片段保留")
 
 
 def test_rag_grouped_documents_absurd_parts_capped():

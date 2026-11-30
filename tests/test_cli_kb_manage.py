@@ -1079,6 +1079,7 @@ def test_kb_dedupe_json_and_empty(monkeypatch):
         code = cli.run_knowledge_dedupe_standalone(as_json=True)
     data = _json.loads(out.getvalue())
     assert code == 0 and data["groups"] == [] and data["would_remove"] == 0
+    assert data["planned"] == 0
 
     monkeypatch.setattr(
         knowledge_admin,
@@ -1100,6 +1101,7 @@ def test_kb_dedupe_json_and_empty(monkeypatch):
         code = cli.run_knowledge_dedupe_standalone(dry_run=True, as_json=True)
     data = _json.loads(out.getvalue())
     assert data["dry_run"] is True and data["would_remove"] == 1
+    assert data["planned"] == data["would_remove"]
     assert data["groups"][0]["keep"] == 1
     assert data["groups"][0]["remove"] == [2]
     print("✓ kb-dedupe --json 空结果 / 预览")

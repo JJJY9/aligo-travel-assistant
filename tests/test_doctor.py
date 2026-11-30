@@ -365,12 +365,14 @@ def test_knowledge_base_reason_variants(monkeypatch):
     """知识库检查的各类 reason / 空集合 / 正常分支。"""
     from utils import knowledge_stats
 
-    def _status(reason=None, documents=None):
+    def _status(reason=None, documents=None, dimension=8):
         data = {"collection": "c", "available": reason is None}
         if reason is not None:
             data["reason"] = reason
         if documents is not None:
             data["documents"] = documents
+        if reason is None and dimension is not None:
+            data["dimension"] = dimension
         return data
 
     monkeypatch.setattr(
@@ -404,8 +406,27 @@ def test_knowledge_base_reason_variants(monkeypatch):
         "knowledge_status",
         lambda path=None, **kwargs: _status(None, 3),
     )
+    # 维度可读时 doctor 会进一步按模型目录推断配置维度：测试环境不依赖
+    # 本机模型缓存，固定为与集合一致的 8 维
+    from utils import embedding_model as embedding_model_module
+
+    monkeypatch.setattr(
+        embedding_model_module, "configured_model_dimension", lambda path=None: 8
+    )
     result = check_knowledge_base(Path("x"))
     assert result.status == STATUS_OK and "3 个知识片段" in result.detail
+
+    # 集合维度读不到（describe_collection 失败 / 旧客户端）不能判 ok：
+    # 否则换模型未重建等维度问题在该环境下完全不可见
+    monkeypatch.setattr(
+        knowledge_stats,
+        "knowledge_status",
+        lambda path=None, **kwargs: _status(None, 3, dimension=None),
+    )
+    result = check_knowledge_base(Path("x"))
+    assert result.status == STATUS_WARN
+    assert "无法读取集合维度" in result.detail
+    assert "无法校验向量维度" in result.detail
 
 
 def test_redact_secret_masks_passwords():

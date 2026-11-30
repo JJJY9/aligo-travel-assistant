@@ -217,6 +217,79 @@ def test_configured_embedding_problem_marks_unavailable(monkeypatch):
     print("✓ 显式本地模型缺失 → 状态不可用（不假绿）")
 
 
+def test_configured_embedding_problem_path_masked_for_web(monkeypatch):
+    """/api/knowledge 契约不返回本机绝对路径：detail_errors=False 时遮蔽配置路径。"""
+    import utils.knowledge_stats as stats_module
+
+    class _Client:
+        def has_collection(self, name):
+            return True
+
+        def get_collection_stats(self, name):
+            return {"row_count": 3}
+
+        def describe_collection(self, name):
+            return {"fields": [{"name": "vector", "params": {"dim": 512}}]}
+
+    monkeypatch.setattr(stats_module, "get_milvus_client", lambda path: _Client())
+    monkeypatch.setattr(stats_module, "_loaded_embedding_dim", lambda: None)
+    monkeypatch.setattr(stats_module, "_configured_embedding_dim", lambda: None)
+    monkeypatch.setattr(
+        stats_module,
+        "_configured_embedding_problem",
+        lambda: "配置的本地嵌入模型路径不存在：/opt/secret/models/bge",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "milvus_lite.db"
+        db.write_bytes(b"x")
+        masked = knowledge_status(db, detail_errors=False, check_configured_dim=True)
+        assert masked["available"] is False
+        assert "/opt/secret/models/bge" not in masked["reason"], masked
+        assert "嵌入模型" in masked["reason"]
+        # CLI / doctor（默认 detail_errors=True）仍给完整原因
+        detailed = knowledge_status(db, check_configured_dim=True)
+        assert "/opt/secret/models/bge" in detailed["reason"]
+    print("✓ Web 状态遮蔽嵌入模型本机路径，CLI 保留完整原因")
+
+
+def test_unverifiable_configured_dimension_marked(monkeypatch):
+    """HF 模型 ID 等无法推断维度时显式标记未校验，不再与 doctor 口径相反。"""
+    import utils.knowledge_stats as stats_module
+
+    class _Client:
+        def has_collection(self, name):
+            return True
+
+        def get_collection_stats(self, name):
+            return {"row_count": 3}
+
+        def describe_collection(self, name):
+            return {"fields": [{"name": "vector", "params": {"dim": 512}}]}
+
+    monkeypatch.setattr(stats_module, "get_milvus_client", lambda path: _Client())
+    monkeypatch.setattr(stats_module, "_loaded_embedding_dim", lambda: None)
+    monkeypatch.setattr(stats_module, "_configured_embedding_dim", lambda: None)
+    monkeypatch.setattr(stats_module, "_configured_embedding_problem", lambda: None)
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "milvus_lite.db"
+        db.write_bytes(b"x")
+        status = knowledge_status(db, check_configured_dim=True)
+        assert status["available"], "合法配置（HF ID）不能判不可用"
+        assert status["dimension_unverified"] is True
+        assert "dimension_mismatch" not in status
+
+        monkeypatch.setattr(stats_module, "_configured_embedding_dim", lambda: 512)
+        status = knowledge_status(db, check_configured_dim=True)
+        assert "dimension_unverified" not in status, "可推断且一致时不标记"
+
+        monkeypatch.setattr(stats_module, "_configured_embedding_dim", lambda: None)
+        assert stats_module.configured_dimension_unverified(512) is True
+        assert stats_module.configured_dimension_unverified(None) is False
+        monkeypatch.setattr(stats_module, "_configured_embedding_dim", lambda: 512)
+        assert stats_module.configured_dimension_unverified(512) is False
+    print("✓ 维度不可推断时状态标记未校验（与 doctor 同口径）")
+
+
 def test_dimension_probe_and_collection_errors(monkeypatch):
     """维度探测失败 / 集合不存在 / 统计失败都按可用性语义返回，不抛异常。"""
     import utils.knowledge_stats as stats_module
@@ -445,6 +518,9 @@ if __name__ == "__main__":
         test_status_lock_timeout_reports_busy,
         test_status_load_probe_does_not_hold_read_lock,
         test_default_knowledge_base_skips_empty_collection,
+
+        test_configured_embedding_problem_path_masked_for_web,
+        test_unverifiable_configured_dimension_marked,
     ):
         mp = pytest.MonkeyPatch()
         try:

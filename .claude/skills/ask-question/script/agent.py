@@ -1027,13 +1027,15 @@ class RAGKnowledgeAgent(AgentBase):
                 bm25_scores,
                 # 按每篇文档自身长度归一（覆盖度 × TF 饱和、长度中性）：平均
                 # 长度基准会把覆盖全部关键词的长片段压到阈值以下（评分倒挂），
-                # 也会让只命中个别常见词的短片段过线
+                # 也会让只命中个别常见词的短片段过线。
+                # 必须对全部融合文档计算：同一片段的归一化 BM25 分数与它是否
+                # 进入 BM25 top-N 无关，只给候选带计算会让向量召回、含关键词
+                # 但 BM25 排名在候选宽度之外的片段丢掉关键字证据
                 bm25_normalized={
                     str(doc.get("id") or ""): index.normalized_score(
                         query, doc.get("content")
                     )
                     for doc in fused
-                    if str(doc.get("id") or "") in bm25_scores
                 },
             )
             if min_distance is not None:
@@ -1188,7 +1190,19 @@ class RAGKnowledgeAgent(AgentBase):
         for doc in docs:
             metadata = doc.get("metadata")
             group = metadata.get("group") if isinstance(metadata, dict) else None
-            if not group:
+            # 只有「group + 有效 part 号」才是真多片组成员：旧库 / 直调
+            # add_documents 可能留下有 group、无 part 的脏行，按 part=0 归组
+            # 会把不同片段相互去重、只注入第一条（正文静默丢失），来源 id
+            # 还会变成 group 串；这类行按独立片段处理
+            member_part: int | None = None
+            if group and isinstance(metadata, dict):
+                try:
+                    candidate_part = int(metadata.get("part") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    candidate_part = 0
+                if candidate_part >= 1:
+                    member_part = candidate_part
+            if not group or member_part is None:
                 if isinstance(metadata, dict):
                     doc = {
                         **doc,
@@ -1200,11 +1214,7 @@ class RAGKnowledgeAgent(AgentBase):
                     }
                 assembled.append(doc)
                 continue
-            try:
-                part = int(metadata.get("part") or 0)
-            except (TypeError, ValueError, OverflowError):
-                part = 0
-            grouped.setdefault(str(group), []).append((part, doc))
+            grouped.setdefault(str(group), []).append((member_part, doc))
 
         for group_id, parts in grouped.items():
             # 同名 part 的重复项取高分者（整组替换窗口内新旧分片可能共存）：

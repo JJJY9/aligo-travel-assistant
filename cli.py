@@ -2789,6 +2789,7 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
     from utils.embedding_model import configured_embedding_problem
     from utils.knowledge_stats import (
         configured_dimension_mismatch,
+        configured_dimension_unverified,
         knowledge_status,
     )
     from utils.skill_paths import knowledge_init_command
@@ -2799,6 +2800,11 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
     # 不能因为「推不出维度」就放行健康门禁
     model_problem = configured_embedding_problem()
     documents = int(status.get("documents") or 0)
+    dimension_unverified = configured_dimension_unverified(status.get("dimension"))
+    if dimension_unverified:
+        # 与 Web /api/knowledge 同口径（HF 模型 ID 等无法推断维度的合法配置）：
+        # 标记未校验，退出码不因此失败；首次检索维度不一致会失败
+        status = {**status, "dimension_unverified": True}
     if as_json:
         if model_problem is not None:
             status = {
@@ -2843,15 +2849,17 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
             else 1
         )
     if status.get("available"):
+        # 与 JSON 分支同序：模型缺失先于空集合——否则让用户去跑初始化脚本，
+        # 而初始化必然因模型缺失再次失败
+        if model_problem is not None:
+            print(f"知识库不可用：{model_problem}")
+            print(f"数据库：{status['path']}")
+            return 1
         if documents <= 0:
             print(
                 "知识库不可用：知识集合为空，请运行初始化脚本写入内置知识："
                 f"{knowledge_init_command()}"
             )
-            print(f"数据库：{status['path']}")
-            return 1
-        if model_problem is not None:
-            print(f"知识库不可用：{model_problem}")
             print(f"数据库：{status['path']}")
             return 1
         print(f"知识库：{status['collection']} · {status['documents']} 片段")
@@ -2866,6 +2874,12 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
                 f"{knowledge_init_command()}"
             )
             return 1
+        if dimension_unverified:
+            print(
+                "警告：无法从嵌入模型配置推断维度，未校验向量维度"
+                "（首次检索维度不一致会失败）",
+                file=sys.stderr,
+            )
         return 0
     print(f"知识库不可用：{status.get('reason', '未知原因')}")
     print(f"数据库：{status.get('path', '')}")
@@ -2964,6 +2978,33 @@ def run_rag_eval_standalone(min_hit5: float = 0.8, as_json: bool = False) -> int
             )
         else:
             print(f"评测失败：知识库不可用（{_plain_safe(safe_reason)}）")
+        return 1
+
+    # 显式配置的本地嵌入模型缺失时，初始化脚本追加知识也会失败：先按模型
+    # 原因早退，别让「集合为空 → 跑初始化」的指引必然再失败
+    from utils.embedding_model import configured_embedding_problem
+
+    model_problem = configured_embedding_problem()
+    if model_problem is not None:
+        message = (
+            "评测失败：知识库不可用"
+            f"（{_plain_safe(redact_paths(model_problem))}）"
+        )
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "skipped": False,
+                        "model_unavailable": True,
+                        "error": message,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(message)
         return 1
 
     # 空集合（初始化中断 / 片段被删空）在 knowledge_status 里仍是
@@ -4994,6 +5035,7 @@ def run_knowledge_dedupe_standalone(
                         "ok": True,
                         "dry_run": bool(dry_run),
                         "groups": plan,
+                        "planned": total_remove,
                         "would_remove": total_remove,
                         "removed": 0,
                     },
@@ -5021,6 +5063,7 @@ def run_knowledge_dedupe_standalone(
             "ok": not failed,
             "dry_run": False,
             "groups": plan,
+            "planned": total_remove,
             "would_remove": total_remove,
             "removed": removed,
             "skipped": skipped,

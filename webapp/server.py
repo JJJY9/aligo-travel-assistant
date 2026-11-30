@@ -6577,6 +6577,10 @@ def create_app(model: Any = None) -> FastAPI:
             result["truncated"] = len(plan) > MAX_DUPLICATE_GROUPS_FULL
             if result["truncated"]:
                 result["plan"] = plan[:MAX_DUPLICATE_GROUPS_FULL]
+        if "planned" in result and "would_remove" not in result:
+            # 与 CLI kb-dedupe --json 字段口径对齐：CLI 用 would_remove 表达
+            # 「将删除条数」，Web 历史字段是 planned。只追加兼容别名，不重命名
+            result["would_remove"] = result["planned"]
         for item in result.get("failed") or []:
             if isinstance(item, dict) and "error" in item:
                 item["error"] = redact_paths(item["error"])

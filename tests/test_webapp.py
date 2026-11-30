@@ -15315,6 +15315,7 @@ def test_knowledge_duplicates_cleanup_api(monkeypatch):
     data = preview.json()
     assert data["dry_run"] is True
     assert data["planned"] == 3
+    assert data["would_remove"] == data["planned"], "与 CLI kb-dedupe 字段口径对齐"
     assert data["plan"][0]["keep"] == 3, "每组保留最小 id"
     assert data["plan"][0]["remove"] == [7]
     assert "x-ratelimit-limit" in preview.headers
@@ -15326,6 +15327,7 @@ def test_knowledge_duplicates_cleanup_api(monkeypatch):
     assert applied.status_code == 200, applied.text
     result = applied.json()
     assert result["removed"] == 1
+    assert result["would_remove"] == result["planned"]
     assert result["skipped"][0]["id"] == 10
     assert result["failed"][0]["id"] == 11
     assert calls == [True, False], "dry_run 必须透传到服务层"
@@ -20647,7 +20649,7 @@ def test_knowledge_list_search_collapses_internal_whitespace(monkeypatch):
 
     rows = [{"id": 1, "content": "住宿 标准说明", "metadata": "{}"}]
     monkeypatch.setattr(
-        knowledge_admin, "_iter_all_rows", lambda client: rows
+        knowledge_admin, "_iter_all_rows", lambda client, **kwargs: rows
     )
     assert (
         knowledge_admin._list_documents(None, 20, 0, "住宿  标准", "")["total"]

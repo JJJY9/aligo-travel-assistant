@@ -13,6 +13,7 @@ import re
 import logging
 import threading
 import time
+import unicodedata
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -470,6 +471,33 @@ def _search_fold(text: object) -> str:
     return " ".join(str(text or "").split()).lower()
 
 
+# 全角字母 / 数字 / 表意空格：仅这些兼容字符需要 NFKC 兜底匹配，与会话
+# 搜索（utils/text_search）同一触发集合；全角标点不在此列，避免扩大匹配面
+_FULLWIDTH_ALNUM = re.compile("[０-９Ａ-Ｚａ-ｚ　]")
+
+
+def _search_hit(needle: str, text: object) -> bool:
+    """关键词命中判定（与折叠口径一致，含全角 / 半角 NFKC 兜底）。
+
+    查询与正文都不做 NFKC 时，全角数字 / 字母输入（「２０２６」「ＡＢＣ」）
+    无法命中半角正文——会话与行程搜索都有该兜底，知识面板此前是唯一缺口。
+    """
+    folded = _search_fold(text)
+    if needle in folded:
+        return True
+    if not (
+        _FULLWIDTH_ALNUM.search(needle) or _FULLWIDTH_ALNUM.search(folded)
+    ):
+        return False
+    normalized_needle = " ".join(
+        unicodedata.normalize("NFKC", needle).split()
+    ).lower()
+    normalized_text = " ".join(
+        unicodedata.normalize("NFKC", folded).split()
+    ).lower()
+    return normalized_needle in normalized_text
+
+
 def _list_documents(
     client: Any, limit: int, offset: int, query: str, category: str
 ) -> dict[str, Any]:
@@ -480,14 +508,18 @@ def _list_documents(
     start = max(0, int(offset))
     size = max(0, int(limit))
     if needle:
-        # 关键词要扫正文与元数据：保留全量物化路径（搜索本就低频）
+        # 关键词要扫正文与元数据：保留全量物化路径（搜索本就低频）。大库
+        # 全量扫描可达数秒，写者排队时按批让出读锁（与 BM25 扫描同口径），
+        # 否则并发写会误报「知识库正在写入」
         documents: list[dict[str, Any]] = [
             {
                 "id": int(row.get("id", 0) or 0),
                 "content": str(row.get("content", "")),
                 "metadata": _parse_metadata(row.get("metadata")),
             }
-            for row in _iter_all_rows(client)
+            for row in _iter_all_rows(
+                client, should_abort=knowledge_write_pending
+            )
         ]
         documents.sort(key=lambda item: item["id"], reverse=True)
         documents = [
@@ -495,10 +527,10 @@ def _list_documents(
             for doc in documents
             # 元数据只匹配值、不匹配键名与 JSON 结构字符：json.dumps 会把
             # title/source 等键名带进搜索文本，搜索这些词命中整库
-            if needle in _search_fold(doc["content"])
-            or needle
-            in _search_fold(
-                " ".join(str(value) for value in doc["metadata"].values())
+            if _search_hit(needle, doc["content"])
+            or _search_hit(
+                needle,
+                " ".join(str(value) for value in doc["metadata"].values()),
             )
         ]
         if wanted_category:
@@ -631,6 +663,16 @@ def _restore_pieces_with_sources(
 def _restore_pieces(parts: Any, fallback: str) -> list[str]:
     """还原分片（兼容包装）：只返回文本，见 ``_restore_pieces_with_sources``。"""
     return [piece for piece, _ in _restore_pieces_with_sources(parts, fallback)]
+
+
+def _normalize_imported_group(value: object) -> str:
+    """导入备份里的 group 规范化（strip + 长度上限，与 Web expect_group 同口径）。
+
+    备份可以是任意来源的 JSON（group 不一定是代码生成的 12 位 hex）：带首尾
+    空白或超过 200 字的 group 若原样入库，面板整份编辑回传的 expect_group
+    会被 schema 422 拒绝、或经单侧 strip 比较永远 409——该行从此无法编辑。
+    """
+    return str(value or "").strip()[:METADATA_VALUE_MAX_CHARS]
 
 
 def _validate_metadata_lengths(
@@ -841,8 +883,18 @@ def _document_info_from_row(row: dict[str, Any] | None) -> tuple[int, str]:
     return parts, str(meta.get("group") or "") if parts > 1 else ""
 
 
+def _group_incomplete(declared_parts: int, part_numbers: list[int]) -> bool:
+    """声明分片数与实际成员不符（缺片 / 重复 part 号）即为残缺组。"""
+    if declared_parts <= 1:
+        return False
+    valid = {part for part in part_numbers if 1 <= part <= declared_parts}
+    return len(valid) < declared_parts
+
+
 def _iter_all_rows(
-    client: Any, output_fields: list[str] | None = None
+    client: Any,
+    output_fields: list[str] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ):
     """遍历集合的全部行。
 
@@ -851,6 +903,9 @@ def _iter_all_rows(
 
     ``output_fields`` 可缩小投影（默认 id/content/metadata）：只做 id 排序
     与分页时传 ``["id"]`` / ``["id", "metadata"]``，避免把整库正文拉进内存。
+    ``should_abort`` 供持读锁的长扫描（关键词列表 / 导入预览）在写者
+    排队时尽快让出：每批前调用一次，返回 True 即抛「正在写入」503，
+    避免大库扫描把并发的写请求顶到 1 秒写锁预算之外。
     """
     iterator = client.query_iterator(
         collection_name=COLLECTION_NAME,
@@ -860,6 +915,10 @@ def _iter_all_rows(
     )
     try:
         while True:
+            if should_abort is not None and should_abort():
+                raise KnowledgeBusyError(
+                    "知识库有写操作在等待（正在写入），本次扫描请稍后重试"
+                )
             batch = iterator.next()
             if not batch:
                 break
@@ -884,23 +943,14 @@ def _group_member_ids(client: Any, group: str) -> list[int]:
     return members
 
 
-def _locked_user_snapshot(
-    client: Any, doc_id: int, group: str
-) -> tuple[str, dict[str, str]] | None:
-    """锁内读取文档当前拼接正文与用户元数据（调用方已持 _WRITE_LOCK，不得再取锁）。"""
-    details = _locked_user_snapshot_details(client, doc_id, group)
-    if details is None:
-        return None
-    return details[0], details[1]
-
-
 def _locked_user_snapshot_details(
     client: Any, doc_id: int, group: str, members: list[int] | None = None
-) -> tuple[str, dict[str, str], list[dict[str, str]]] | None:
-    """快照 + 组内逐片用户元数据（按 part 升序，供整组重建保留逐片元数据）。
+) -> tuple[str, dict[str, str], list[dict[str, str]], list[int]] | None:
+    """快照 + 组内逐片用户元数据 + 实际 part 号（按 part 升序）。
 
     ``members`` 供整组编辑在写锁内只扫描一次组成员：快照与随后计算旧分片
-    删除集复用同一列表，避免对全库重复全表扫描。
+    删除集复用同一列表，避免对全库重复全表扫描。第 4 项供「残缺组」判定：
+    原样保存捷径不能绕过整组重建，否则声明的缺片永远清不掉。
     """
 
     def _user_meta(raw: Any) -> dict[str, str]:
@@ -921,7 +971,7 @@ def _locked_user_snapshot_details(
         if not rows:
             return None
         meta = _user_meta(rows[0].get("metadata"))
-        return str(rows[0].get("content", "")), meta, [meta]
+        return str(rows[0].get("content", "")), meta, [meta], [1]
     pieces: list[tuple[int, str, dict[str, str]]] = []
     user_meta: dict[str, str] | None = None
     if members is None:
@@ -952,6 +1002,7 @@ def _locked_user_snapshot_details(
         "".join(text for _, text, _ in pieces),
         user_meta,
         [meta for _, _, meta in pieces],
+        [part_no for part_no, _, _ in pieces],
     )
 
 
@@ -1010,15 +1061,33 @@ def _apply_per_part_metadata(
     for index, document in enumerate(documents):
         if shrinking:
             base = dict(base_reference)
+            base_old = dict(base_reference)
         else:
             base = dict(
                 per_part_metas[index]
                 if index < len(per_part_metas)
                 else base_reference
             )
+            base_old = dict(base)
         for key in removed:
             base.pop(key, None)
         base.update(changed)
+        # 键数上限必须按「每个分片」复核：提交侧校验只针对被点击片的键集，
+        # 广播 changed 到键集不同的兄弟分片时可能写出 11 键记录（历史 >10
+        # 键记录不允许再新增键），该记录导出→导入会被 _bounded_metadata
+        # 静默截断。值长度不在此复核：标题的「(Part N)」后缀重写可能让恰好
+        # 200 字的标题变 201 字，按值长度重验会误拒合法编辑
+        user_keys = [
+            key for key in base if key not in _INTERNAL_META_KEYS
+        ]
+        if (
+            len(user_keys) > _METADATA_MAX_KEYS
+            and any(key not in base_old for key in user_keys)
+        ):
+            raise ValueError(
+                f"元数据最多 {_METADATA_MAX_KEYS} 个键（当前 {len(user_keys)} 个），"
+                "请合并或删除多余字段"
+            )
         title = base.get("title")
         if isinstance(title, str) and total > 1:
             match = _PART_TITLE_RE.match(title)
@@ -1079,6 +1148,11 @@ def update_document(
         )
     client = _client()
     _load_collection(client, COLLECTION_NAME)
+    if not _collection_exists():
+        # 库文件在但集合缺失（初始化的半初始化态）：后续 _get_agent 以
+        # create_if_missing=True 构造，会静默建出空集合并冷加载嵌入模型，
+        # 请求最终却 404——与 add_document 同口径在加载模型前明确拒绝
+        raise FileNotFoundError("知识库集合不存在（请先重新初始化）")
 
     def _edit_unchanged(
         snapshot: tuple[str, dict[str, str]],
@@ -1110,10 +1184,11 @@ def update_document(
                 # 写锁内仍以权威快照复核
                 raise LookupError("知识片段不存在")
             if parts == 1 or (parts > 1 and pre_group):
-                pre_snapshot = _locked_user_snapshot(
+                pre_details = _locked_user_snapshot_details(
                     client, int(doc_id), pre_group
                 )
-                if pre_snapshot is not None:
+                if pre_details is not None:
+                    pre_snapshot = (pre_details[0], pre_details[1])
                     existing_user_keys = {
                         str(key)
                         for key in pre_snapshot[1]
@@ -1122,7 +1197,12 @@ def update_document(
                     # 原样保留的既有超长键值不按新写入上限拒绝：否则历史
                     # 超长分类 / 元数据让该片段在面板上永远无法保存
                     existing_user_meta = dict(pre_snapshot[1])
-                    if _edit_unchanged(pre_snapshot):
+                    # 残缺组（声明 parts 大于实际成员）不能走原样保存捷径：
+                    # 面板已让用户确认「保存会重建整组并清除缺片」，判定
+                    # unchanged 直接返回会让缺片永远清不掉
+                    if _edit_unchanged(pre_snapshot) and not _group_incomplete(
+                        parts, pre_details[3]
+                    ):
                         return {
                             "status": "success",
                             "id": int(doc_id),
@@ -1179,7 +1259,7 @@ def update_document(
             )
         if (
             expect_group is not None
-            and str(expect_group).strip() != str(group or "")
+            and str(expect_group).strip() != str(group or "").strip()
         ):
             raise DocumentConflictError(
                 "知识片段已被其他会话修改（所属文档分组已变化），请刷新后重试"
@@ -1202,7 +1282,11 @@ def update_document(
         per_part_metas = (
             snapshot_details[2] if snapshot_details is not None else []
         )
-        if snapshot is not None and _edit_unchanged(snapshot):
+        if snapshot is not None and _edit_unchanged(snapshot) and not (
+            _group_incomplete(existing_parts, snapshot_details[3])
+            if snapshot_details is not None
+            else False
+        ):
             return {
                 "status": "success",
                 "id": int(doc_id),
@@ -1541,7 +1625,7 @@ def _regroup_exported_documents(
             continue
         metadata = item.get("metadata")
         metadata = metadata if isinstance(metadata, dict) else {}
-        group = str(metadata.get("group") or "")
+        group = _normalize_imported_group(metadata.get("group"))
         try:
             parts = _meta_int(metadata.get("parts"), 1)
         except (TypeError, ValueError, OverflowError):
@@ -2236,6 +2320,15 @@ def import_documents(
         return payload
     if not ignore_existing and not knowledge_db_path().exists():
         raise FileNotFoundError("知识库未初始化")
+    if not ignore_existing:
+        # 冷加载（进程启动后的第一次导入可达数秒）放在判重读锁 / 规划写锁
+        # 之外：此前在锁内触发，期间并发的检索 / 写入全部在 0.5s / 1s 锁
+        # 预算内被判成「知识库正在写入」（实际只是集合在加载）。预加载失败
+        # 不在这里报错：后续扫描 / 写入路径会给出权威错误
+        try:
+            _load_collection(_client(), COLLECTION_NAME)
+        except Exception:  # noqa: BLE001 - 失败由后续路径统一处理
+            logger.debug("导入前集合预加载失败", exc_info=True)
 
     # 先做与库内容无关的备份完整性校验，避免为坏备份加载嵌入模型（首次可能
     # 下载 bge-small-zh）；结构非法的分片组（声明异常 / 重复 part / 分片不全）

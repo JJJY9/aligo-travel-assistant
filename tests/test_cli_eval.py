@@ -95,6 +95,34 @@ def test_failure_when_agent_init_raises(monkeypatch):
     print("✓ RAG Agent 初始化失败 → 失败（退出码 1）")
 
 
+def test_model_problem_precheck_before_empty_and_agent(monkeypatch):
+    """模型缺失 + 空集合：先报模型原因，不构造 Agent、不误导去跑初始化。"""
+    from utils import embedding_model
+
+    monkeypatch.setattr(
+        knowledge_stats, "knowledge_status", lambda: _status(True, documents=0)
+    )
+    monkeypatch.setattr(
+        embedding_model,
+        "configured_embedding_problem",
+        lambda: "配置的本地嵌入模型路径不存在：/missing/model",
+    )
+
+    class _NoAgent:
+        def __init__(self, **kwargs):
+            raise AssertionError("模型缺失时不应构造 Agent")
+
+    monkeypatch.setattr(rag_knowledge_agent, "RAGKnowledgeAgent", _NoAgent)
+    code, out = _run(monkeypatch)
+    assert code == 1
+    assert "路径不存在" in out and "集合为空" not in out, out
+    code, out = _run(monkeypatch, as_json=True)
+    payload = json.loads(out)
+    assert code == 1 and payload["model_unavailable"] is True
+    assert "路径不存在" in payload["error"]
+    print("✓ eval 模型缺失先于空集合与 Agent 构造")
+
+
 def test_failure_when_agent_import_breaks(monkeypatch):
     """agents.rag_knowledge_agent 导入失败（依赖装坏）→ 友好失败而非 traceback。"""
     import sys as _sys
@@ -401,6 +429,8 @@ if __name__ == "__main__":
         test_collection_missing_is_failure,
         test_failure_on_infra_error,
         test_failure_when_agent_init_raises,
+
+        test_model_problem_precheck_before_empty_and_agent,
         test_failure_when_agent_import_breaks,
         test_error_detail_is_redacted,
         test_failure_when_search_backend_raises,

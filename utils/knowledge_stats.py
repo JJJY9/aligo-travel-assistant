@@ -89,6 +89,20 @@ def configured_dimension_mismatch(dimension: int | None) -> int | None:
     return configured if int(configured) != int(dimension) else None
 
 
+def configured_dimension_unverified(dimension: int | None) -> bool:
+    """集合维度可读、但无法从嵌入模型配置推断维度时返回 True。
+
+    供不加载嵌入模型的 CLI 健康门禁提示「维度未校验」，与 Web
+    ``/api/knowledge`` 的 ``dimension_unverified`` 字段同口径：维度推不出
+    不等于健康，也不等于不可用（HF 模型 ID 首次使用会联网下载）。
+    """
+    if dimension is None:
+        return False
+    if _configured_embedding_dim() is not None:
+        return False
+    return _configured_embedding_problem() is None
+
+
 def knowledge_status(
     db_path: str | Path | None = None,
     collection: str = DEFAULT_COLLECTION,
@@ -187,7 +201,19 @@ def knowledge_status(
                 # RAG 构造必失败，状态接口不能继续报 available=true
                 problem = _configured_embedding_problem()
                 if problem:
+                    if not detail_errors:
+                        # /api/knowledge 契约不返回本机绝对路径：完整原因
+                        # （含配置路径）只给 CLI / doctor（detail_errors=True）
+                        problem = (
+                            "配置的本地嵌入模型不可用（路径不存在），请检查 "
+                            "RAG_CONFIG['embedding_model'] 或下载对应模型"
+                        )
                     return {**payload, "available": False, "reason": problem}
+                if dimension is not None:
+                    # HF 模型 ID 等无法从本地目录推断维度的合法配置：不判
+                    # 不可用（首次使用会联网下载），但显式标记「维度未校验」，
+                    # 冷进程健康门禁与 doctor 的 WARN 口径不再相反
+                    payload["dimension_unverified"] = True
         if expected is not None and dimension is not None:
             payload["dimension_mismatch"] = int(dimension) != int(expected)
         return payload

@@ -190,6 +190,65 @@ def test_kb_status_empty_collection_is_failure(monkeypatch):
     print("✓ 空集合按不可用退出 1（文本 / JSON 同口径）")
 
 
+def test_kb_status_model_problem_precedes_empty_collection(monkeypatch):
+    """模型缺失 + 空集合：先报模型原因，不能让用户去跑必然失败的初始化。"""
+    from utils import embedding_model, knowledge_stats
+
+    monkeypatch.setattr(
+        knowledge_stats,
+        "knowledge_status",
+        lambda: {
+            "available": True,
+            "collection": "aligo_knowledge",
+            "documents": 0,
+            "path": "data/x.db",
+        },
+    )
+    monkeypatch.setattr(
+        embedding_model,
+        "configured_embedding_problem",
+        lambda: "配置的本地嵌入模型路径不存在：/missing/model",
+    )
+    code, out = _capture(cli.run_knowledge_status_standalone, False)
+    assert code == 1
+    assert "路径不存在" in out and "集合为空" not in out, out
+    print("✓ kb 文本模型缺失先于空集合提示")
+
+
+def test_kb_status_dimension_unverified_warning(monkeypatch):
+    """维度不可推断：JSON 标记未校验、文本 stderr 警告，退出码仍 0。"""
+    from utils import knowledge_stats
+
+    monkeypatch.setattr(
+        knowledge_stats,
+        "knowledge_status",
+        lambda: {
+            "available": True,
+            "collection": "aligo_knowledge",
+            "documents": 3,
+            "path": "data/x.db",
+            "dimension": 512,
+        },
+    )
+    monkeypatch.setattr(
+        knowledge_stats, "configured_dimension_mismatch", lambda dimension: None
+    )
+    monkeypatch.setattr(
+        knowledge_stats, "configured_dimension_unverified", lambda dimension: True
+    )
+    code, out = _capture(cli.run_knowledge_status_standalone, True)
+    payload = json.loads(out)
+    assert code == 0
+    assert payload["dimension_unverified"] is True
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code, out = _capture(cli.run_knowledge_status_standalone, False)
+    assert code == 0
+    assert "未校验向量维度" in err.getvalue(), err.getvalue()
+    print("✓ kb 维度不可推断时标记未校验（JSON / stderr 警告）")
+
+
 def test_health_missing_runtime_dependencies(monkeypatch):
     """运行时依赖导入失败时给出提示而不是对 None 调用。"""
     monkeypatch.setattr(cli, "init_agentscope", None)
@@ -326,6 +385,9 @@ if __name__ == "__main__":
         test_kb_status_flags_configured_dimension_mismatch,
         test_kb_status_flags_unavailable_local_model,
         test_kb_status_empty_collection_is_failure,
+
+        test_kb_status_model_problem_precedes_empty_collection,
+        test_kb_status_dimension_unverified_warning,
         test_health_missing_runtime_dependencies,
     ):
         mp = pytest.MonkeyPatch()

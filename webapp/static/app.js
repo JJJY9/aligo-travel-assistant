@@ -525,8 +525,9 @@ function highlightSnippet(text, query) {
   // （如 İ → i̇ 变成两个码点），用它算出的下标去切原文会错位
   let pattern = new RegExp(queryTokenPattern(needle), "gi");
   if (!pattern.test(source)) {
-    // 全角 / 半角兼容字符（输入法全角模式）：服务端有 NFKC 兜底命中，
-    // 前端按 NFKC 归一后的查询重试，避免「命中却没有高亮」
+    // 全角 / 半角兼容字符（输入法全角模式）：会话搜索与知识面板列表的
+    // 服务端匹配都有 NFKC 兜底，前端按 NFKC 归一后的查询重试，避免
+    // 「命中却没有高亮」
     const normalized = needle.normalize("NFKC");
     if (normalized === needle) return escapeHtml(source);
     pattern = new RegExp(queryTokenPattern(normalized), "gi");
@@ -7112,6 +7113,11 @@ async function refreshKnowledge() {
     chip.textContent = data.available
       ? `知识库 · ${Number(data.documents || 0).toLocaleString("zh-CN")} 片段`
       : `知识库 · ${data.reason || "不可用"}`;
+    if (data.dimension_unverified === true) {
+      // 无法从嵌入模型配置推断维度（如 HuggingFace 模型 ID 未下载）：
+      // 与 doctor 的 WARN 同口径，不能再显示成完全健康
+      chip.textContent += "（维度未校验）";
+    }
     els.knowledgeChip.appendChild(chip);
   } catch {
     if (seq !== kbStatusSeq) return;
@@ -7343,9 +7349,17 @@ function knowledgePreview(content, query) {
   // 预览里既看不到关键词也没有高亮（与服务端 _ci_find 同一口径；
   // 空白按词拆分匹配，覆盖服务端的空白折叠命中）
   const pattern = queryTokenPattern(needle);
-  const match = new RegExp(pattern, "i").exec(text);
+  let match = new RegExp(pattern, "i").exec(text);
   if (!match) {
-    return sliceCodePoints(text, 140);
+    // 全角 / 半角兼容字符（输入法全角模式）：服务端列表搜索有 NFKC 兜底
+    // 命中，预览窗口也要按归一后的查询重试，否则「命中却没有关键词窗口」
+    const normalized = needle.normalize("NFKC");
+    if (normalized !== needle) {
+      match = new RegExp(queryTokenPattern(normalized), "i").exec(text);
+    }
+    if (!match) {
+      return sliceCodePoints(text, 140);
+    }
   }
   const index = match.index;
   // UTF-16 下标换算成码点下标，避免窗口边界劈开 emoji 代理对
@@ -8370,7 +8384,24 @@ async function addKnowledgeDocument(event) {
       resetKnowledgeForm({ clear: false });
       refreshKnowledgeDocuments({ silentFailure: true });
     } else {
-      toast(error.message);
+      const status = Number((error && error.status) || 0);
+      // 超时 / 断连 / 网关 5xx：POST 可能已在服务端写入（新增没有内容去重，
+      // 重试会写入重复片段）；503（写锁忙 / 库未初始化）在写入前抛出，是
+      // 明确拒绝。与删除 / 导入 / 去重同口径：刷新对账，不自动重发
+      const unknownOutcome = !status || (status >= 500 && status !== 503);
+      const action = editingId ? "保存" : "添加";
+      if (unknownOutcome) {
+        toast(
+          `${action}结果未知：${error.message}（服务端可能已${action}，` +
+            "已刷新列表，请确认后再重试）",
+        );
+        await Promise.all([
+          refreshKnowledge(),
+          refreshKnowledgeDocuments({ silentFailure: true }),
+        ]);
+      } else {
+        toast(error.message);
+      }
     }
   } finally {
     state.kbSaving = false;
@@ -8607,18 +8638,29 @@ async function importKnowledgeFile() {
     ]);
   } catch (error) {
     const status = Number((error && error.status) || 0);
+    const message = String(error.message || "");
     const queueBusy =
       status === 503 &&
       // 与服务端 /api/knowledge/import 槽位繁忙文案（server.py
       // 「已有知识库导入任务在处理…」）精确对应；本函数只请求知识库导入
-      String(error.message || "").includes("导入任务在处理");
+      message.includes("导入任务在处理");
+    // 只有 PartialImportError（服务端已提交部分批次）才是「已部分写入」的
+    // 503；写锁忙 / 库未初始化 / 集合缺失都在写入前抛出，零写入
+    const partialWrite = status === 503 && message.includes("导入部分失败");
     if (imported > 0) {
       toast(`已导入 ${imported} 条后失败：${error.message}（重试会跳过已导入内容）`);
       await Promise.all([
         refreshKnowledge(),
         refreshKnowledgeDocuments({ silentFailure: true }),
       ]);
-    } else if (!queueBusy && (!status || status >= 500)) {
+    } else if (partialWrite) {
+      // 服务端文案已说明已提交的条数与「重试会跳过已导入内容」：只需刷新
+      toast(`${error.message}（已刷新列表）`);
+      await Promise.all([
+        refreshKnowledge(),
+        refreshKnowledgeDocuments({ silentFailure: true }),
+      ]);
+    } else if (!queueBusy && (!status || (status >= 500 && status !== 503))) {
       // 首批结果未知（客户端超时 / 代理 504 / 断连）：服务端导入在专用
       // 执行器里不可取消，该批可能已经写入——提示未知状态并刷新，
       // 不能让用户以为什么都没导入
