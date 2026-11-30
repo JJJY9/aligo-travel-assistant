@@ -576,6 +576,224 @@ def test_update_document_skips_unchanged_group_save(monkeypatch):
     print("✓ 多分片整份原样保存同样 no-op")
 
 
+def test_update_document_rejects_broadcast_over_key_budget(monkeypatch):
+    """整组编辑把新键广播到已满 10 键的兄弟分片时必须拒绝，不能写出 11 键记录。"""
+    from pathlib import Path
+
+    full_keys = {f"k{i}": f"v{i}" for i in range(10)}
+    rows = [
+        {
+            "id": 1,
+            "content": "甲" * 200,
+            "metadata": json.dumps(
+                {**full_keys, "group": "g-budget", "part": "1", "parts": "3"},
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "id": 2,
+            "content": "乙" * 200,
+            "metadata": json.dumps(
+                {
+                    **{f"k{i}": f"v{i}" for i in range(9)},
+                    "group": "g-budget",
+                    "part": "2",
+                    "parts": "3",
+                },
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "id": 3,
+            "content": "丙" * 200,
+            "metadata": json.dumps(
+                {
+                    **{f"k{i}": f"v{i}" for i in range(3)},
+                    "group": "g-budget",
+                    "part": "3",
+                    "parts": "3",
+                },
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    fake_client = _FakeMilvusClient(rows)
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake_client)
+    monkeypatch.setattr(knowledge_admin, "knowledge_db_path", lambda: Path(__file__))
+
+    class _NoWriteAgent:
+        def add_documents(self, *args, **kwargs):
+            raise AssertionError("元数据超限时不应写入分片")
+
+        def update_document(self, *args, **kwargs):
+            raise AssertionError("元数据超限时不应写入")
+
+    monkeypatch.setattr(knowledge_admin, "_get_agent", lambda: _NoWriteAgent())
+    submitted = {f"k{i}": f"v{i}" for i in range(9)}
+    submitted["title"] = "新增标题"
+    with pytest.raises(ValueError, match="最多 10 个键"):
+        knowledge_admin.update_document(
+            2, "甲" * 200 + "乙" * 200 + "丙" * 200, submitted
+        )
+    print("✓ 整组编辑广播新键不越过逐片 10 键上限")
+
+
+def test_update_document_rebuilds_incomplete_group_on_unchanged_save(monkeypatch):
+    """残缺组（声明 3 片、实际 2 片）原样保存不能走 unchanged 捷径。"""
+    from pathlib import Path
+
+    rows = [
+        {
+            "id": 1,
+            "content": "甲",
+            "metadata": json.dumps(
+                {"group": "g-miss", "part": "1", "parts": "3", "category": "交通"},
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "id": 3,
+            "content": "乙",
+            "metadata": json.dumps(
+                {"group": "g-miss", "part": "3", "parts": "3", "category": "交通"},
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    fake_client = _FakeMilvusClient(rows)
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake_client)
+    monkeypatch.setattr(knowledge_admin, "knowledge_db_path", lambda: Path(__file__))
+
+    class _Agent:
+        def __init__(self):
+            self.updated = []
+
+        def add_documents(self, *args, **kwargs):
+            raise AssertionError("单片重建不应新增分片")
+
+        def update_document(self, doc_id, content, metadata):
+            self.updated.append((doc_id, content, metadata))
+            return {"status": "success", "id": doc_id}
+
+    agent = _Agent()
+    monkeypatch.setattr(knowledge_admin, "_get_agent", lambda: agent)
+    result = knowledge_admin.update_document(1, "甲乙", {"category": "交通"})
+    assert not result.get("unchanged"), result
+    assert agent.updated, "残缺组必须真正重建"
+    assert result.get("removed_ids") == [3], result
+    print("✓ 残缺多分片组原样保存也会重建并清除缺片")
+
+
+def test_update_document_rejects_missing_collection(monkeypatch):
+    """半初始化库（文件在、集合缺失）不能先建空集合再 404，与新增同口径拒绝。"""
+    from pathlib import Path
+
+    class _Client:
+        def load_collection(self, name):
+            pass
+
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: _Client())
+    monkeypatch.setattr(knowledge_admin, "knowledge_db_path", lambda: Path(__file__))
+    monkeypatch.setattr(knowledge_admin, "_collection_exists", lambda: False)
+    monkeypatch.setattr(
+        knowledge_admin,
+        "_get_agent",
+        lambda: (_ for _ in ()).throw(AssertionError("半初始化时不应加载嵌入模型")),
+    )
+    with pytest.raises(FileNotFoundError, match="集合不存在"):
+        knowledge_admin.update_document(1, "新内容", {"category": "测试"})
+    print("✓ 半初始化知识库更新被明确拒绝（不静默建集合）")
+
+
+def test_update_document_accepts_padded_legacy_group_snapshot(monkeypatch):
+    """库内遗留带首尾空白的 group：面板回传 strip 后的 expect_group 不应 409。"""
+    from pathlib import Path
+
+    rows = [
+        {
+            "id": 1,
+            "content": "甲",
+            "metadata": json.dumps(
+                {"group": " g2 ", "part": "1", "parts": "2", "category": "交通"},
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "id": 2,
+            "content": "乙",
+            "metadata": json.dumps(
+                {"group": " g2 ", "part": "2", "parts": "2", "category": "交通"},
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    fake_client = _FakeMilvusClient(rows)
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake_client)
+    monkeypatch.setattr(knowledge_admin, "knowledge_db_path", lambda: Path(__file__))
+
+    class _Agent:
+        def add_documents(self, *args, **kwargs):
+            raise AssertionError("单片重建不应新增分片")
+
+        def update_document(self, doc_id, content, metadata):
+            return {"status": "success", "id": doc_id}
+
+    monkeypatch.setattr(knowledge_admin, "_get_agent", lambda: _Agent())
+    result = knowledge_admin.update_document(
+        1, "甲乙!", {"category": "交通"}, expect_group="g2"
+    )
+    assert result["status"] == "success", result
+    print("✓ 遗留空白 group 的 expect_group 比较两侧同口径")
+
+
+def test_list_documents_matches_fullwidth_query(monkeypatch):
+    """全角数字 / 字母查询应命中半角正文（NFKC 兜底），反之亦然。"""
+    rows = [
+        {
+            "id": 1,
+            "content": "会议在2026年3月举行",
+            "metadata": '{"title": "ABC 平台"}',
+        },
+        {"id": 2, "content": "报销标准在２０２６年调整", "metadata": "{}"},
+    ]
+    fake = _FakeMilvusClient(rows)
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake)
+    assert knowledge_admin.list_documents(query="２０２６")["total"] == 2
+    assert knowledge_admin.list_documents(query="２６年")["total"] == 2
+    assert knowledge_admin.list_documents(query="ＡＢＣ")["total"] == 1
+    assert knowledge_admin.list_documents(query="2026")["total"] == 2
+    assert knowledge_admin.list_documents(query="abc")["total"] == 1
+    print("✓ 知识搜索全角 / 半角 NFKC 兜底")
+
+
+def test_iter_all_rows_aborts_when_writer_waiting(monkeypatch):
+    """持读锁的长扫描在写者排队时按批让出，避免并发写误报「正在写入」。"""
+    rows = [{"id": i, "content": "x", "metadata": "{}"} for i in range(1, 6)]
+    fake = _FakeMilvusClient(rows)
+    with pytest.raises(knowledge_admin.KnowledgeBusyError, match="正在写入"):
+        list(knowledge_admin._iter_all_rows(fake, should_abort=lambda: True))
+    assert len(list(knowledge_admin._iter_all_rows(fake))) == len(rows)
+
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake)
+    monkeypatch.setattr(
+        knowledge_admin, "knowledge_write_pending", lambda: True
+    )
+    with pytest.raises(knowledge_admin.KnowledgeBusyError, match="正在写入"):
+        knowledge_admin.list_documents(query="x")
+    # 读锁随异常释放：紧随其后的写锁应立即可得
+    with knowledge_admin._write_lock(timeout=0.2):
+        pass
+    print("✓ 长扫描在写者排队时让出读锁")
+
+
+def test_normalize_imported_group_strips_and_bounds(monkeypatch):
+    """导入备份的 group 规范化：空白与超长组不再让面板编辑永久 422/409。"""
+    assert knowledge_admin._normalize_imported_group("  g2  ") == "g2"
+    assert len(knowledge_admin._normalize_imported_group("g" * 250)) == 200
+    assert knowledge_admin._normalize_imported_group(None) == ""
+    print("✓ 导入 group 规范化（strip + 200 字上限）")
+
+
 def test_delete_document_checks_existence(monkeypatch):
     fake = _FakeMilvusClient([{"id": 5, "content": "x", "metadata": "{}"}])
     monkeypatch.setattr(knowledge_admin, "_client", lambda: fake)
@@ -4638,6 +4856,14 @@ if __name__ == "__main__":
         test_add_document_rechecks_limit_inside_write_lock,
         test_update_document_enforces_export_row_limit,
         test_collection_row_count_reads_stats_and_tolerates_failure,
+
+        test_update_document_rejects_broadcast_over_key_budget,
+        test_update_document_rebuilds_incomplete_group_on_unchanged_save,
+        test_update_document_rejects_missing_collection,
+        test_update_document_accepts_padded_legacy_group_snapshot,
+        test_list_documents_matches_fullwidth_query,
+        test_iter_all_rows_aborts_when_writer_waiting,
+        test_normalize_imported_group_strips_and_bounds,
     ):
         mp = pytest.MonkeyPatch()
         try:

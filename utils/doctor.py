@@ -749,6 +749,16 @@ def check_knowledge_base(db_path: Path | str | None = None) -> CheckResult:
             "与当前嵌入模型不一致，请重新初始化知识库",
         )
     collection_dim = status.get("dimension")
+    if collection_dim is None:
+        # 维度读不到（describe_collection 失败 / 旧客户端）同样不能判 ok：
+        # 否则换模型未重建、模型缺失等维度问题在该环境下完全不可见（假绿）
+        return CheckResult(
+            "RAG 知识库",
+            STATUS_WARN,
+            f"已初始化 {count} 个片段；无法读取集合维度"
+            "（describe_collection 失败或客户端不支持），无法校验向量维度"
+            "（换模型未重建时检索会失败）",
+        )
     if collection_dim:
         # 全新 CLI 进程没有已加载的嵌入模型（peek 恒为 None）：改读模型
         # 目录的配置推断维度（不加载 torch），换模型后 doctor 不再假绿

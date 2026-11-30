@@ -82,6 +82,9 @@ def test_knowledge_preview_locates_hits_in_original_text():
     assert results["tabbed"]["contains"], (
         "正文用 Tab 分隔时，单空格查询同样要定位到关键词"
     )
+    assert results["fullwidth"]["contains"], (
+        "服务端 NFKC 兜底命中全角查询时，预览窗口必须定位到半角关键词"
+    )
     print("✓ 知识库预览原文定位（İ / emoji / 元字符 / 空白折叠）")
 
 
@@ -1923,6 +1926,40 @@ def test_kb_import_busy_not_reported_as_partial_write():
     print("✓ 导入槽位繁忙不冒充部分写入")
 
 
+def test_kb_import_zero_write_503_not_reported_as_partial_write():
+    """写锁忙 / 库未初始化的 503 是零写入拒绝：不提示「可能已写入」也不刷新。"""
+    results = _run_harness("kbImportZeroWrite503")
+    for key in ("lockBusy", "uninitialized"):
+        case = results[key]
+        assert not any("可能已写入" in t for t in case["toasts"]), case
+        assert case["refreshCalls"] == 0, case
+    partial = results["partial"]
+    assert any("已刷新列表" in t for t in partial["toasts"]), partial
+    assert not any("可能已写入" in t for t in partial["toasts"]), partial
+    assert partial["refreshCalls"] == 2, partial
+    print("✓ 导入零写入 503 不冒充部分写入，部分失败仍刷新")
+
+
+def test_kb_add_unknown_outcome_refreshes_without_resend():
+    """新增超时 / 504：刷新对账并提示结果未知；503 明确拒绝；均不自动重发。"""
+    results = _run_harness("kbAddUnknownOutcome")
+    timeout = results["timeout"]
+    assert any(
+        "添加结果未知" in t and "可能已添加" in t for t in timeout["toasts"]
+    ), timeout
+    assert timeout["refresh"] == 2, timeout
+    assert timeout["posts"] == 1, "不能自动重发"
+    assert timeout["content"] == "冷启动片段", "草稿必须保留"
+    assert timeout["saving"] is False
+    gateway = results["gateway"]
+    assert any("添加结果未知" in t for t in gateway["toasts"]), gateway
+    assert gateway["refresh"] == 2 and gateway["posts"] == 2, gateway
+    busy = results["busy"]
+    assert busy["refresh"] == 0, busy
+    assert busy["toasts"] == ["知识库正在写入，请稍后重试"], busy
+    print("✓ 新增结果未知时刷新对账且不自动重发")
+
+
 def test_kb_delete_stale_400_refreshes_list():
     """删除返回 400（结构冲突）：提示并刷新列表，行不本地删除。"""
     results = _run_harness("kbDeleteStale400")
@@ -2171,6 +2208,7 @@ def test_knowledge_refresh_race_and_busy_chip():
     assert results["chip_count"] == 1, "旧响应不能重复绘制 chip"
     assert results["chip_after_busy"] == "知识库 · 142 片段", results
     assert results["chip_count_after_busy"] == 1, "正在写入不应新增错误 chip"
+    assert results["chip_after_dim"] == "知识库 · 5 片段（维度未校验）", results
     assert results["category_texts"][-1] == "A（2）", results["category_texts"]
     print("✓ 知识库 chip / 分类刷新竞态守卫")
 
@@ -2394,6 +2432,8 @@ if __name__ == "__main__":
     test_kb_save_keeps_legacy_edit_disabled()
     test_leave_filtered_view_on_first_send()
     test_knowledge_refresh_race_and_busy_chip()
+    test_kb_import_zero_write_503_not_reported_as_partial_write()
+    test_kb_add_unknown_outcome_refreshes_without_resend()
     test_copy_label_and_regenerate_prefix_limits()
     test_echo_false_http_error_removes_previous_user_bubble()
     test_metrics_late_response_and_failure_do_not_override()

@@ -388,6 +388,11 @@ function scenarioPreview(source) {
     "前文 ".repeat(80) + "住宿\t标准说明" + " 后文".repeat(80),
     "住宿 标准"
   );
+  // 全角查询对半角正文：服务端列表搜索有 NFKC 兜底命中，预览窗口必须同样定位
+  const fullwidth = run(
+    "前文 ".repeat(80) + "会议在2026年3月举行" + " 后文".repeat(80),
+    "２０２６"
+  );
   return {
     dotted: { text: dotted, contains: dotted.includes("needle") },
     emoji: {
@@ -399,6 +404,7 @@ function scenarioPreview(source) {
     plain: { contains: plain.includes("目标关键词") },
     whitespace: { contains: whitespace.includes("住宿 标准") },
     tabbed: { contains: tabbed.includes("住宿\t标准") },
+    fullwidth: { contains: fullwidth.includes("2026") },
   };
 }
 
@@ -2649,6 +2655,101 @@ async function scenarioKbImportBusy(source) {
     buttonText: run("els.kbImport.textContent"),
     disabled: run("els.kbImport.disabled"),
   };
+}
+
+async function scenarioKbImportZeroWrite503(source) {
+  // 写锁忙 / 库未初始化 / 集合缺失的 503 都是零写入拒绝：不能冒充
+  // 「服务端可能已写入部分片段」；只有 PartialImportError 才算部分写入
+  const runCase = async (message) => {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      els.kbImport = { textContent: "", disabled: false };
+      els.kbImportFile = {
+        value: "x",
+        files: [{
+          size: 100,
+          arrayBuffer: async () => new TextEncoder().encode(
+            JSON.stringify([{ content: "片段" }]),
+          ),
+        }],
+      };
+      els.memorySheet = { hidden: false };
+      globalThis.__refreshCalls = 0;
+      refreshKnowledge = async () => { __refreshCalls += 1; };
+      refreshKnowledgeDocuments = async () => { __refreshCalls += 1; };
+      confirm = () => true;
+      state.kbImporting = false;
+    `);
+    const promise = run("importKnowledgeFile()");
+    const preview = await waitRequest(env);
+    preview.resolve({ would_import: 1, skipped: 0 });
+    const imp = await waitRequest(env);
+    imp.reject(Object.assign(new Error(message), { status: 503 }));
+    await promise;
+    return {
+      toasts: run("__toasts.slice()"),
+      refreshCalls: run("__refreshCalls"),
+    };
+  };
+  const lockBusy = await runCase(
+    "知识库正在写入（导入 / 编辑 / 删除 / 导出等操作进行中），请稍后重试",
+  );
+  const uninitialized = await runCase("知识库未初始化（先运行初始化脚本）");
+  const partial = await runCase(
+    "导入部分失败：已提交 3 条知识片段；重试会跳过已导入内容",
+  );
+  return { lockBusy, uninitialized, partial };
+}
+
+async function scenarioKbAddUnknownOutcome(source) {
+  // 新增超时 / 504：POST 可能已在服务端写入（无内容去重），必须刷新对账并
+  // 提示结果未知；明确拒绝（503 写锁忙）不刷新；不自动重发
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.kbSaving = false;
+    state.kbEditingId = null;
+    state.kbEditingGroupParts = 0;
+    els.kbContent.value = "冷启动片段";
+    els.kbCategory.value = "交通";
+    els.kbContent.setSelectionRange = () => {};
+    globalThis.__toasts = [];
+    toast = (message) => __toasts.push(String(message));
+    globalThis.__refresh = 0;
+    refreshKnowledge = async () => { __refresh += 1; };
+    refreshKnowledgeDocuments = async () => { __refresh += 1; };
+    globalThis.__posts = 0;
+    globalThis.__nextError = new Error("请求超时，请稍后重试");
+    getJSON = (url, options) => {
+      if (options && options.method === "POST") {
+        __posts += 1;
+        return Promise.reject(__nextError);
+      }
+      return Promise.resolve({});
+    };
+  `);
+  await run("addKnowledgeDocument({ preventDefault() {} })");
+  const timeout = run(
+    "({ toasts: __toasts.slice(), refresh: __refresh, posts: __posts, content: els.kbContent.value, category: els.kbCategory.value, saving: state.kbSaving })"
+  );
+  run(`
+    globalThis.__toasts = [];
+    __refresh = 0;
+    __nextError = Object.assign(new Error("Bad Gateway"), { status: 504 });
+    els.kbContent.value = "冷启动片段";
+  `);
+  await run("addKnowledgeDocument({ preventDefault() {} })");
+  const gateway = run("({ toasts: __toasts.slice(), refresh: __refresh, posts: __posts })");
+  run(`
+    globalThis.__toasts = [];
+    __refresh = 0;
+    __nextError = Object.assign(new Error("知识库正在写入，请稍后重试"), { status: 503 });
+    els.kbContent.value = "冷启动片段";
+  `);
+  await run("addKnowledgeDocument({ preventDefault() {} })");
+  const busy = run("({ toasts: __toasts.slice(), refresh: __refresh })");
+  return { timeout, gateway, busy };
 }
 
 async function scenarioKbDeleteStale400(source) {
@@ -7420,11 +7521,24 @@ async function scenarioKnowledgeRefreshRace(source) {
   const categoryTexts = run(
     "els.kbCategoryFilter.children.map((node) => node.textContent)"
   );
+  // 维度不可推断（HF 模型 ID 等）：chip 追加「维度未校验」，不能显示成完全健康
+  run(`
+    __dim = [];
+    getJSON = (url) => new Promise((resolve) => { __dim.push(resolve); });
+  `);
+  const dim = run("refreshKnowledge()");
+  await tick();
+  run("__dim[0]({ available: true, documents: 5, dimension_unverified: true });");
+  await dim;
+  const chipAfterDim = run(
+    "els.knowledgeChip.children.length ? els.knowledgeChip.children[els.knowledgeChip.children.length - 1].textContent : ''"
+  );
   return {
     chip_text: chipText,
     chip_count: chipCount,
     chip_after_busy: chipAfterBusy,
     chip_count_after_busy: chipCountAfterBusy,
+    chip_after_dim: chipAfterDim,
     category_texts: categoryTexts,
   };
 }
@@ -7906,6 +8020,10 @@ async function main() {
     payload = await scenarioKbCategoryDraft(source);
   } else if (scenario === "kbImportBusy") {
     payload = await scenarioKbImportBusy(source);
+  } else if (scenario === "kbImportZeroWrite503") {
+    payload = await scenarioKbImportZeroWrite503(source);
+  } else if (scenario === "kbAddUnknownOutcome") {
+    payload = await scenarioKbAddUnknownOutcome(source);
   } else if (scenario === "kbDeleteStale400") {
     payload = await scenarioKbDeleteStale400(source);
   } else if (scenario === "downloadGuards") {
