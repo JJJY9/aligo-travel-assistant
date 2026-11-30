@@ -11,12 +11,14 @@ import hashlib
 import io
 import logging
 import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 
 from utils.console import strip_terminal_controls
 from utils.json_safe import sanitize_json
+from utils.timestamps import chronological_key
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +28,13 @@ _FORMULA_CHARS = ("=", "+", "-", "@")
 # 空白 / 换行再把后续内容当公式求值
 _FORMULA_PREFIXES = _FORMULA_CHARS + ("\t", "\r", "\n")
 
-# 身份日期形态：分隔符兼容历史数据的 /（2026/3/12），\d 兼容非 ASCII 数字
-# （int() 会把它们解析成等价数值，输出再统一格式化为纯 ASCII）
-_IDENTITY_DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+# 身份日期形态：分隔符兼容历史数据的 /（2026/3/12）、点号与中文写法
+# （2026.3.12 / 2026年3月12日 / 12号：与 utils.trip_sort 的面板排序口径
+# 一致，否则备份恢复保真的这类日期在 ICS 里不生成事件、HTML 排到最底），
+# \d 兼容非 ASCII 数字（int() 会把它们解析成等价数值，输出统一为 ASCII）
+_IDENTITY_DATE_RE = re.compile(
+    r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?"
+)
 
 # X-ALIGO-TRIP-END 携带的原始返程日期上限（导入端同值）：附加属性是回导
 # 身份键的唯一载体，超出 100 字字段上限的脏值若不携带，回导会把返程压成
@@ -57,13 +63,14 @@ def _identity_projection(text: str) -> str:
 
 
 def normalize_identity_date(value: Any) -> str:
-    """日期归一：YYYY-M-D / YYYY/M/D 补零为纯 ASCII 的 YYYY-MM-DD。
+    """日期归一：YYYY-M-D / YYYY/M/D / YYYY.M.D / YYYY年M月D日 补零为 ISO。
 
-    历史数据可能保留未补零写法（2026-1-5）或斜杠写法（2026/3/12：备份
-    恢复按保真优先原样保留），存储去重与导入端都按补零后的 ISO 日期比对；
-    导出（CSV / ICS）也用它——否则这些日期在导出再导入时会被严格格式
-    校验整行 / 整事件跳过，造成静默丢行程。非 ASCII 数字日期（\\d 匹配）
-    经 int() 归一为等价 ASCII 日期，避免混合字符集绕过去重口径。
+    历史数据可能保留未补零写法（2026-1-5）、斜杠写法（2026/3/12：备份
+    恢复按保真优先原样保留）或中文 / 点号写法（2026年3月12日、2026.3.12，
+    面板排序本就按这些口径识别），存储去重与导入端都按补零后的 ISO 日期
+    比对；导出（CSV / ICS / HTML）也用它——否则这些日期在导出再导入时
+    会被严格格式校验整行 / 整事件跳过，造成静默丢行程。非 ASCII 数字日期
+    （\\d 匹配）经 int() 归一为等价 ASCII 日期，避免混合字符集绕过去重口径。
 
     无法识别或范围非法的值（待定 / 2026-13-40）原样返回（已做导出清洗
     投影）；日期身份是否成立由调用方决定。放在本模块供 trip_import 反向
@@ -156,14 +163,43 @@ def _csv_safe(value: object) -> str:
     return "'" + text if _needs_quote_guard(text) else text
 
 
+def _export_order_key(
+    trip: dict[str, Any],
+) -> tuple[int, datetime, str, str]:
+    """CSV / ICS / HTML 共用的导出排序键：按出发日期倒序。
+
+    可解析日期在前、非法 / 缺失日期置后（中文按字典序排在 ASCII 之后，
+    倒序会顶到台账最上方冒充最新行程）；同日按 timestamp 新→旧，与
+    面板 / CLI 的 trip_sort_key 同一口径；trip_id 仅作同时间戳兜底
+    （历史 id 可能是 ``t-test`` 之类的字符串，不能 int()）。
+
+    出发日期先归一再解析：未补零的历史日期（2026-1-5）按字典序会排到
+    2026-01-06 之后。三格式共用本键，避免同一次导出 CSV 与 HTML 行序
+    相反。
+    """
+    text = normalize_identity_date(trip.get("start_date"))
+    parsed = None
+    if text:
+        try:
+            parsed = datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            parsed = None
+    return (
+        1 if parsed is not None else 0,
+        parsed or datetime.min,
+        chronological_key(str(trip.get("timestamp") or "")),
+        str(trip.get("trip_id") or ""),
+    )
+
+
 def render_trips_csv(trips: list[dict[str, Any]]) -> str:
-    """把行程列表渲染为带 BOM 的 CSV 文本（含表头）。"""
+    """把行程列表渲染为带 BOM 的 CSV 文本（含表头，按出发日期倒序）。"""
     buffer = io.StringIO()
     # 固定用 \n 作行结束符：Windows 文本模式写文件时会把 \n 翻译成 \r\n，
     # csv.writer 默认的 \r\n 会被二次翻译成 \r\r\n 并多出空记录
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(["出发地", "目的地", "出发日期", "返程日期", "目的"])
-    for trip in trips:
+    for trip in sorted(trips, key=_export_order_key, reverse=True):
         writer.writerow(
             [
                 _csv_safe(trip.get("origin")),
@@ -190,10 +226,23 @@ def _ics_date(value: str) -> str | None:
 
 
 _UID_TOKEN_RE = re.compile(r"[0-9a-f]{16}")
+# 本工具导出的完整日历 UID：导入时原样作为 uid_token 保存，重新导出即可
+# 逐字复用同一 UID（换机 / 重建库后日历不会把同一行程当新事件）
+_CALENDAR_UID_RE = re.compile(r"aligo-[0-9a-f]{16}@aligo\.local")
+
+# 备份恢复的私有标记：该行在备份里没有合法 uid_token（升级前导出的备份）。
+# 保存层见到标记不得补发随机 token——恢复备份不是日期 / 路线改写，补发
+# 会让整库日历 UID 一次性切换、客户端把全部行程当新事件追加。标记只活在
+# 导入 / 保存的中间字典里，落盘前必须 pop。
+LEGACY_UID_KEY = "_legacy_uid"
 
 
 def normalized_uid_token(value: Any) -> str:
-    """行程的不可变 UID 标识（16 位小写十六进制）；非法 / 缺失返回空串。
+    """行程的不可变 UID 标识；非法 / 缺失返回空串。
+
+    合法形态：16 位小写十六进制（本工具发放的 token），或本工具导出的
+    完整 UID（``aligo-<16hex>@aligo.local``，从 ICS 导入时原样保存，
+    再导出直接复用，避免换机后 UID 变化）。
 
     日历客户端把 UID 当作事件身份：同一行程编辑日期 / 路线后重新导出
     若换了 UID，客户端会新增一条事件而不是更新原事件。存储层为每条行程
@@ -202,7 +251,14 @@ def normalized_uid_token(value: Any) -> str:
     路线时由存储层补发。
     """
     text = str(value or "")
-    return text if _UID_TOKEN_RE.fullmatch(text) else ""
+    if _UID_TOKEN_RE.fullmatch(text) or _CALENDAR_UID_RE.fullmatch(text):
+        return text
+    return ""
+
+
+def is_calendar_uid(value: Any) -> bool:
+    """是否本工具导出的完整日历 UID（用于导入端识别与复用）。"""
+    return bool(_CALENDAR_UID_RE.fullmatch(str(value or "")))
 
 
 def legacy_uid_inputs(trip: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -333,36 +389,41 @@ def _trip_ics_event_lines(trip: dict[str, Any], user_id: str) -> list[str] | Non
     # 时退回旧的内容摘要公式：既有导出字节与 UID 完全不变（升级不会让
     # 已加入日历的事件重复）；下次真正改动日期 / 路线时存储层补发 token。
     token = normalized_uid_token(trip.get("uid_token"))
-    if token:
-        uid_source = ":".join(
-            [
-                _clean_trip_value(user_id),
-                _clean_trip_value(trip.get("trip_id") or "trip"),
-                token,
-            ]
-        )
+    if is_calendar_uid(token):
+        # 从 ICS 导入的完整 UID（换机 / 重建库后同一行程）：逐字复用，
+        # 日历客户端按原 UID 更新事件而不是新增
+        uid = token
     else:
-        # 旧公式：同时包含行程内容（删除最新行程后 id 可能被复用，
-        # 仅用 trip_id 会让新行程覆盖日历里已存在的旧事件）。
-        # legacy_uid_inputs 与存储层补发 token 的判据共用同一投影
-        legacy_origin, legacy_destination, legacy_start, legacy_end = (
-            legacy_uid_inputs(trip)
-        )
-        uid_source = ":".join(
-            [
-                # 全部经 _clean_trip_value：历史脏数据里的孤立代理项会让
-                # uid_source.encode("utf-8") 抛 UnicodeEncodeError（整个导出 500）
-                _clean_trip_value(user_id),
-                _clean_trip_value(trip.get("trip_id") or "trip"),
-                # 只用于摘要：转义后的值保证不会把换行带进 UID 行
-                _ics_escape(legacy_origin),
-                _ics_escape(legacy_destination),
-                legacy_start,
-                legacy_end,
-            ]
-        )
-    uid_digest = hashlib.sha1(uid_source.encode("utf-8")).hexdigest()[:16]
-    uid = f"aligo-{uid_digest}@aligo.local"
+        if token:
+            uid_source = ":".join(
+                [
+                    _clean_trip_value(user_id),
+                    _clean_trip_value(trip.get("trip_id") or "trip"),
+                    token,
+                ]
+            )
+        else:
+            # 旧公式：同时包含行程内容（删除最新行程后 id 可能被复用，
+            # 仅用 trip_id 会让新行程覆盖日历里已存在的旧事件）。
+            # legacy_uid_inputs 与存储层补发 token 的判据共用同一投影
+            legacy_origin, legacy_destination, legacy_start, legacy_end = (
+                legacy_uid_inputs(trip)
+            )
+            uid_source = ":".join(
+                [
+                    # 全部经 _clean_trip_value：历史脏数据里的孤立代理项会让
+                    # uid_source.encode("utf-8") 抛 UnicodeEncodeError（整个导出 500）
+                    _clean_trip_value(user_id),
+                    _clean_trip_value(trip.get("trip_id") or "trip"),
+                    # 只用于摘要：转义后的值保证不会把换行带进 UID 行
+                    _ics_escape(legacy_origin),
+                    _ics_escape(legacy_destination),
+                    legacy_start,
+                    legacy_end,
+                ]
+            )
+        uid_digest = hashlib.sha1(uid_source.encode("utf-8")).hexdigest()[:16]
+        uid = f"aligo-{uid_digest}@aligo.local"
 
     lines = [
         "BEGIN:VEVENT",
@@ -471,29 +532,7 @@ def render_trips_html(trips: list[dict[str, Any]], user_id: str) -> str:
     def esc(value: object) -> str:
         return _html.escape(_clean_trip_value(value))
 
-    def sort_key(
-        trip: dict[str, Any],
-    ) -> tuple[int, datetime, str]:
-        # trip_id 是 "trip_N" 字符串：同一天内按 id 文本倒序即可，不能 int()。
-        # 出发日期先归一再排序：未补零的历史日期（2026-1-5）按字典序会排到
-        # 2026-01-06 之后。备份恢复会保真保留无法解析的日期（「待定」/
-        # 「2026-02-30」）：这些值不能按原文参与字典序（中文排在 ASCII
-        # 之后，倒序后会顶到台账最上方、冒充最新行程），统一置于可解析
-        # 日期之后。
-        text = normalize_identity_date(trip.get("start_date"))
-        parsed = None
-        if text:
-            try:
-                parsed = datetime.strptime(text, "%Y-%m-%d")
-            except ValueError:
-                parsed = None
-        return (
-            1 if parsed is not None else 0,
-            parsed or datetime.min,
-            str(trip.get("trip_id") or ""),
-        )
-
-    ordered = sorted(trips, key=sort_key, reverse=True)
+    ordered = sorted(trips, key=_export_order_key, reverse=True)
     rows: list[str] = []
     for trip in ordered:
         start = normalize_identity_date(trip.get("start_date")) or "日期未记录"
@@ -554,10 +593,11 @@ def render_trips_html(trips: list[dict[str, Any]], user_id: str) -> str:
 
 
 def render_trips_ics(trips: list[dict[str, Any]], user_id: str) -> str:
-    """把全部行程渲染为一个 iCalendar 文件（缺少出发日期的行程跳过）。"""
+    """把全部行程渲染为一个 iCalendar 文件（按出发日期倒序，缺日期跳过）。"""
+    ordered = sorted(trips, key=_export_order_key, reverse=True)
     events = [
         event
-        for event in (_trip_ics_event_lines(trip, user_id) for trip in trips)
+        for event in (_trip_ics_event_lines(trip, user_id) for trip in ordered)
         if event is not None
     ]
     return _ics_calendar(events)
@@ -581,6 +621,51 @@ def count_ics_events(text: str) -> int:
 
 
 def trip_ics_end_unparsable(trip: dict[str, Any]) -> bool:
-    """返程日期存在但无法解析：ICS 会按单日导出，CLI 需要提示用户。"""
+    """返程日期存在但无法解析：ICS 会按单日导出，CLI 需要提示用户。
+
+    出发日期也不可解析的行程根本不会生成事件（``_trip_ics_event_lines``
+    返回 None），不能再计入该统计——否则「跳过缺少出发日期」与「返程
+    日期无法解析，按单日导出」同时提示，而后者描述的事件并不存在。
+    """
+    if _ics_date(trip.get("start_date") or "") is None:
+        return False
     raw_end = trip.get("end_date")
     return bool(raw_end) and _ics_date(str(raw_end)) is None
+
+
+def trip_ics_start_unparsable(trip: dict[str, Any]) -> bool:
+    """出发日期存在但无法解析。
+
+    与「缺少出发日期」是两种数据问题（备份恢复允许 ``2026-02-30`` 落库）：
+    提示必须区分，用户才知道该去补日期还是改掉非法日期。
+    """
+    raw_start = str(trip.get("start_date") or "").strip()
+    return bool(raw_start) and _ics_date(raw_start) is None
+
+
+def trip_ics_end_before_start(trip: dict[str, Any]) -> bool:
+    """起止日期均可解析但返程早于出发：ICS 会静默按单日导出。"""
+    start = _ics_date(trip.get("start_date") or "")
+    raw_end = str(trip.get("end_date") or "").strip()
+    if not start or not raw_end:
+        return False
+    end = _ics_date(raw_end)
+    return end is not None and end < start
+
+
+def duplicate_ics_uids(text: str) -> int:
+    """统计 iCalendar 文本里重复出现的 UID 个数（只读，不改导出字节）。
+
+    RFC 5545 §3.8.4.7 要求 UID 在同一日历对象内唯一；历史重复行程（同
+    trip_id、同路线日期的副本行）按旧公式会得到同一 UID，日历客户端会
+    按「同一事件的新版本」合并、其中一条行程丢失。导出端不擅自去重
+    （会改变既有事件数与 UID 冻结契约），只告警并建议先运行
+    trips-dedupe。先按 RFC 5545 展开折行再统计。
+    """
+    unfolded = text.replace("\r\n ", "")
+    counts: Counter[str] = Counter()
+    for line in unfolded.split("\n"):
+        line = line.strip()
+        if line.startswith("UID:"):
+            counts[line[4:]] += 1
+    return sum(1 for count in counts.values() if count > 1)

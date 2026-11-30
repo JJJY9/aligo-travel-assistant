@@ -42,7 +42,11 @@ from utils.preference_values import (
     visible_preferences,
 )
 from utils.timestamps import localize_naive, parse_iso_datetime
-from utils.trip_export import _MAX_ICS_X_ATTR_CHARS, normalized_uid_token
+from utils.trip_export import (
+    _MAX_ICS_X_ATTR_CHARS,
+    LEGACY_UID_KEY,
+    normalized_uid_token,
+)
 from utils.trip_import import (
     _MAX_TRIP_FIELD_CHARS,
     _strict_date,
@@ -1459,8 +1463,12 @@ def _merged_trip_rows(
         record.setdefault("timestamp", fallback_timestamp)
         # 写入层会给缺失 / 非法的 uid_token 补发 16 位标识（导出多出
         # ~35 字节）：预演必须计入，否则 MAX_TOTAL_TRIPS 规模可累积
-        # 低估 ~175KB，让恢复后正好卡在 50MB 上限的账号过检、随后永久 413
-        if not normalized_uid_token(record.get("uid_token")):
+        # 低估 ~175KB，让恢复后正好卡在 50MB 上限的账号过检、随后永久 413。
+        # LEGACY_UID_KEY 标记的行（升级前备份）写入层不补发，预演同样
+        # 不预留，保持预演与落库形状一致
+        if record.pop(LEGACY_UID_KEY, False):
+            record.pop("uid_token", None)
+        elif not normalized_uid_token(record.get("uid_token")):
             record["uid_token"] = "0" * 16
         if include_empty_keys:
             # PostgreSQL 后端的导出行带 purpose / session_id 键（空值也
@@ -2013,11 +2021,17 @@ def parse_user_export_data(
         record_timestamp = _normalize_timestamp(row.get("timestamp"))
         if record_timestamp:
             trip_record["timestamp"] = record_timestamp
-        # 不可变 UID 标识随备份恢复（日历事件身份不因换机而变）：
-        # 只接受 16 位小写十六进制，非法 / 缺失由写入层补发
-        uid_token = normalized_uid_token(row.get("uid_token"))
-        if uid_token:
-            trip_record["uid_token"] = uid_token
+        # 不可变 UID 标识随备份恢复（日历事件身份不因换机而变）：接受
+        # 16 位小写十六进制与从 ICS 导入的完整 UID，非法值丢弃后由写入层
+        # 补发。键缺失说明这是升级前导出的备份：打私有标记让写入层不补发
+        # 随机 token——恢复备份不是日期 / 路线改写，补发会把整库日历 UID
+        # 一次性切换，客户端把全部行程当新事件追加
+        if "uid_token" not in row:
+            trip_record[LEGACY_UID_KEY] = True
+        else:
+            uid_token = normalized_uid_token(row.get("uid_token"))
+            if uid_token:
+                trip_record["uid_token"] = uid_token
         trips.append(trip_record)
     sections["trips"] = trips
 

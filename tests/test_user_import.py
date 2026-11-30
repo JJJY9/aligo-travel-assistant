@@ -558,6 +558,78 @@ def test_parse_preserves_trip_uid_token():
     print("✓ 备份恢复保留合法 uid_token、非法值由写入层补发")
 
 
+def test_merged_trip_rows_skips_token_for_legacy_marked_rows():
+    """升级前备份标记的行：体积预演不再预留 16 位 token。"""
+    from utils.trip_export import LEGACY_UID_KEY
+    from utils.user_import import _merged_trip_rows
+
+    rows = _merged_trip_rows(
+        [],
+        [
+            {
+                "destination": "上海",
+                "start_date": "2026-12-05",
+                LEGACY_UID_KEY: True,
+            }
+        ],
+    )
+    assert "uid_token" not in rows[0]
+    assert LEGACY_UID_KEY not in rows[0], "私有标记不能进入预演结果"
+    print("✓ 恢复体积预演对升级前备份行不再预留 token")
+
+
+def test_restore_pre_upgrade_backup_keeps_legacy_uid():
+    """升级前备份（无 uid_token 键）恢复不补发 token：日历 UID 保持不变。
+
+    恢复备份不是日期 / 路线改写：补发随机 token 会让整库 UID 一次性
+    切换、日历客户端把全部行程当新事件追加。只有真正改动日期 / 路线
+    才一次性补发。
+    """
+    from utils.trip_export import render_trip_ics
+
+    def _uid_of(text):
+        for line in text.replace("\r\n ", "").split("\r\n"):
+            if line.startswith("UID:"):
+                return line[4:]
+        raise AssertionError("缺少 UID 行")
+
+    payload = {
+        "trip_history": [
+            {
+                "trip_id": "trip_1",
+                "destination": "上海",
+                "start_date": "2026-12-05",
+                "end_date": "2026-12-06",
+            }
+        ]
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == []
+    assert "uid_token" not in sections["trips"][0]
+    store = _real_store("u-legacy-uid")
+    try:
+        import_user_data(store, sections)
+        trips = store.get_trip_history(limit=None)
+        assert len(trips) == 1
+        assert "uid_token" not in trips[0], "恢复升级前备份不得补发 token"
+        uid_before = _uid_of(render_trip_ics(trips[0], "u-legacy-uid"))
+        # 真正改动日期后才一次性补发并切换 UID
+        store.update_trip(
+            "trip_1", {"start_date": "2026-12-08", "end_date": "2026-12-09"}
+        )
+        trips2 = store.get_trip_history(limit=None)
+        assert trips2[0].get("uid_token"), "改动日期后应补发 token"
+        uid_after = _uid_of(render_trip_ics(trips2[0], "u-legacy-uid"))
+        assert uid_after != uid_before
+        # 之后只改目的不再换 UID
+        store.update_trip("trip_1", {"purpose": "休假"})
+        trips3 = store.get_trip_history(limit=None)
+        assert _uid_of(render_trip_ics(trips3[0], "u-legacy-uid")) == uid_after
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ 恢复升级前备份保持旧公式，改动日期后一次性切换")
+
+
 def test_import_roundtrip_and_idempotent():
     sections, errors = parse_user_export(json.dumps(_export_payload(), ensure_ascii=False))
     store = _real_store()

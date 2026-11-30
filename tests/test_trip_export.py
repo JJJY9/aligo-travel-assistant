@@ -575,6 +575,168 @@ def test_identity_date_cache_accepts_unhashable_values():
     print("✓ 日期归一记忆化对不可哈希脏值安全")
 
 
+def test_export_order_by_start_date_desc():
+    """CSV / ICS / HTML 统一按出发日期倒序（与面板 / CLI 列表一致）。"""
+    trips = [
+        {
+            "trip_id": "trip_1",
+            "origin": "上海",
+            "destination": "北京",
+            "start_date": "2026-01-05",
+            "purpose": "旧行程",
+        },
+        {
+            "trip_id": "trip_2",
+            "origin": "杭州",
+            "destination": "成都",
+            "start_date": "2026-11-20",
+            "purpose": "新行程",
+        },
+    ]
+    rows = list(csv.reader(io.StringIO(render_trips_csv(trips)[1:])))
+    assert rows[1][2] == "2026-11-20", rows
+    assert rows[2][2] == "2026-01-05", rows
+    ics_text = render_trips_ics(trips, "u1")
+    starts = [
+        line
+        for line in ics_text.replace("\r\n ", "").split("\r\n")
+        if line.startswith("DTSTART")
+    ]
+    assert starts == [
+        "DTSTART;VALUE=DATE:20261120",
+        "DTSTART;VALUE=DATE:20260105",
+    ], starts
+    html_text = render_trips_html(trips, "u1")
+    assert html_text.index("2026-11-20") < html_text.index("2026-01-05")
+    print("✓ CSV / ICS / HTML 统一按出发日期倒序")
+
+
+def test_export_order_same_day_by_timestamp():
+    """同日行程按 timestamp 新→旧（与面板 trip_sort_key 同口径）。"""
+    trips = [
+        {
+            "trip_id": "trip_9",
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-05",
+            "purpose": "早录入",
+            "timestamp": "2026-11-01T09:00:00",
+        },
+        {
+            "trip_id": "trip_10",
+            "origin": "北京",
+            "destination": "广州",
+            "start_date": "2026-12-05",
+            "purpose": "晚录入",
+            "timestamp": "2026-11-02T09:00:00",
+        },
+    ]
+    html_text = render_trips_html(trips, "u1")
+    assert html_text.index("晚录入") < html_text.index("早录入")
+    print("✓ HTML 同日行程按 timestamp 倒序（trip_10 在 trip_9 前）")
+
+
+def test_duplicate_ics_uids_counts_without_changing_render():
+    """历史重复行程：只读统计重复 UID，导出字节与事件数不变。"""
+    from utils.trip_export import count_ics_events, duplicate_ics_uids
+
+    trips = [
+        {
+            "trip_id": "trip_7",
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-05",
+            "purpose": "会议A",
+        },
+        {
+            "trip_id": "trip_7",
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-05",
+            "purpose": "会议B",
+        },
+    ]
+    text = render_trips_ics(trips, "u1")
+    assert count_ics_events(text) == 2
+    assert duplicate_ics_uids(text) == 1
+    # 无重复时不误报（折行展开后再统计）
+    single = render_trips_ics(trips[:1], "u1")
+    assert duplicate_ics_uids(single) == 0
+    print("✓ 重复 UID 只读告警（导出字节不变）")
+
+
+def test_ics_date_quality_helpers():
+    """缺失 vs 无法解析、返程早于出发：计数口径互不污染。"""
+    from utils.trip_export import (
+        trip_ics_end_before_start,
+        trip_ics_end_unparsable,
+        trip_ics_start_unparsable,
+    )
+
+    # 出发日期不可解析时根本不产生事件：不能计入「返程无法解析」
+    assert trip_ics_end_unparsable({"start_date": "待定", "end_date": "待定"}) is False
+    assert (
+        trip_ics_end_unparsable({"start_date": "2026-11-09", "end_date": "待定"})
+        is True
+    )
+    # 真缺失（空白）与「填了但无法解析」区分
+    assert trip_ics_start_unparsable({"start_date": "2026-02-30"}) is True
+    assert trip_ics_start_unparsable({"start_date": "待定"}) is True
+    assert trip_ics_start_unparsable({"start_date": "   "}) is False
+    assert trip_ics_start_unparsable({"start_date": ""}) is False
+    assert trip_ics_start_unparsable({"start_date": "2026-11-09"}) is False
+    assert (
+        trip_ics_end_before_start(
+            {"start_date": "2026-12-05", "end_date": "2026-12-01"}
+        )
+        is True
+    )
+    assert (
+        trip_ics_end_before_start({"start_date": "2026-12-05", "end_date": "待定"})
+        is False
+    )
+    assert (
+        trip_ics_end_before_start({"start_date": "待定", "end_date": "2026-12-01"})
+        is False
+    )
+    print("✓ 出发 / 返程日期质量判定（缺失 vs 无法解析、倒置）")
+
+
+def test_identity_date_accepts_chinese_and_dot_dates():
+    """中文 / 点号 / 斜杠写法纳入身份归一（备份恢复保真的历史日期）。"""
+    from utils.trip_export import normalize_identity_date
+
+    assert normalize_identity_date("2026年3月12日") == "2026-03-12"
+    assert normalize_identity_date("2026年3月12号") == "2026-03-12"
+    assert normalize_identity_date("2026.3.12") == "2026-03-12"
+    assert normalize_identity_date("2026/3/12") == "2026-03-12"
+    assert normalize_identity_date("2026-3-12") == "2026-03-12"
+    print("✓ 中文 / 点号日期纳入身份归一")
+
+
+def test_ics_reuses_full_calendar_uid_token():
+    """从 ICS 导入的完整 UID 原样复用；16 位 token 仍走哈希公式。"""
+    full_uid = "aligo-0123456789abcdef@aligo.local"
+    trip = {
+        "trip_id": "trip_1",
+        "origin": "北京",
+        "destination": "上海",
+        "start_date": "2026-12-05",
+        "uid_token": full_uid,
+    }
+    text = render_trip_ics(trip, "u1")
+    assert f"UID:{full_uid}" in text
+    # 编辑日期 / 路线后 UID 仍逐字不变（客户端更新同一事件）
+    edited = render_trip_ics(
+        {**trip, "start_date": "2026-12-08", "destination": "广州"}, "u1"
+    )
+    assert f"UID:{full_uid}" in edited
+    # 16 位 token 的既有哈希公式不受影响：不会直接输出 aligo-token 形态
+    hashed = render_trip_ics({**trip, "uid_token": "0123456789abcdef"}, "u1")
+    assert full_uid not in hashed
+    print("✓ 从 ICS 导入的完整 UID 原样复用")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -623,5 +785,11 @@ if __name__ == "__main__":
     test_csv_formula_guard_covers_newlines_and_leading_space()
     test_identity_projection_matches_export_cleaning()
     test_identity_date_cache_accepts_unhashable_values()
+    test_export_order_by_start_date_desc()
+    test_export_order_same_day_by_timestamp()
+    test_duplicate_ics_uids_counts_without_changing_render()
+    test_ics_date_quality_helpers()
+    test_identity_date_accepts_chinese_and_dot_dates()
+    test_ics_reuses_full_calendar_uid_token()
     test_export_strips_unicode_line_separators_and_counts_events()
     print("\n全部通过")

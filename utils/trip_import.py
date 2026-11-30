@@ -10,7 +10,7 @@
 import csv
 import io
 import re
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -18,6 +18,7 @@ from utils.errors import AccountCapacityError
 from utils.trip_export import (
     _MAX_ICS_X_ATTR_CHARS,
     _needs_quote_guard,
+    is_calendar_uid,
     normalize_identity_date,
     normalize_identity_end,
     normalize_identity_text,
@@ -446,6 +447,50 @@ _ALIGO_DESCRIPTION = re.compile(
     r"(?P<start>\d{4}-\d{2}-\d{2}) ~ (?P<end>\d{4}-\d{2}-\d{2})，(?P<purpose>.*)$",
     re.S,
 )
+_ALIGO_PREFIX = "Aligo 行程："
+_ALIGO_ASCII_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _parse_aligo_machine_segment(text: str) -> dict[str, str] | None:
+    """线性解析本工具导出的 DESCRIPTION 机器段（超出 2000 字符扫描窗时用）。
+
+    字段允许 100 字（按 strip 后计），但导入 / 备份恢复按保真保留首尾
+    空白，origin + destination 可以远超 2000 字符——正则只看前 2000 会在
+    中段失配，回退 SUMMARY 兜底会把出发地丢进目的地、身份键漂移且自检
+    报 0。机器段里的 ``→`` / ``，`` / ``\\`` 已被导出端转义成 ``\\uXXXX``，
+    固定分隔符在段内唯一，因此按 ``str.find`` 顺序切分即可：O(n)、无正则
+    回溯。日期与正则同口径（ASCII ``YYYY-MM-DD``）；形状不符返回 None，
+    由调用方回退 SUMMARY 兜底。
+    """
+    if not text.startswith(_ALIGO_PREFIX):
+        return None
+    body = text[len(_ALIGO_PREFIX) :]
+    arrow = body.find(" → ")
+    if arrow < 0:
+        return None
+    comma = body.find("，", arrow + 3)
+    if comma < 0:
+        return None
+    rest = body[comma + 1 :]
+    # 固定日期段 "YYYY-MM-DD ~ YYYY-MM-DD，" 共 10 + 3 + 10 + 1 = 24 字符
+    if len(rest) < 24:
+        return None
+    start = rest[:10]
+    end = rest[13:23]
+    if (
+        rest[10:13] != " ~ "
+        or rest[23] != "，"
+        or _ALIGO_ASCII_DATE.fullmatch(start) is None
+        or _ALIGO_ASCII_DATE.fullmatch(end) is None
+    ):
+        return None
+    return {
+        "origin": body[:arrow],
+        "destination": body[arrow + 3 : comma],
+        "start": start,
+        "end": end,
+        "purpose": rest[24:],
+    }
 def _split_ics_summary(summary: str) -> dict[str, str] | None:
     """把 ``出发地 → 目的地（目的）`` 拆开；括号按配对从尾部解析。
 
@@ -486,7 +531,9 @@ def _restored_end_from_props(props: dict[str, str]) -> str | None:
 
     值来自不可信文件：超长 / NUL / 孤立代理项 / 控制字符一律忽略该属性，
     回退到 DESCRIPTION 机器段与 DTEND 推导（不能因为一个附加属性把整条
-    事件丢掉，否则第三方日历的脏属性会让行程静默消失）。
+    事件丢掉，否则第三方日历的脏属性会让行程静默消失）。LF 例外：导出端
+    的身份投影只保留 \\t 与 \\n（其余控制符已剥离），含换行的脏返程日期
+    若被丢弃，身份键的 end 会回退出发日、同账号回导重复新增。
     """
     raw = props.get("X-ALIGO-TRIP-END")
     if raw is None:
@@ -498,13 +545,78 @@ def _restored_end_from_props(props: dict[str, str]) -> str | None:
         return None
     if _bad_import_text(value):
         return None
-    if any(ord(char) < 0x20 and char != "\t" for char in value):
+    if any(ord(char) < 0x20 and char not in ("\t", "\n") for char in value):
         return None
     if any(0x7F <= ord(char) <= 0x9F for char in value):
         return None
     if " " in value or " " in value:
         return None
     return value
+
+
+_DURATION_RE = re.compile(
+    r"([+-]?)P(?:(\d+)W|(?:(\d+)D)?"
+    r"(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?)",
+)
+
+
+def _ics_duration(value: str) -> tuple[timedelta, bool] | None:
+    """按 RFC 5545 dur-value 解析时长：返回 ``(时长, 是否含时间分量)``。
+
+    支持 ``P3D`` / ``P1W`` / ``PT72H`` / ``P2DT5H``（可带 ± 号）。纯周 /
+    日的全天事件按排他日期口径换算（与 ``DTEND;VALUE=DATE`` 等价），
+    含时分量按「结束时刻含在内」口径。非法值（``P3X`` / 空分量）返回
+    None；负时长与换算越界由调用方按单日处理。
+    """
+    text = str(value or "").strip().upper()
+    match = _DURATION_RE.fullmatch(text)
+    if not match:
+        return None
+    sign, weeks, days, hours, minutes, seconds = match.groups()
+    if weeks is None and all(
+        part is None for part in (days, hours, minutes, seconds)
+    ):
+        return None
+    if "T" in text and all(part is None for part in (hours, minutes, seconds)):
+        return None
+    delta = timedelta(
+        weeks=int(weeks or 0),
+        days=int(days or 0),
+        hours=int(hours or 0),
+        minutes=int(minutes or 0),
+        seconds=int(seconds or 0),
+    )
+    if sign == "-":
+        delta = -delta
+    return delta, any(
+        part is not None for part in (hours, minutes, seconds)
+    )
+
+
+def _inclusive_end_date(
+    start_dt: datetime, end_dt: datetime, end_has_time: bool
+) -> date | None:
+    """结束时刻 → 含在内的最后一天；结束早于开始时返回 None。
+
+    DATE-TIME 的结束时刻包含在内：只有恰好 00:00 才是「排他日期」，按
+    全天规则减一天会提前结束跨日定时事件；VALUE=DATE 的 DTEND 是排他
+    日期：单日行程 DTEND=DTSTART+1。
+    """
+    start_day = start_dt.date()
+    if end_dt < start_dt:
+        return None
+    if end_has_time:
+        if end_dt.date() > start_day and end_dt.time() == time(0, 0):
+            inclusive = end_dt.date() - timedelta(days=1)
+        else:
+            inclusive = end_dt.date()
+    elif end_dt > start_dt:
+        inclusive = end_dt.date() - timedelta(days=1)
+    else:
+        inclusive = start_day
+    if inclusive < start_day:
+        inclusive = start_day
+    return inclusive
 
 
 def _ics_event_row(
@@ -517,31 +629,34 @@ def _ics_event_row(
     if start_parsed is None:
         return None, "缺少或非法的 DTSTART", None
     start_dt, _start_has_time = start_parsed
-    start_day = start_dt.date()
     start_date = start_dt.strftime("%Y-%m-%d")
     end_date = ""
     dtend_raw = props.get("DTEND", "").strip()
+    duration_raw = props.get("DURATION", "").strip()
     end_parsed = _ics_local_datetime(
         props.get("DTEND", ""), props.get("DTEND_TZID", ""), user_tz
     )
     if end_parsed is not None:
         end_dt, end_has_time = end_parsed
-        if end_dt >= start_dt:
-            if end_has_time:
-                # DATE-TIME 的结束时刻包含在内：只有恰好 00:00 才是
-                # 「排他日期」，按全天规则减一天会提前结束跨日定时事件
-                if end_dt.date() > start_day and end_dt.time() == time(0, 0):
-                    inclusive = end_dt.date() - timedelta(days=1)
-                else:
-                    inclusive = end_dt.date()
-            elif end_dt > start_dt:
-                # VALUE=DATE 的 DTEND 是排他日期：单日行程 DTEND=DTSTART+1
-                inclusive = end_dt.date() - timedelta(days=1)
-            else:
-                inclusive = start_day
-            if inclusive < start_day:
-                inclusive = start_day
+        inclusive = _inclusive_end_date(start_dt, end_dt, end_has_time)
+        if inclusive is not None:
             end_date = inclusive.strftime("%Y-%m-%d")
+    elif duration_raw:
+        # RFC 5545 §3.6.1 允许用 DTSTART + DURATION 表达时长（DTEND 与
+        # DURATION 禁止并存，宽容解析时 DTEND 优先）：不识别的话多日全天
+        # 事件被静默压成单日，返程日期消失且没有任何告警
+        duration = _ics_duration(duration_raw)
+        if duration is not None:
+            try:
+                duration_end = start_dt + duration[0]
+            except OverflowError:
+                duration_end = None
+            if duration_end is not None:
+                inclusive = _inclusive_end_date(
+                    start_dt, duration_end, duration[1]
+                )
+                if inclusive is not None:
+                    end_date = inclusive.strftime("%Y-%m-%d")
 
     # 文本字段不做 strip：导出端保留原文（含首尾空白 / 制表符），导入
     # 若改写字段，身份键随之漂移，同账号回导会重复新增
@@ -550,15 +665,27 @@ def _ics_event_row(
     origin = destination = purpose = ""
     # 正则只扫描前缀：两个模式都含非贪婪 .*? 加尾部字面量，攻击者用大量
     # 「 → 」/缺少闭合括号的文本可触发二次方回溯（1M 字符可卡住数十分钟）。
-    # 本工具生成的 DESCRIPTION / SUMMARY 都在数百字符内，超长前缀不可能是
-    # 自己的格式。
-    match = _ALIGO_DESCRIPTION.match(description[:2000].lstrip(" \t"))
+    # 本工具生成的 DESCRIPTION / SUMMARY 若在数百字符内，正则即可完整
+    # 命中；超过扫描窗的自有格式改走线性解析（见 _parse_aligo_machine_segment）
+    stripped_description = description.lstrip(" \t")
+    machine: dict[str, str] | None = None
+    match = _ALIGO_DESCRIPTION.match(stripped_description[:2000])
     if match:
+        machine = {
+            "origin": match.group("origin"),
+            "destination": match.group("destination"),
+            "start": match.group("start"),
+            "end": match.group("end"),
+            "purpose": match.group("purpose"),
+        }
+    elif len(stripped_description) > 2000:
+        machine = _parse_aligo_machine_segment(stripped_description)
+    if machine is not None:
         # 导出端把出发地 / 目的地里的箭头与全角逗号转义成 \uXXXX：
         # 还原后才能得到原始字段（否则含「→」的出发地被误拆成两段）
-        origin = unescape_ics_machine_field(match.group("origin"))
-        destination = unescape_ics_machine_field(match.group("destination"))
-        purpose = match.group("purpose")
+        origin = unescape_ics_machine_field(machine["origin"])
+        destination = unescape_ics_machine_field(machine["destination"])
+        purpose = machine["purpose"]
         # 日期默认以 DTSTART / DTEND 为准：DESCRIPTION 里的时间段可能被外部
         # 日历手工编辑过，与实际事件不一致。只有导出端无法用 DTEND 表达
         # 机器段 end 时才以机器段为准：① 无 DTEND（缺失 / 无法解析）时
@@ -567,8 +694,8 @@ def _ics_event_row(
         # 编辑（只改 DTEND），必须尊重——否则旧机器段会把用户的改期回滚。
         # 机器段日期必须是 ASCII 真实日历日期：非 ASCII 数字 / 2026-02-31
         # 之类的手工值不能借这条通道落库（CSV 导入同口径拒绝）。
-        raw_machine_end = match.group("end")
-        machine_start = normalize_identity_date(match.group("start"))
+        raw_machine_end = machine["end"]
+        machine_start = normalize_identity_date(machine["start"])
         machine_end = normalize_identity_date(raw_machine_end)
         machine_end_wins = bool(machine_end) and (
             end_date == ""
@@ -610,14 +737,21 @@ def _ics_event_row(
     ):
         if len(str(value or "").strip()) > _MAX_TRIP_FIELD_CHARS:
             return None, f"字段 {field} 超过 {_MAX_TRIP_FIELD_CHARS} 字", None
-    # DTEND 写了但无法解析（非法日历日 / 越界换算）：事件仍按单日导入，
-    # 但不能像缺 DTEND 一样静默——多日行程的返程日期被截掉，用户与
-    # 导入报告都看不到任何异常。走 warnings 只提示不拒绝（CSV 口径是
-    # 非法返程整行拒绝，两种格式的严格度差异在文档中说明）。
+    # DTEND / DURATION 写了但无法解析（非法日历日 / 越界换算 / 非法时长）：
+    # 事件仍按单日导入，但不能像缺日期属性一样静默——多日行程的返程日期
+    # 被截掉，用户与导入报告都看不到任何异常。走 warnings 只提示不拒绝
+    # （CSV 口径是非法返程整行拒绝，两种格式的严格度差异在文档中说明）。
     warning = None
-    if dtend_raw and end_parsed is None and end_date == "":
-        warning = "DTEND 无法解析，返程日期按单日导入"
-    return {
+    if end_parsed is None and end_date == "":
+        if dtend_raw:
+            warning = "DTEND 无法解析，返程日期按单日导入"
+        elif duration_raw:
+            warning = "无法解析事件时长，返程日期按单日导入"
+    # 本工具导出的完整 UID 随行保存为 uid_token：换机 / 重建库后再导出
+    # 逐字复用同一 UID，日历客户端按原 UID 更新事件而不是新增一条。
+    # 外部日历的任意 UID（abc@example.com）继续忽略，照旧发随机 token
+    uid_value = props.get("UID", "")
+    row: dict[str, Any] = {
         "origin": origin if origin.strip() else "",
         "destination": destination,
         "start_date": start_date,
@@ -625,7 +759,10 @@ def _ics_event_row(
         # 未提供目的时保留 None：去重更新时存储层保留原值，不会把用户
         # 手动改过的目的覆盖成默认「出差」
         "purpose": purpose if purpose.strip() else None,
-    }, None, warning
+    }
+    if is_calendar_uid(uid_value):
+        row["uid_token"] = uid_value
+    return row, None, warning
 
 
 def _split_ics_property(line: str) -> tuple[str, str]:
@@ -712,8 +849,10 @@ def parse_trips_ics(
         if name in {
             "DTSTART",
             "DTEND",
+            "DURATION",
             "SUMMARY",
             "DESCRIPTION",
+            "UID",
             "X-ALIGO-TRIP-END",
         }:
             # 事件级属性以首个出现为准（导出端保证事件级在前）。文本属性
@@ -948,12 +1087,16 @@ WEB_IMPORT_MAX_CHARS = 500_000
 WEB_IMPORT_MAX_BYTES = 2 * 1024 * 1024
 
 
-def trip_export_import_limit(text: str) -> str:
-    """导出文本超过哪一级导入上限：``"cli"`` / ``"panel"`` / ``""``。
+def trip_export_import_limit(
+    text: str, *, rows: int | None = None
+) -> str:
+    """导出文本（或行数）超过哪一级导入上限：``"cli"`` / ``"panel"`` /
+    ``"rows"`` / ``""``。
 
     只读判断，不改变导出字节，也不抛异常（超限导出仍必须成功）。
-    行数上限（5000）由导入解析器在回导时检查；这里按字符与字节的最严
-    门槛提示，避免为提示再解析一遍超大文件。
+    字符与字节按最严门槛先判；``rows`` 传入导出条数时再判单次导入行数
+    上限——上限上线前的存量账号可以导出 >5000 条，回导会被整份拒绝，
+    不提示的话用户会把「导出成功」当成「备份可用」。
     """
     chars = len(text)
     if chars > _MAX_IMPORT_CHARS:
@@ -962,6 +1105,8 @@ def trip_export_import_limit(text: str) -> str:
         text.encode("utf-8")
     ) > WEB_IMPORT_MAX_BYTES:
         return "panel"
+    if rows is not None and rows > _MAX_IMPORT_ROWS:
+        return "rows"
     return ""
 
 
@@ -971,6 +1116,13 @@ def trip_export_import_limit_note(level: str) -> str:
         return (
             f"导出文件超过 CLI 单次导入上限（{_MAX_IMPORT_CHARS} 字符），"
             "回导会被整份拒绝，请拆分后用 CLI 导入，或用 JSON 备份恢复"
+        )
+    if level == "rows":
+        return (
+            f"导出超过单次导入上限（{_MAX_IMPORT_ROWS} 条行程），回导会被"
+            f"整份拒绝；账号总量上限同为 {MAX_TOTAL_TRIPS} 条，拆分为多个"
+            "文件也无法把全部行程迁移到新账号，请改用 JSON 备份恢复回原"
+            "账号，或先清理部分行程"
         )
     return (
         f"导出文件超过面板导入上限（{WEB_IMPORT_MAX_CHARS} 字符 / 2MB），"

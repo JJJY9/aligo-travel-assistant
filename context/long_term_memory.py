@@ -2970,6 +2970,21 @@ class LongTermMemory:
 
         from utils.trip_import import MAX_TOTAL_TRIPS
 
+        # 同库已占用的完整日历 UID（从 ICS 导入的行程）：批量写入再带同一
+        # UID 时必须让位，否则两条行程导出后共用 UID，日历客户端按「同一
+        # 事件的新版本」合并、其中一条行程丢失
+        from utils.trip_export import (
+            LEGACY_UID_KEY,
+            is_calendar_uid,
+            normalized_uid_token,
+        )
+
+        used_calendar_uids: set[str] = set()
+        for trip in history:
+            token = normalized_uid_token(trip.get("uid_token"))
+            if is_calendar_uid(token):
+                used_calendar_uids.add(token)
+
         planned_seen: set[tuple[str, str, str, str]] = set()
         planned_created = 0
         for row in trips:
@@ -3007,14 +3022,20 @@ class LongTermMemory:
                 if "session_id" in row:
                     existing["session_id"] = row.get("session_id")
                 # 既有行没有 token 时继承备份里的合法 token（恢复后日历
-                # UID 与备份来源一致）；既有合法 token 一律不覆盖
-                from utils.trip_export import normalized_uid_token
-
+                # UID 与备份来源一致）；既有合法 token 一律不覆盖。完整
+                # 日历 UID 已被同库另一条行程占用时不继承（会共用 UID）
                 incoming_token = normalized_uid_token(row.get("uid_token"))
-                if incoming_token and not normalized_uid_token(
-                    existing.get("uid_token")
+                if (
+                    incoming_token
+                    and not normalized_uid_token(existing.get("uid_token"))
+                    and not (
+                        is_calendar_uid(incoming_token)
+                        and incoming_token in used_calendar_uids
+                    )
                 ):
                     existing["uid_token"] = incoming_token
+                    if is_calendar_uid(incoming_token):
+                        used_calendar_uids.add(incoming_token)
                 existing["timestamp"] = (
                     row.get("timestamp") or datetime.now().isoformat()
                 )
@@ -3042,12 +3063,22 @@ class LongTermMemory:
             used_trip_ids.add(str(record["trip_id"]))
             # 备份里的 uid_token 合法时沿用（恢复后日历 UID 与备份一致）；
             # 缺失 / 非法时补发。去重更新路径不刷新既有 token。
-            from utils.trip_export import normalized_uid_token
-
-            record["uid_token"] = (
-                normalized_uid_token(record.get("uid_token"))
-                or secrets.token_hex(8)
-            )
+            # LEGACY_UID_KEY：备份里本就没有 token 的行（升级前导出的
+            # 备份）不补发——恢复不是日期 / 路线改写，补发会切换整库
+            # 日历 UID。完整 UID 已被同库另一条行程占用时回退随机 token。
+            incoming_token = normalized_uid_token(record.get("uid_token"))
+            if record.pop(LEGACY_UID_KEY, False):
+                record.pop("uid_token", None)
+            elif (
+                incoming_token
+                and is_calendar_uid(incoming_token)
+                and incoming_token in used_calendar_uids
+            ):
+                record["uid_token"] = secrets.token_hex(8)
+            else:
+                record["uid_token"] = incoming_token or secrets.token_hex(8)
+            if is_calendar_uid(record.get("uid_token")):
+                used_calendar_uids.add(record["uid_token"])
             stats["last_trip_number"] = max_number
             history.append(record)
             stats["total_trips"] = int(stats.get("total_trips", 0)) + 1

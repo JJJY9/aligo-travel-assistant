@@ -871,8 +871,12 @@ def test_trip_export_quality_toasts():
     toasts = results["toasts"]
     assert len(toasts) == 1, toasts
     assert "缺少出发日期" in toasts[0], toasts
+    assert "出发日期无法解析" in toasts[0], "缺失与无法解析分开提示"
+    assert "返程早于出发日期" in toasts[0], toasts
+    assert "重复 UID" in toasts[0] and "trips-dedupe" in toasts[0], toasts
     assert "返程日期无法解析" in toasts[0] and "单日" in toasts[0], toasts
     assert "会被跳过" in toasts[0], toasts
+    assert "5000 条行程" in toasts[0] and "JSON" in toasts[0], toasts
     assert results["quiet"] == [], results["quiet"]
     print("✓ 行程导出质量提示合并为一次 toast")
 

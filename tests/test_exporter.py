@@ -47,6 +47,31 @@ def test_markdown_escapes_cells_and_joins_lists():
     assert "（暂无行程）" in md and "（暂无对话记录）" in md
 
 
+def test_markdown_cell_folds_cr_before_stripping_and_escapes_amp():
+    """孤立 CR 先折成空格（不被当控制字符删除）；& 转义防实体解码。"""
+    from utils.exporter import _md_cell
+
+    assert _md_cell("北京\r上海") == "北京 上海"
+    assert _md_cell("A\nB") == "A B"
+    assert _md_cell("A\r\nB") == "A B"
+    assert _md_cell("&lt;b&gt;") == "&amp;lt;b&amp;gt;"
+    assert _md_cell("A&NewLine;B") == "A&amp;NewLine;B"
+    assert _md_cell("<script>") == "&lt;script&gt;"
+    data = _base_data()
+    data["trip_history"] = [
+        {
+            "trip_id": "trip_1",
+            "origin": "北京\r上海",
+            "destination": "杭州",
+            "start_date": "2026-12-05",
+            "purpose": "P\rQ",
+        }
+    ]
+    md = render_markdown(data)
+    assert "北京 上海" in md and "北京上海" not in md, "孤立 CR 不能粘连字段"
+    assert "P Q" in md
+
+
 def test_markdown_null_fields_and_statistics():
     data = _base_data()
     data["trip_history"] = [
@@ -523,6 +548,7 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     _tmp_registry.install()
     test_markdown_escapes_cells_and_joins_lists()
+    test_markdown_cell_folds_cr_before_stripping_and_escapes_amp()
     test_markdown_null_fields_and_statistics()
     test_markdown_chat_history_rendering()
     test_markdown_chat_body_isolated_in_blockquote()

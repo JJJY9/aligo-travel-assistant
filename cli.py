@@ -6636,10 +6636,13 @@ def run_trips_export_standalone(
     from utils.trip_conflicts import filter_trips_by_query, trip_state_label
     from utils.trip_export import (
         count_ics_events,
+        duplicate_ics_uids,
         render_trips_csv,
         render_trips_html,
         render_trips_ics,
+        trip_ics_end_before_start,
         trip_ics_end_unparsable,
+        trip_ics_start_unparsable,
     )
 
     if not _valid_web_id(user_id):
@@ -6679,6 +6682,9 @@ def run_trips_export_standalone(
         ]
 
     skipped = 0
+    bad_start = 0
+    inverted_end = 0
+    duplicate_uids = 0
     truncated_end = 0
     roundtrip_errors: list[tuple[int, str]] = []
     roundtrip_total = 0
@@ -6691,8 +6697,24 @@ def run_trips_export_standalone(
         # 按展开折行后的整行统计：字段内容折行产生的 `` BEGIN:VEVENT``
         # 续行不能把导出条数放大、让"跳过 N 条"失真
         exported = count_ics_events(text)
-        skipped = max(0, len(trips) - exported)
-        truncated_end = sum(1 for trip in trips if trip_ics_end_unparsable(trip))
+        # 未生成事件的行程分两类：出发日期真缺失 / 存在但无法解析
+        # （备份恢复保真的 2026-02-30 之类）——提示必须区分，用户才知道
+        # 该补日期还是改非法日期
+        unexported = max(0, len(trips) - exported)
+        bad_start = sum(
+            1 for trip in trips if trip_ics_start_unparsable(trip)
+        )
+        skipped = max(0, unexported - bad_start)
+        inverted_end = sum(
+            1 for trip in trips if trip_ics_end_before_start(trip)
+        )
+        truncated_end = sum(
+            1 for trip in trips if trip_ics_end_unparsable(trip)
+        )
+        # 历史重复行程（同 trip_id、同路线日期的副本行）按旧公式得到同一
+        # UID，日历客户端按同事件合并会丢一条：只告警、不改导出字节
+        # （去重等价于 trips-dedupe，应由用户显式执行）
+        duplicate_uids = duplicate_ics_uids(text)
         # 与 CSV 对称的回导自检：超长字段等会被导入端拒绝的事件同样要提前
         # 告警（ICS 的跳过单位是事件，不是物理行）
         from utils.trip_import import (
@@ -6703,7 +6725,7 @@ def run_trips_export_standalone(
         roundtrip_total, roundtrip_errors = trip_export_roundtrip_problems(
             text, is_ics=True
         )
-        export_limit_level = trip_export_import_limit(text)
+        export_limit_level = trip_export_import_limit(text, rows=exported)
         roundtrip_unit = "个事件"
     elif html:
         text = render_trips_html(trips, user_id)
@@ -6716,7 +6738,8 @@ def run_trips_export_standalone(
         # 用真实导入解析器检查回导：脏日期（格式非法 / 返程早于出发）与
         # 超长字段的行导入时会被整行跳过，导出侧必须提前告警，否则迁移 /
         # 换机恢复时静默丢行程。只读导出不受导入侧行数上限约束：超过
-        # 5000 条也必须能导出（导入时再按文件拆分）
+        # 5000 条也必须能导出——但会提示回导会被整份拒绝：拆分后仅能
+        # 回导到同一已越限账号，新账号受总量 5000 上限约束
         from utils.trip_import import (
             trip_export_import_limit,
             trip_export_roundtrip_problems,
@@ -6725,7 +6748,7 @@ def run_trips_export_standalone(
         roundtrip_total, roundtrip_errors = trip_export_roundtrip_problems(
             text, is_ics=False
         )
-        export_limit_level = trip_export_import_limit(text)
+        export_limit_level = trip_export_import_limit(text, rows=exported)
     if to_stdout:
         if ics:
             # ICS 行尾已是 \r\n：文本模式在 Windows 会再次翻译；优先写字节
@@ -6759,6 +6782,9 @@ def run_trips_export_standalone(
             roundtrip_total,
             roundtrip_unit,
             limit_level=export_limit_level,
+            bad_start=bad_start,
+            inverted_end=inverted_end,
+            duplicate_uids=duplicate_uids,
         ):
             print(f"注意：{note}", file=sys.stderr)
         return 0
@@ -6770,7 +6796,12 @@ def run_trips_export_standalone(
         )
     else:
         rc = _write_export_target(
-            path, force, lambda target: write_text_atomic(target, text)
+            path,
+            force,
+            # 固定 LF 落盘：trip_export_import_limit 按渲染文本（LF）计量
+            # 回导上限，Windows 文本模式的 CRLF 翻译会让同一文件在面板侧
+            # 超限而 CLI 导出时零提示
+            lambda target: write_text_atomic(target, text, newline="\n"),
         )
     if rc:
         return rc
@@ -6788,6 +6819,9 @@ def run_trips_export_standalone(
         roundtrip_total,
         roundtrip_unit,
         limit_level=export_limit_level,
+        bad_start=bad_start,
+        inverted_end=inverted_end,
+        duplicate_uids=duplicate_uids,
     ):
         print(f"注意：{note}")
     return 0
@@ -6800,8 +6834,18 @@ def _trip_export_notes(
     roundtrip_total: int,
     roundtrip_unit: str = "行",
     limit_level: str = "",
+    bad_start: int = 0,
+    inverted_end: int = 0,
+    duplicate_uids: int = 0,
 ) -> list[str]:
-    """导出后的数据质量提示（跳过 / 截断 / 回导会被拒绝的条目）。"""
+    """导出后的数据质量提示（跳过 / 截断 / 回导会被拒绝的条目）。
+
+    ``skipped`` 只统计真正缺少出发日期的行程；出发日期存在但无法解析
+    的走 ``bad_start``（备份恢复保真的 ``2026-02-30``），两者提示必须
+    区分。``inverted_end`` 是起止均可解析但返程早于出发的行程（ICS 会
+    静默按单日导出）；``duplicate_uids`` 是同一日历内重复的 UID 数
+    （客户端会按同事件合并、丢行程，建议 trips-dedupe）。
+    """
     notes: list[str] = []
     if limit_level:
         from utils.trip_import import trip_export_import_limit_note
@@ -6809,9 +6853,22 @@ def _trip_export_notes(
         notes.append(trip_export_import_limit_note(limit_level))
     if skipped:
         notes.append(f"跳过 {skipped} 条缺少出发日期（日历中不会出现）")
+    if bad_start:
+        notes.append(
+            f"跳过 {bad_start} 条出发日期无法解析（日历中不会出现）"
+        )
     if truncated_end:
         notes.append(
             f"{truncated_end} 条行程的返程日期无法解析，日历按单日导出"
+        )
+    if inverted_end:
+        notes.append(
+            f"{inverted_end} 条行程的返程早于出发日期，日历按单日导出"
+        )
+    if duplicate_uids:
+        notes.append(
+            f"存在 {duplicate_uids} 个重复 UID，日历客户端会按同一事件"
+            "合并、其中部分行程可能不显示；请先运行 trips-dedupe"
         )
     if roundtrip_total:
         if roundtrip_unit == "行":
@@ -6854,7 +6911,9 @@ def run_trip_calendar_standalone(
     from utils.trip_export import (
         count_ics_events,
         render_trips_ics,
+        trip_ics_end_before_start,
         trip_ics_end_unparsable,
+        trip_ics_start_unparsable,
     )
 
     if not _valid_web_id(user_id):
@@ -6897,14 +6956,21 @@ def run_trip_calendar_standalone(
     text = render_trips_ics(matches, user_id)
     exported = count_ics_events(text)
     if not exported:
+        # 区分「日期没填」与「填了但无法解析」（备份恢复保真的 2026-02-30
+        # 之类）：用户才知道该补日期还是改非法日期
+        if trip_ics_start_unparsable(matches[0]):
+            return _export_fail(
+                f"行程 {trip_id} 的出发日期无法解析，无法导出日历", to_stdout
+            )
         return _export_fail(
             f"行程 {trip_id} 缺少出发日期，无法导出日历", to_stdout
         )
-    truncated_note = (
-        "注意：返程日期无法解析，日历按单日导出"
-        if trip_ics_end_unparsable(matches[0])
-        else ""
-    )
+    if trip_ics_end_unparsable(matches[0]):
+        truncated_note = "注意：返程日期无法解析，日历按单日导出"
+    elif trip_ics_end_before_start(matches[0]):
+        truncated_note = "注意：返程早于出发日期，日历按单日导出"
+    else:
+        truncated_note = ""
     if to_stdout:
         buffer = getattr(sys.stdout, "buffer", None)
         if buffer is not None:

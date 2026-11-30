@@ -631,7 +631,69 @@ def test_export_csv_over_import_row_limit(monkeypatch):
     assert path.exists()
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     assert len(lines) == 5002, len(lines)  # 表头 + 5001 行
-    print("✓ 行程超过导入上限时 CSV 导出仍成功")
+    # 回导会被整份拒绝：导出成功但必须提示（拆分也无法整体迁移）
+    assert "超过单次导入上限" in out, out
+    assert "5000" in out
+    print("✓ 行程超过导入上限时 CSV 导出仍成功并提示回导受限")
+
+
+def test_export_ics_distinguishes_bad_and_missing_start(monkeypatch):
+    """「缺少出发日期」与「出发日期无法解析」分开提示，且不双计截断。"""
+    import tempfile
+
+    fake = _FakeStore(
+        [
+            _trip("上海"),
+            {"destination": "缺日期"},
+            {"destination": "脏日期", "start_date": "2026-02-30"},
+        ]
+    )
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *a, **k: fake)
+    target = os.path.join(tempfile.mkdtemp(), "trips.ics")
+    code, out = _run("u1", target=target, ics=True)
+    assert code == 0, out
+    assert "跳过 1 条缺少出发日期" in out, out
+    assert "跳过 1 条出发日期无法解析" in out, out
+    assert "返程日期无法解析" not in out, "未导出事件的行程不能计入截断提示"
+    print("✓ ICS 出发日期缺失 / 无法解析分别提示")
+
+
+def test_export_ics_reports_inverted_end_and_duplicate_uid(monkeypatch):
+    """返程早于出发与重复 UID 都要提示（此前只有日志 / 完全静默）。"""
+    import tempfile
+
+    inverted = _trip("杭州", "2026-12-09", "2026-12-08")
+    dup_a = dict(_trip("成都", "2026-12-11", "2026-12-12"), trip_id="trip_7")
+    dup_b = dict(
+        _trip("成都", "2026-12-11", "2026-12-12"),
+        trip_id="trip_7",
+        purpose="另一目的",
+    )
+    fake = _FakeStore([inverted, dup_a, dup_b])
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *a, **k: fake)
+    target = os.path.join(tempfile.mkdtemp(), "trips.ics")
+    code, out = _run("u1", target=target, ics=True)
+    assert code == 0, out
+    assert "返程早于出发日期" in out, out
+    assert "重复 UID" in out and "trips-dedupe" in out, out
+    print("✓ ICS 倒置返程与重复 UID 提示")
+
+
+def test_export_csv_writes_lf_bytes(monkeypatch):
+    """CSV / HTML 固定 LF 落盘：与回导上限的文本计量同口径。"""
+    import tempfile
+
+    fake = _FakeStore([_trip("上海")])
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *a, **k: fake)
+    target = os.path.join(tempfile.mkdtemp(), "trips.csv")
+    code, _ = _run("u1", target=target)
+    assert code == 0
+    with open(target, "rb") as handle:
+        data = handle.read()
+    assert data.startswith(b"\xef\xbb\xbf"), "缺少 UTF-8 BOM"
+    assert b"\r\n" not in data, "CSV 必须固定 LF 落盘"
+    print("✓ trips-export CSV 固定 LF 落盘")
+
 
 if __name__ == "__main__":
     import _tmp_registry
@@ -675,6 +737,9 @@ if __name__ == "__main__":
         test_export_write_failure_reports,
         test_export_ics_stdout_writes_utf8_bytes,
         test_export_ics_count_ignores_field_text,
+        test_export_ics_distinguishes_bad_and_missing_start,
+        test_export_ics_reports_inverted_end_and_duplicate_uid,
+        test_export_csv_writes_lf_bytes,
     ):
         mp = pytest.MonkeyPatch()
         try:

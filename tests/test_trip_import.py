@@ -458,7 +458,8 @@ def test_ics_roundtrip_matches_export():
     ]
     rows, errors = parse_trips_ics(render_trips_ics(trips, "u1"))
     assert errors == []
-    assert rows == [
+    # 导出按出发日期倒序（CSV / ICS / HTML 同一口径），断言与插入序无关
+    expected = [
         {
             "origin": "北京",
             "destination": "上海",
@@ -473,7 +474,21 @@ def test_ics_roundtrip_matches_export():
             "end_date": "2026-12-01",
             "purpose": "会议,对接",
         },
-    ], rows
+    ]
+    # 导入行携带本工具导出的完整 UID（c2）：再导出必须逐字复用，
+    # 日历客户端才不会把同一行程当新事件追加
+    parsed_uids = [row.get("uid_token") for row in rows]
+    assert all(uid and uid.startswith("aligo-") for uid in parsed_uids)
+    reexported = render_trips_ics(rows, "u1")
+    for uid in parsed_uids:
+        assert f"UID:{uid}" in reexported
+    rows = [
+        {key: value for key, value in row.items() if key != "uid_token"}
+        for row in rows
+    ]
+    assert sorted(rows, key=lambda row: row["start_date"], reverse=True) == sorted(
+        expected, key=lambda row: row["start_date"], reverse=True
+    ), rows
     print("✓ ICS 导出→导入往返保真（多日 / 单日 / 转义逗号）")
 
 
@@ -1020,7 +1035,12 @@ def test_csv_formula_guard_roundtrip():
     ]
     rows, errors = parse_trips_csv(render_trips_csv(trips))
     assert errors == []
-    for original, restored in zip(trips, rows):
+    # 导出按出发日期倒序（CSV / ICS / HTML 同一口径）：按出发地配对，
+    # 不依赖行序
+    by_origin = {row["origin"]: row for row in rows}
+    assert len(by_origin) == len(trips)
+    for original in trips:
+        restored = by_origin[original["origin"]]
         for field in ("origin", "destination", "start_date", "end_date", "purpose"):
             assert restored[field] == original[field], (field, restored, original)
     print("✓ CSV 公式防护前缀往返还原（含已有引号）")
@@ -1903,6 +1923,220 @@ def test_import_trips_volume_guard_blocks_write(monkeypatch):
     print("✓ trips-import 导入互斥内复核导出体积，越限拒绝")
 
 
+def test_x_attr_end_with_newline_roundtrip():
+    """含换行的脏返程日期经 X 属性往返（导出投影本就保留 LF）。"""
+    from utils.trip_export import render_trips_ics
+    from utils.trip_import import parse_trips_ics, trip_identity
+
+    trip = {
+        "trip_id": "t-newline-end",
+        "origin": "北京",
+        "destination": "上海",
+        "start_date": "2026-12-05",
+        "end_date": "2026-01-02\n备注",
+        "purpose": "出差",
+    }
+    rows, errors = parse_trips_ics(render_trips_ics([trip], "u1"))
+    assert errors == [], errors
+    assert len(rows) == 1, rows
+    assert rows[0]["end_date"] == "2026-01-02\n备注", rows[0]
+    assert trip_identity(rows[0]) == trip_identity(trip), "往返身份必须闭合"
+    print("✓ 含换行的返程日期经 X 属性往返（身份闭合）")
+
+
+def test_ics_uid_token_parsed_from_own_export_only():
+    """只保存本工具导出的完整 UID；外部日历的任意 UID 仍被忽略。"""
+    from utils.trip_import import parse_trips_ics
+
+    template = (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n"
+        "{uid}"
+        "DTSTART;VALUE=DATE:20261110\n"
+        "SUMMARY:北京 → 上海（出差）\n"
+        "END:VEVENT\nEND:VCALENDAR\n"
+    )
+    external, errors = parse_trips_ics(
+        template.format(uid="UID:abc-123@example.com\n")
+    )
+    assert errors == [], errors
+    assert "uid_token" not in external[0]
+    full_uid = "aligo-0123456789abcdef@aligo.local"
+    own, errors2 = parse_trips_ics(template.format(uid=f"UID:{full_uid}\n"))
+    assert errors2 == [], errors2
+    assert own[0]["uid_token"] == full_uid
+    print("✓ ICS 导入只沿用本工具的完整 UID")
+
+
+def test_ics_uid_survives_reimport_real_store():
+    """真实存储：导出的 ICS 导入到空库后再导出，日历 UID 逐字不变。"""
+    import tempfile
+
+    from context.long_term_memory import LongTermMemory
+    from utils.trip_export import render_trips_ics
+    from utils.trip_import import import_trips_from_text
+
+    def uids(text):
+        return [
+            line
+            for line in text.replace("\r\n ", "").split("\r\n")
+            if line.startswith("UID:")
+        ]
+
+    source = LongTermMemory("u-uid-src", tempfile.mkdtemp())
+    source.save_trip_histories(
+        [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-12-05",
+                "end_date": "2026-12-06",
+                "purpose": "会议",
+            }
+        ]
+    )
+    exported = render_trips_ics(
+        source.get_trip_history(limit=None), "u-uid-src"
+    )
+    target = LongTermMemory("u-uid-src", tempfile.mkdtemp())
+    result = import_trips_from_text(target, exported)
+    assert result["created"] == 1 and result["updated"] == 0, result
+    reexported = render_trips_ics(
+        target.get_trip_history(limit=None), "u-uid-src"
+    )
+    assert uids(reexported) == uids(exported), (
+        uids(reexported),
+        uids(exported),
+    )
+    # 同库重复导入仍稳定（去重更新不刷新 UID）
+    again = import_trips_from_text(target, exported)
+    assert again["created"] == 0 and again["updated"] == 1, again
+    reexported2 = render_trips_ics(
+        target.get_trip_history(limit=None), "u-uid-src"
+    )
+    assert uids(reexported2) == uids(exported)
+    print("✓ ICS 换库导入后再导出 UID 逐字复用（真实存储）")
+
+
+def test_ics_uid_conflict_falls_back_to_random_token():
+    """同库另一条行程已占用完整 UID 时不再复用（回退随机 token）。"""
+    import re as _re
+    import tempfile
+
+    from context.long_term_memory import LongTermMemory
+
+    store = LongTermMemory("u-uid-conflict", tempfile.mkdtemp())
+    full_uid = "aligo-0123456789abcdef@aligo.local"
+    store.save_trip_histories(
+        [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-12-05",
+                "end_date": "2026-12-06",
+                "purpose": "会议",
+                "uid_token": full_uid,
+            }
+        ]
+    )
+    store.save_trip_histories(
+        [
+            {
+                "origin": "北京",
+                "destination": "广州",
+                "start_date": "2026-12-08",
+                "end_date": "2026-12-09",
+                "purpose": "另一行程",
+                "uid_token": full_uid,
+            }
+        ]
+    )
+    trips = store.get_trip_history(limit=None)
+    assert len(trips) == 2, trips
+    assert trips[0]["uid_token"] == full_uid
+    assert _re.fullmatch(r"[0-9a-f]{16}", trips[1]["uid_token"]), trips[1]
+    print("✓ 同库 UID 冲突回退随机 token")
+
+
+def test_ics_duration_supported():
+    """RFC 5545 DURATION：多日全天事件不再被静默压成单日。"""
+    from utils.trip_import import parse_trips_ics
+
+    def parse_event(extra, start="DTSTART;VALUE=DATE:20261110\n"):
+        text = (
+            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n"
+            + start
+            + extra
+            + "SUMMARY:北京 → 上海（出差）\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+        return parse_trips_ics(text)
+
+    rows, errors = parse_event("DURATION:P3D\n")
+    assert errors == [], errors
+    assert rows[0]["end_date"] == "2026-11-12", rows
+    # 与 DTEND;VALUE=DATE:20261113（排他）等价
+    rows2, _ = parse_event("DTEND;VALUE=DATE:20261113\n")
+    assert rows2[0]["end_date"] == rows[0]["end_date"]
+    # 含时间分量：结束时刻含在内
+    rows3, errors3 = parse_event(
+        "DURATION:P2DT5H\n", start="DTSTART:20261110T000000\n"
+    )
+    assert errors3 == [], errors3
+    assert rows3[0]["end_date"] == "2026-11-12", rows3
+    # 周分量
+    rows_week, _ = parse_event("DURATION:P1W\n")
+    assert rows_week[0]["end_date"] == "2026-11-16", rows_week
+    # 非法时长：单日 + 告警（不能静默）
+    rows4, errors4 = parse_event("DURATION:P3X\n")
+    assert rows4[0]["end_date"] == ""
+    reasons = [reason for _, reason in getattr(errors4, "warnings", [])]
+    assert any("时长" in reason for reason in reasons), reasons
+    print("✓ ICS DURATION 解析（P3D / P1W / 含时 / 非法告警）")
+
+
+def test_machine_segment_beyond_scan_window():
+    """首尾空白很长的字段（机器段超 2000 字符）回导不丢、身份闭合。"""
+    from utils.trip_export import render_trips_ics
+    from utils.trip_import import parse_trips_ics, trip_identity
+
+    origin = "北京" + " " * 4000
+    purpose = "出差" + " " * 2500
+    trip = {
+        "trip_id": "t-long-fields",
+        "origin": origin,
+        "destination": "上海",
+        "start_date": "2026-12-05",
+        "end_date": "2026-12-06",
+        "purpose": purpose,
+    }
+    rows, errors = parse_trips_ics(render_trips_ics([trip], "u1"))
+    assert errors == [], errors
+    assert len(rows) == 1, rows
+    # 出发地不能被丢进目的地（超窗后正则失配、回退 SUMMARY 的旧行为），
+    # 超长目的也不能被静默截断
+    assert rows[0]["origin"] == origin, len(rows[0]["origin"])
+    assert rows[0]["destination"] == "上海"
+    assert rows[0]["purpose"] == purpose, len(rows[0]["purpose"] or "")
+    assert trip_identity(rows[0]) == trip_identity(trip), "往返身份必须闭合"
+    print("✓ 超 2000 字符机器段线性解析（字段保真、身份闭合）")
+
+
+def test_trip_export_import_limit_rows():
+    """5000 行导入上限进入导出侧提示（rows 级别）。"""
+    from utils.trip_import import (
+        trip_export_import_limit,
+        trip_export_import_limit_note,
+    )
+
+    assert trip_export_import_limit("a" * 1000) == ""
+    assert trip_export_import_limit("a" * 1000, rows=5000) == ""
+    assert trip_export_import_limit("a" * 1000, rows=5001) == "rows"
+    # 字符级更严重时优先更严重的级别
+    assert trip_export_import_limit("a" * 5_000_001, rows=5001) == "cli"
+    note = trip_export_import_limit_note("rows")
+    assert "5000" in note and "JSON" in note
+    print("✓ 导出回导自检覆盖 5000 行导入上限")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1986,4 +2220,11 @@ if __name__ == "__main__":
     test_ics_extreme_year_datetime_skipped()
     test_parse_csv_row_limit_can_be_disabled_for_export_roundtrip()
     test_trip_export_import_limit_levels()
+    test_x_attr_end_with_newline_roundtrip()
+    test_ics_uid_token_parsed_from_own_export_only()
+    test_ics_uid_survives_reimport_real_store()
+    test_ics_uid_conflict_falls_back_to_random_token()
+    test_ics_duration_supported()
+    test_machine_segment_beyond_scan_window()
+    test_trip_export_import_limit_rows()
     print("\n全部通过")

@@ -163,11 +163,14 @@ from utils.trip_conflicts import trips_with_conflicts as _trips_with_conflicts
 from utils.trip_dedupe import apply_trip_dedupe, plan_trip_dedupe
 from utils.trip_export import (
     count_ics_events,
+    duplicate_ics_uids,
     render_trip_ics,
     render_trips_csv,
     render_trips_html,
     render_trips_ics,
+    trip_ics_end_before_start,
     trip_ics_end_unparsable,
+    trip_ics_start_unparsable,
 )
 from utils.trip_import import (
     import_trips_from_text,
@@ -5357,20 +5360,25 @@ def _cached_archived_count(
 
 
 def _md_inline(value: object) -> str:
-    """导出 Markdown 的单行内联文本：折叠空白 + 尖括号 / 右方括号转义。
+    """导出 Markdown 的单行内联文本：折叠空白 + ``&`` / 尖括号 / 右方括号转义。
 
     终端控制序列（ESC / OSC / BEL）先剥离：存进记忆的恶意内容此前会原样
     写进下载的 .md，在终端 cat 时执行（CLI user-export 同一数据会剥离）。
-    右方括号同样转义：``[点我](https://phish)`` 只要 ``]`` 不能闭合，
-    链接 / 图片语法就无法成形，避免导出文件在预览器里变成可点击的钓鱼链接。
+    孤立 CR 在剥离前先换成空格：否则会被当控制字符删掉，「北京\\r上海」
+    粘连成「北京上海」。右方括号同样转义，``[点我](https://phish)`` 的
+    ``]`` 不能闭合，链接 / 图片语法无法成形（GFM autolink 对裸 URL 仍可能
+    成链，属已知限制）；``&`` 必须先于尖括号转义，否则实体形态的原文
+    （``&lt;b&gt;``）会被预览器解码。
     """
-    text = strip_terminal_controls(value if value is not None else "")
+    raw = str(value if value is not None else "").replace("\r", " ")
+    text = strip_terminal_controls(raw)
     cleaned = " ".join(text.split())
     # 反斜杠必须先转义：用户可控值里的 ``\]`` 若只把 ] 换成 ``\]``，会
     # 变成 ``\\]``——CommonMark 解析为「转义反斜杠 + 未转义右括号」，
     # 链接 / 图片语法重新闭合（导出文件可渲染成钓鱼链接 / 自动加载图片）
     return (
         cleaned.replace("\\", "\\\\")
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("]", "\\]")
@@ -9114,18 +9122,31 @@ def create_app(model: Any = None) -> FastAPI:
         # 读完再确认：读取期间才开始（或已结束）的恢复同样让本次导出作废
         _reject_export_during_restore(request, user_id, entry_epoch)
         content = render_trips_ics(trips, user_id)
-        # 缺少出发日期的行程按既有语义跳过：用事件数反推跳过条数，前端
-        # 据此提示，不能静默给出少行程的「全部日历」
-        skipped = max(0, len(trips) - count_ics_events(content))
-        # 返程日期无法解析时事件按单日导出（日历里少几天）：与 CLI 同一
-        # 计数口径，经响应头告知面板，不能再静默截断
-        truncated_end = sum(1 for trip in trips if trip_ics_end_unparsable(trip))
+        # 未生成事件的行程分两类：出发日期真缺失 / 存在但无法解析（备份
+        # 恢复保真的 2026-02-30 之类），前端提示必须区分——既有的
+        # Skipped 头只统计真缺失，新增 Bad-Start 头承载后者
+        unexported = max(0, len(trips) - count_ics_events(content))
+        bad_start = sum(
+            1 for trip in trips if trip_ics_start_unparsable(trip)
+        )
+        skipped = max(0, unexported - bad_start)
+        # 返程日期无法解析 / 早于出发时事件按单日导出（日历里少几天）：
+        # 与 CLI 同一计数口径，经响应头告知面板，不能再静默截断
+        truncated_end = sum(
+            1 for trip in trips if trip_ics_end_unparsable(trip)
+        )
+        inverted_end = sum(
+            1 for trip in trips if trip_ics_end_before_start(trip)
+        )
+        # 历史重复行程按旧公式得到同一 UID，客户端按同事件合并会丢一条：
+        # 只告警、不改导出字节（去重等价于 trips-dedupe，由用户显式执行）
+        duplicate_uids = duplicate_ics_uids(content)
         # 回导自检：用真实导入解析器复核渲染结果（字段超长等会被导入端
         # 拒绝），与 CLI trips-export 的告警同源
         unimportable, _ = trip_export_roundtrip_problems(content, is_ics=True)
         # 导出按合法数据渲染、不受导入上限约束：超过时导出仍成功，但回导
-        # 会被整份拒绝——响应头告知面板（"" 时省略）
-        export_limit = trip_export_import_limit(content)
+        # 会被整份拒绝——响应头告知面板（"" 时省略；rows 覆盖 5000 条上限）
+        export_limit = trip_export_import_limit(content, rows=len(trips))
         safe_user = _safe_filename(user_id, "user")
         return Response(
             content=content,
@@ -9135,6 +9156,9 @@ def create_app(model: Any = None) -> FastAPI:
                     f'attachment; filename="aligo_{safe_user}_trips.ics"'
                 ),
                 "X-Aligo-Export-Skipped": str(skipped),
+                "X-Aligo-Export-Bad-Start": str(bad_start),
+                "X-Aligo-Export-Inverted-End": str(inverted_end),
+                "X-Aligo-Export-Duplicate-Uid": str(duplicate_uids),
                 "X-Aligo-Export-Truncated-End": str(truncated_end),
                 "X-Aligo-Export-Unimportable": str(unimportable),
                 **(
@@ -9187,14 +9211,24 @@ def create_app(model: Any = None) -> FastAPI:
             # 与 CLI `trips-export --ics` 同一渲染：过滤后的行程合成一个
             # VCALENDAR（/api/trips/calendar 保留为不带筛选的旧入口）
             content = render_trips_ics(filtered, user_id)
-            skipped = max(0, len(filtered) - count_ics_events(content))
+            unexported = max(0, len(filtered) - count_ics_events(content))
+            bad_start = sum(
+                1 for trip in filtered if trip_ics_start_unparsable(trip)
+            )
+            skipped = max(0, unexported - bad_start)
             truncated_end = sum(
                 1 for trip in filtered if trip_ics_end_unparsable(trip)
             )
+            inverted_end = sum(
+                1 for trip in filtered if trip_ics_end_before_start(trip)
+            )
+            duplicate_uids = duplicate_ics_uids(content)
             unimportable, _ = trip_export_roundtrip_problems(
                 content, is_ics=True
             )
-            export_limit = trip_export_import_limit(content)
+            export_limit = trip_export_import_limit(
+                content, rows=len(filtered)
+            )
             return Response(
                 content=content,
                 media_type="text/calendar; charset=utf-8",
@@ -9203,6 +9237,9 @@ def create_app(model: Any = None) -> FastAPI:
                         f'attachment; filename="aligo_{safe_user}_trips.ics"'
                     ),
                     "X-Aligo-Export-Skipped": str(skipped),
+                    "X-Aligo-Export-Bad-Start": str(bad_start),
+                    "X-Aligo-Export-Inverted-End": str(inverted_end),
+                    "X-Aligo-Export-Duplicate-Uid": str(duplicate_uids),
                     "X-Aligo-Export-Truncated-End": str(truncated_end),
                     "X-Aligo-Export-Unimportable": str(unimportable),
                     **(
@@ -9228,7 +9265,7 @@ def create_app(model: Any = None) -> FastAPI:
         # 与 CLI trips-export 同一回导自检：日期非法 / 倒置、字段超长的行
         # 导入时会被整行拒绝，导出侧必须提前暴露（只读解析，不改导出字节）
         unimportable, _ = trip_export_roundtrip_problems(content, is_ics=False)
-        export_limit = trip_export_import_limit(content)
+        export_limit = trip_export_import_limit(content, rows=len(filtered))
         return Response(
             content=content,
             media_type="text/csv; charset=utf-8",
@@ -9387,10 +9424,20 @@ def create_app(model: Any = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="行程不存在")
         content = render_trip_ics(trip, user_id)
         if content is None:
-            raise HTTPException(status_code=400, detail="该行程缺少出发日期，无法生成日历")
-        # 与批量导出同一契约：返程日期无法解析按单日导出、回导不可用
-        # 的数据都以响应头告知（单条事件的计数只有 0 / 1）
+            # 区分「日期没填」与「填了但无法解析」（备份恢复保真的
+            # 2026-02-30 之类），提示才可操作
+            if trip_ics_start_unparsable(trip):
+                raise HTTPException(
+                    status_code=400,
+                    detail="该行程的出发日期无法解析，无法生成日历",
+                )
+            raise HTTPException(
+                status_code=400, detail="该行程缺少出发日期，无法生成日历"
+            )
+        # 与批量导出同一契约：返程日期无法解析 / 早于出发按单日导出、
+        # 回导不可用的数据都以响应头告知（单条事件的计数只有 0 / 1）
         truncated_end = 1 if trip_ics_end_unparsable(trip) else 0
+        inverted_end = 1 if trip_ics_end_before_start(trip) else 0
         unimportable, _ = trip_export_roundtrip_problems(content, is_ics=True)
         safe_user = _safe_filename(user_id, "user")
         return Response(
@@ -9401,6 +9448,7 @@ def create_app(model: Any = None) -> FastAPI:
                     f'attachment; filename="aligo_{safe_user}_'
                     f'{_safe_filename(trip_id, "trip")}.ics"'
                 ),
+                "X-Aligo-Export-Inverted-End": str(inverted_end),
                 "X-Aligo-Export-Truncated-End": str(truncated_end),
                 "X-Aligo-Export-Unimportable": str(unimportable),
                 **rate_headers,
