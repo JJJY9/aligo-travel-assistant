@@ -4307,6 +4307,11 @@ def test_export_endpoints_detect_restore_started_mid_read(monkeypatch):
         def _start_restore(self):
             state.begin_user_import(user_id)
 
+        def export_snapshot(self):
+            data = self._store.export_snapshot()
+            self._start_restore()
+            return data
+
         def get_chat_history(self, *args, **kwargs):
             data = self._store.get_chat_history(*args, **kwargs)
             self._start_restore()
@@ -6074,6 +6079,96 @@ def test_export_all_sessions_api():
     finally:
         _cleanup(user_id)
         _cleanup(empty_user)
+
+
+def test_export_all_sessions_uses_single_snapshot(monkeypatch):
+    """合集导出走 export_snapshot：消息与标题来自同一版本（PG 一致快照）。"""
+    from webapp import server as server_module
+
+    calls = {"snapshot": 0}
+
+    class _SnapshotStore:
+        def export_snapshot(self):
+            calls["snapshot"] += 1
+            return {
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "同一快照消息",
+                        "session_id": "s1",
+                        "timestamp": "2026-11-01T10:00:00",
+                    }
+                ],
+                "session_titles": {"s1": "快照标题"},
+            }
+
+        def get_chat_history(self, *args, **kwargs):
+            raise AssertionError("不应分两条查询读取消息")
+
+        def get_session_titles(self):
+            raise AssertionError("不应分两条查询读取标题")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=False, **kwargs: _SnapshotStore(),
+    )
+    response = _client().get(
+        "/api/sessions/export", params={"user_id": "u-snapshot"}
+    )
+    assert response.status_code == 200, response.text
+    assert calls["snapshot"] == 1
+    assert "快照标题" in response.text and "同一快照消息" in response.text
+    print("✓ 合集导出复用一致快照")
+
+
+def test_export_all_sessions_unassigned_only_hints(monkeypatch):
+    """只有无 session_id 的历史消息：404 要带「另有 N 条」与备份指引。"""
+    from webapp import server as server_module
+
+    class _UnassignedStore:
+        def export_snapshot(self):
+            return {
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "旧消息一",
+                        "session_id": "",
+                        "timestamp": "2026-01-01T09:00:00",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "旧消息二",
+                        "session_id": None,
+                        "timestamp": "2026-01-01T09:00:05",
+                    },
+                ],
+                "session_titles": {},
+            }
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=False, **kwargs: _UnassignedStore(),
+    )
+    response = _client().get(
+        "/api/sessions/export", params={"user_id": "u-unassigned"}
+    )
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert "没有可导出的会话" in detail
+    assert "另有 2 条无会话归属" in detail, detail
+    assert "导出全部数据" in detail, detail
+    assert (
+        response.headers.get("x-aligo-export-skipped-unassigned") == "2"
+    ), response.headers
+    print("✓ 全部无归属消息的导出给出完整备份指引")
 
 
 def test_export_all_sessions_storage_failure_maps_503(monkeypatch):

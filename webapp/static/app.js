@@ -1899,6 +1899,16 @@ async function downloadFromApi(url, fallbackName, trigger) {
         `导出文件有 ${unimportable} 项在重新导入时会被跳过（日期非法 / 倒置、字段超长等），请先修正后再迁移`,
       );
     }
+    // 会话合集导出排除无 session_id 的历史消息：CLI 有同等提示，面板
+    // 不能把「全部会话」当成包含所有消息的完整归档
+    const unassigned = Number(
+      response.headers.get("x-aligo-export-skipped-unassigned") || 0,
+    );
+    if (unassigned > 0) {
+      notices.push(
+        `另有 ${unassigned} 条无会话归属的历史消息未包含，完整归档请使用「导出 JSON」`,
+      );
+    }
     // 导出文件整体超过导入上限：回导会整份被拒（不是部分跳过），
     // 必须和「回导会被跳过」分开告知
     const overImportLimit =
@@ -2688,6 +2698,12 @@ async function _runUserBackupImport(file, targetUser) {
   els.importData.textContent = "恢复中…";
   if (els.importStatus) els.importStatus.textContent = "正在恢复备份，请稍候…";
   try {
+    // JSON.parse 只用于本地校验 / 计数 / 确认框；请求体回传解析前的原文：
+    // JSON.stringify 会把 >2^53 的整数与 1e400 之类数字字面量按 double
+    // 折算后再发出，服务端拿到的是被静默改写的值（与 CLI 的直读原文
+    // 口径不一致）。能走到此处说明 JSON.parse 已成功、顶层是对象，故
+    // {"backup":<原文>} 必为合法 JSON（TextDecoder 已剥掉 BOM）。
+    const importBody = `{"backup":${backupText}}`;
     // 大备份的批量写入可能跑几分钟（单 worker + 用户锁）：默认 120 秒
     // 超时会在服务端仍在写入时前端就报失败并跳过刷新，放宽到 10 分钟
     const result = await getJSON(
@@ -2695,7 +2711,7 @@ async function _runUserBackupImport(file, targetUser) {
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backup }),
+        body: importBody,
       },
       600000,
     );

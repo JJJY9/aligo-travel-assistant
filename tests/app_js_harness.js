@@ -3180,6 +3180,27 @@ async function scenarioUserBackupRestore(source) {
   await run("importUserBackup()");
   results.rollback_toasts = run("__toasts.slice()");
 
+  // 请求体回传解析前的原文：>2^53 的整数不能被 JSON.parse/stringify 往返
+  // 折算成 double（否则面板导入与 CLI 落库值不一致，且无任何提示）
+  run(`
+    __importBodies = [];
+    __importResult = ${JSON.stringify(base)};
+    getJSON = async (url, options) => {
+      __importBodies.push(options.body);
+      return __importResult;
+    };
+    els.importDataFile.files = [{
+      size: 70,
+      arrayBuffer: async () =>
+        new TextEncoder()
+          .encode('{"preferences": {"budget": 9007199254740993}}')
+          .buffer,
+    }];
+  `);
+  run("__toasts.length = 0;");
+  await run("importUserBackup()");
+  results.raw_bigint_bodies = run("__importBodies.slice()");
+
   // 错误分支：408（上传超时，零写入）/ 部分完成 503 / 普通失败 / 静默刷新
   run(`
     __refreshes = 0;
@@ -4525,6 +4546,52 @@ async function scenarioTripExportQuality(source) {
   await run('downloadFromApi("/api/trips/export?user_id=u", "aligo_trips.csv")');
   const quiet = run("__toasts.slice()");
   return { toasts, quiet };
+}
+
+async function scenarioSessionExportUnassigned(source) {
+  // 会话合集导出排除无 session_id 历史消息：响应头计数必须 toast，
+  // 不能把「全部会话」当成包含所有消息的完整归档
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const mockDownload = (headers) => {
+    run(`
+      globalThis.__toasts = [];
+      toast = (message) => { __toasts.push(message); };
+      fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: {
+          get(name) {
+            const key = String(name).toLowerCase();
+            const values = ${JSON.stringify(headers)};
+            if (Object.prototype.hasOwnProperty.call(values, key)) {
+              return values[key];
+            }
+            return "";
+          },
+        },
+        blob: async () => ({ __blob: true }),
+      });
+      URL.createObjectURL = () => "blob:x";
+      URL.revokeObjectURL = () => {};
+      document.body.appendChild = () => {};
+    `);
+  };
+  mockDownload({
+    "x-aligo-export-skipped-unassigned": "2",
+    "content-disposition": 'attachment; filename="aligo_sessions_u.md"',
+  });
+  await run(
+    'downloadFromApi("/api/sessions/export?user_id=u", "aligo_sessions_u.md")'
+  );
+  const warned = run("__toasts.slice()");
+  // 没有该头（普通导出）：Number("" || 0) 不能误报
+  mockDownload({ "content-disposition": 'attachment; filename="x.md"' });
+  await run(
+    'downloadFromApi("/api/sessions/export?user_id=u", "aligo_sessions_u.md")'
+  );
+  const quiet = run("__toasts.slice()");
+  return { warned, quiet };
 }
 
 async function scenarioTripImportIcsPreview(source) {
@@ -8441,6 +8508,8 @@ async function main() {
     payload = await scenarioKnowledgeSkippedToast(source);
   } else if (scenario === "tripExportQuality") {
     payload = await scenarioTripExportQuality(source);
+  } else if (scenario === "sessionExportUnassigned") {
+    payload = await scenarioSessionExportUnassigned(source);
   } else if (scenario === "tripImportIcsPreview") {
     payload = await scenarioTripImportIcsPreview(source);
   } else if (scenario === "kbDedupeUnknownOutcome") {

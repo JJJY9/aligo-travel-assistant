@@ -544,6 +544,8 @@ def _escape_reference(text):
         char = text[index]
         if char in "\\[]()`":
             out.append("\\" + char)
+        elif char == "&":
+            out.append("&amp;")
         elif char == "<":
             out.append("&lt;")
         elif char == ">":
@@ -570,6 +572,9 @@ def test_escape_replace_chain_matches_charwise():
         "![",
         "!",
         "[]()<>",
+        "&lt;b&gt; 和 &amp;",
+        "a & b < c > d",
+        "&<>&",
     ]
     for sample in samples:
         assert _escape_inline_markdown(sample) == _escape_reference(sample)
@@ -647,6 +652,38 @@ def test_auto_title_skips_blank_user_messages():
     print("✓ 自动标题跳过空白用户消息")
 
 
+def test_entities_escaped_before_angle_brackets():
+    """实体形态原文导出后仍显示原文（预览器不会把 &lt; 解码成 <）。"""
+    from utils.session_markdown import sanitize_body, sanitize_title
+
+    body = sanitize_body("&lt;b&gt; 和 &amp; 以及 <i>")
+    assert "&amp;lt;b&amp;gt;" in body, body
+    assert "&amp;amp;" in body, body
+    assert "&lt;i&gt;" in body, "真实尖括号仍按一次转义"
+    assert sanitize_title("&lt;b&gt;") == "&amp;lt;b&amp;gt;"
+    # 围栏内的实体保持原样：CommonMark 不在代码里解码实体
+    fenced = sanitize_body("```\n&lt;b&gt;\n```")
+    assert "> &lt;b&gt;" in fenced, fenced
+    print("✓ 实体原文先于尖括号转义（代码段除外）")
+
+
+def test_huge_line_count_degrades_to_whole_text_escape():
+    """超过行数阈值的消息整串转义：不再逐行物化，且不放过原始 HTML。"""
+    from utils.session_markdown import _MAX_BODY_LINES, sanitize_body
+
+    payload = (
+        "```\n"
+        + "a\n" * (_MAX_BODY_LINES + 10)
+        + "<img src=x onerror=alert(1)>\n```"
+    )
+    text = sanitize_body(payload)
+    assert "<img" not in text
+    assert "&lt;img" in text
+    assert "```" not in text, "围栏标记也要转义，不能再参与配对"
+    assert all(line.startswith(">") for line in text.split("\n"))
+    print("✓ 超多行消息整体转义降级")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -681,6 +718,8 @@ if __name__ == "__main__":
     test_message_body_escaped_in_export()
     test_group_sessions_keeps_integer_zero_session()
     test_escape_replace_chain_matches_charwise()
+    test_entities_escaped_before_angle_brackets()
+    test_huge_line_count_degrades_to_whole_text_escape()
     test_title_scan_stops_at_40_chars_on_huge_message()
     test_preview_scan_matches_join_and_stops_on_huge_message()
     test_title_scan_bounds_memory_on_long_unbroken_token()

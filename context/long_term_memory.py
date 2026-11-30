@@ -27,6 +27,7 @@ from typing import Any, Iterator
 from utils.chat_import import (
     filter_import_messages,
     message_content_key,
+    message_role_key,
     prepare_import_messages,
     session_dedupe_key,
 )
@@ -2225,7 +2226,7 @@ class LongTermMemory:
             existing = Counter(
                 (
                     _session_dedupe_key(item.get("session_id")),
-                    item.get("role"),
+                    message_role_key(item.get("role")),
                     message_content_key(
                         item.get("role"), item.get("content")
                     ),

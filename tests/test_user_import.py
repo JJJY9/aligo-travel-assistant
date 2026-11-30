@@ -6793,6 +6793,60 @@ def test_cli_import_labels_fidelity_notes_as_explanations(monkeypatch):
     print("✓ CLI 区分「说明」与「跳过」")
 
 
+def test_parse_user_export_applies_structure_budget(monkeypatch):
+    """CLI 解析路径与 /api/import 同一结构预算：对象炸弹在解析前拒绝。"""
+    from utils import user_import as module
+
+    monkeypatch.setattr(module, "_MAX_BACKUP_JSON_NODES", 10)
+    text = '{"chat_history":[' + ",".join(["{}"] * 10) + "]}"
+    sections, errors = module.parse_user_export(text)
+    assert sections == {}
+    assert any("结构过于复杂" in item for item in errors), errors
+    # 小备份不受结构预算影响
+    sections, errors = module.parse_user_export('{"preferences":{"a":"b"}}')
+    assert errors == [] and sections["preferences"] == {"a": "b"}
+    print("✓ CLI 解析路径与 /api/import 结构预算同口径")
+
+
+def test_cli_utf16_backup_size_budget_is_encoding_aware(monkeypatch):
+    """原始字节预检按编码折算：UTF-16 备份不因双倍体积被误拒。"""
+    from utils import user_import as module
+
+    payload = {"preferences": {"home_location": "北京"}}
+    folder = tempfile.mkdtemp(prefix="chailv_uimport_budget_")
+    utf8_text = json.dumps(payload, ensure_ascii=False)
+    utf16_path = os.path.join(folder, "backup-utf16.json")
+    with io.open(utf16_path, "w", encoding="utf-16") as fh:
+        fh.write(utf8_text)
+    file_size = os.path.getsize(utf16_path)
+    utf8_size = len(utf8_text.encode("utf-8"))
+    assert file_size > utf8_size, "UTF-16 文件应比 UTF-8 内容大"
+    # 预算取两者之间：旧实现按原始字节会以「超过 50 MB」拒绝该文件
+    monkeypatch.setattr(module, "MAX_BACKUP_BYTES", file_size - 1)
+    store = _real_store("u-budget")
+    try:
+        code, out = _run_import(
+            monkeypatch, "u-budget", utf16_path, store
+        )
+        assert code == 0, out
+        assert "已恢复" in out, out
+    finally:
+        store._close() if hasattr(store, "_close") else None
+
+    # 真正超过编码折算预算的 UTF-16 文件仍要在解析前被拒
+    monkeypatch.setattr(module, "MAX_BACKUP_BYTES", 10)
+    store = _real_store("u-budget-big")
+    try:
+        code, out = _run_import(
+            monkeypatch, "u-budget-big", utf16_path, store
+        )
+        assert code == 1, out
+        assert "超过" in out, out
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ CLI 备份体积预检按 UTF-16 / UTF-32 编码折算")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理

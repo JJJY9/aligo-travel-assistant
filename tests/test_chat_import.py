@@ -737,6 +737,61 @@ def test_message_content_key_matches_export_sanitize():
     print("✓ 去重内容键与导出清洗逐字节一致")
 
 
+def test_non_string_stored_role_does_not_break_restore():
+    """存量 role 非字符串（手写 / 损坏 JSON）不能让整账号恢复永久失败。
+
+    去重键的角色维度不可哈希时 Counter 构造抛 TypeError：/api/import 与
+    CLI 的预览 / 真实恢复全部失败，账号永远无法导入任何备份。归一为
+    字符串只影响键的形状，不改变合法角色的去重语义。
+    """
+    storage = tempfile.mkdtemp(prefix="chailv_import_badrole_")
+    store = LongTermMemory("u-badrole", storage)
+    try:
+        store.data["chat_history"].append(
+            {
+                "role": ["user"],
+                "content": "损坏行",
+                "session_id": "s0",
+                "timestamp": "2026-01-01T09:00:00",
+            }
+        )
+        store._save()
+        sections, errors = parse_user_export(
+            json.dumps(
+                {
+                    "chat_history": [
+                        {
+                            "role": "user",
+                            "content": "新问题",
+                            "session_id": "s1",
+                            "timestamp": "2026-11-01T10:00:00",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "新回答",
+                            "session_id": "s1",
+                            "timestamp": "2026-11-01T10:01:00",
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
+        assert errors == [], errors
+        preview = preview_user_import(store, sections)
+        assert preview["messages_added"] == 2, preview
+        counts = import_user_data(store, sections)
+        assert counts["messages_added"] == 2, counts
+        # 损坏行原样保留，不做静默清洗
+        assert any(
+            message.get("content") == "损坏行"
+            for message in store.get_chat_history(limit=None)
+        )
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ 存量非字符串 role 不再阻断备份恢复")
+
+
 def test_export_import_roundtrip_idempotent_for_sanitized_rows():
     """导出→恢复自己的备份保持幂等：含 NUL / NaN 的存量行不再重复写入。
 

@@ -910,6 +910,17 @@ def test_trip_export_quality_toasts():
     print("✓ 行程导出质量提示合并为一次 toast")
 
 
+def test_session_export_unassigned_notice():
+    """会话合集导出排除无归属消息：响应头计数要提示完整备份入口。"""
+    results = _run_harness("sessionExportUnassigned")
+    warned = results["warned"]
+    assert len(warned) == 1, warned
+    assert "另有 2 条无会话归属" in warned[0], warned
+    assert "导出 JSON" in warned[0], warned
+    assert results["quiet"] == [], results["quiet"]
+    print("✓ 会话合集导出提示无归属消息未包含")
+
+
 def test_trip_import_ics_preview_labels_and_timezone():
     """ICS 预览按事件序号标注、warnings 透传、请求体带浏览器时区。"""
     results = _run_harness("tripImportIcsPreview")
@@ -1432,6 +1443,11 @@ def test_user_backup_restore_reports_recovery_incomplete():
     # UTF-16LE BOM 备份：面板按 BOM 识别，不落到「不是 UTF-8」拒绝
     utf16 = data["utf16_toasts"]
     assert utf16 and utf16[-1].startswith("已恢复："), utf16
+    # 请求体回传解析前原文：>2^53 的整数不能被 JSON.stringify 折算成
+    # double 后再发出（面板与 CLI 的落库值必须一致）
+    bodies = data["raw_bigint_bodies"]
+    assert bodies and "9007199254740993" in bodies[0], bodies
+    assert "9007199254740992" not in bodies[0], bodies
 
     # 408 = 请求体读取超时（服务端零写入）：不能提示「服务端可能仍在写入」
     timeouts = data["upload_timeout_toasts"]
@@ -2453,6 +2469,7 @@ if __name__ == "__main__":
     test_kb_dedupe_unknown_outcome_refreshes()
     test_kb_user_switch_warns_on_unsaved_draft()
     test_trip_export_quality_toasts()
+    test_session_export_unassigned_notice()
     test_trip_import_ics_preview_labels_and_timezone()
     test_trips_dedupe_panel_flow()
     test_startup_stale_session_not_used_after_failed_click()

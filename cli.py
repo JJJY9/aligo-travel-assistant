@@ -40,7 +40,11 @@ from utils.console import (
     strip_display_format_controls,
     strip_terminal_controls,
 )
-from utils.atomic_write import write_bytes_atomic, write_text_atomic
+from utils.atomic_write import (
+    cleanup_orphan_temp_files,
+    write_bytes_atomic,
+    write_text_atomic,
+)
 from utils.errors import MemoryPersistenceError
 from utils.identifiers import is_valid_web_id, is_valid_web_session_id
 from utils.paths import default_data_root
@@ -4403,7 +4407,17 @@ def run_user_import_standalone(
     if not json_path or json_path.startswith("-"):
         return _fail("请提供 JSON 备份文件路径")
     try:
-        if os.path.getsize(json_path) > MAX_BACKUP_BYTES:
+        # 原始字节预检按编码折算：UTF-16 / UTF-32 的 JSON 合法且可恢复，
+        # 但同样的内容体积是 UTF-8 的 2 / 4 倍，按原始字节套 50MB 会误拒
+        # 解码后远小于上限的备份（面板 /api/import 本身不限编码）
+        budget = MAX_BACKUP_BYTES
+        with io.open(json_path, "rb") as probe:
+            head = probe.read(4)
+        if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            budget = 4 * MAX_BACKUP_BYTES + 4
+        elif head.startswith((b"\xff\xfe", b"\xfe\xff")):
+            budget = 2 * MAX_BACKUP_BYTES + 2
+        if os.path.getsize(json_path) > budget:
             return _fail("备份文件超过 50 MB，请拆分后恢复")
     except OSError:
         # 不存在 / 不可读交给下面的读取步骤给出具体原因
@@ -6564,7 +6578,7 @@ def run_session_export_standalone(
     # 超长 / 非法默认名在占名阶段也可能抛 OSError（ENAMETOOLONG）：
     # _write_export_target 与写入失败同一提示，而不是未捕获 traceback
     rc = _write_export_target(
-        path, force, lambda target: write_text_atomic(target, text)
+        path, force, lambda target: write_text_atomic(target, text, newline="\n")
     )
     if rc:
         return rc
@@ -6617,13 +6631,10 @@ def run_sessions_export_standalone(
     from utils.session_markdown import group_sessions
 
     grouped = group_sessions(messages)
-    if not grouped:
-        # 旧版本写入的消息没有 session_id：渲染器会跳过它们，不能写出
-        # 「会话数 0」的空文件并谎报成功（README 约定无会话返回 1）
-        return _export_fail(f"用户 {user_id}：没有可导出的会话", to_stdout)
-    exported_messages = sum(len(items) for _, items in grouped)
     # 无会话归属的历史消息（旧版本写入 / 手工备份）不会出现在会话导出里：
-    # 静默跳过会让用户以为归档完整，明确提示并指向能完整备份的入口
+    # 静默跳过会让用户以为归档完整，明确提示并指向能完整备份的入口。
+    # 先于空分组检查计算：全部消息都无归属时失败提示也要带上救济指引
+    exported_messages = sum(len(items) for _, items in grouped)
     unassigned = max(0, len(messages) - exported_messages)
 
     def _unassigned_note() -> str:
@@ -6632,6 +6643,13 @@ def run_sessions_export_standalone(
         return (
             f"；另有 {unassigned} 条无会话归属的历史消息未包含，"
             "可用 user-export 完整备份"
+        )
+
+    if not grouped:
+        # 旧版本写入的消息没有 session_id：渲染器会跳过它们，不能写出
+        # 「会话数 0」的空文件并谎报成功（README 约定无会话返回 1）
+        return _export_fail(
+            f"用户 {user_id}：没有可导出的会话{_unassigned_note()}", to_stdout
         )
 
     if html:
@@ -6669,7 +6687,7 @@ def run_sessions_export_standalone(
         else Path("exports") / f"aligo_sessions_{safe_user}{suffix}"
     )
     rc = _write_export_target(
-        path, force, lambda target: write_text_atomic(target, text)
+        path, force, lambda target: write_text_atomic(target, text, newline="\n")
     )
     if rc:
         return rc
@@ -8682,6 +8700,10 @@ def _write_export_target(
     Returns:
         0 写入成功；1 目标已存在 / 占名或写入失败（消息已打印）
     """
+    # 一次性的导出目标名（带时间戳 / 用户指定路径）不会命中
+    # write_text_atomic 的同目标名清理，崩溃残留的完整数据临时文件会
+    # 永久滞留；按本模块临时名的完整形状清扫过期孤儿（只删超龄条目）
+    cleanup_orphan_temp_files(path.parent)
     try:
         if not _claim_export_target(path, force):
             # 硬杀（SIGKILL / 断电 / 关终端）发生在上次占名与原子替换之间
