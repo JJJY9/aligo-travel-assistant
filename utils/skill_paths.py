@@ -4,7 +4,9 @@
 1. ``ALIGO_SKILLS_DIR`` 环境变量（自定义技能目录）；
 2. 仓库或 site-packages 旁的 ``.claude/skills``（源码运行）；
 3. ``sys.prefix/.claude/skills``（wheel 的 data-files 安装位置，虚拟环境根目录）；
-4. ``site.getuserbase()/.claude/skills``（``pip install --user`` 的 data-files 位置）。
+4. ``site.getuserbase()/.claude/skills``（``pip install --user`` 的 data-files 位置）；
+5. 已安装 distribution 的 RECORD 中的 data-files 位置（``pip --prefix`` 等
+   自定义前缀安装，前三项只描述解释器、覆盖不到）。
 
 wheel 中的技能文件通过 ``[tool.setuptools.data-files]`` 安装到 ``sys.prefix``
 （普通安装）或用户目录（``--user`` 安装），因此安装后也能像源码运行一样动态加载技能。
@@ -64,6 +66,35 @@ def _user_base_skills() -> Path | None:
     return Path(base) / ".claude" / "skills"
 
 
+def _distribution_data_skills() -> Path | None:
+    """通过已安装 distribution 的 RECORD 定位 data-files 技能目录。
+
+    wheel 的 ``[tool.setuptools.data-files]`` 在 RECORD 中记为相对
+    site-packages 的路径（venv 下形如 ``../../.claude/skills/...``），
+    据此可还原 ``pip install --prefix`` / ``--root`` 等自定义前缀的
+    安装位置；sys.prefix / sysconfig / userbase 只描述解释器，覆盖不到。
+    """
+    try:
+        from importlib.metadata import distribution
+
+        dist = distribution("aligo-travel-assistant")
+        files = dist.files or []
+    except Exception:  # noqa: BLE001 - 未安装 / 元数据缺失时忽略
+        return None
+    for entry in files:
+        parts = entry.parts
+        for index in range(len(parts) - 1):
+            if parts[index] == ".claude" and parts[index + 1] == "skills":
+                try:
+                    root = Path(
+                        str(dist.locate_file(Path(*parts[: index + 2])))
+                    ).resolve()
+                except Exception:  # noqa: BLE001 - 损坏路径按不存在处理
+                    return None
+                return root if _is_dir(root) else None
+    return None
+
+
 def skill_roots() -> list[Path]:
     """按优先级返回候选技能目录列表（去重，保持顺序）。"""
     candidates: list[Path] = []
@@ -78,6 +109,9 @@ def skill_roots() -> list[Path]:
     user_base = _user_base_skills()
     if user_base is not None:
         candidates.append(user_base)
+    distribution_data = _distribution_data_skills()
+    if distribution_data is not None:
+        candidates.append(distribution_data)
 
     roots: list[Path] = []
     seen: set[str] = set()

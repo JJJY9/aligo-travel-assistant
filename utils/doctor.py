@@ -462,7 +462,8 @@ def check_skills() -> CheckResult:
     return CheckResult(
         "技能目录",
         STATUS_FAIL,
-        f"{root} 下没有可加载的技能（缺少 */script/agent.py）",
+        f"{root} 下没有可加载的技能（缺少 */script/agent.py）；"
+        "若设置了 ALIGO_SKILLS_DIR，请确认它指向包含 */script/agent.py 的目录",
     )
 
 

@@ -105,6 +105,13 @@ class LazyAgentRegistry:
             return
 
         self._skill_map.update(skill_scripts(self.skills_root))
+        if not self._skill_map:
+            # 目录存在但没有可加载技能：多为 ALIGO_SKILLS_DIR 指向了空/错误目录。
+            # 与「目录缺失」同口径给出告警，否则 Web / CLI 会静默变成 0 技能。
+            self._say(
+                f"[yellow]Warning: skills directory {self.skills_root} exists but "
+                "has no loadable skills (check ALIGO_SKILLS_DIR)[/yellow]"
+            )
         # 意图 prompt 展示的是 SKILL.md frontmatter 的 name；注册器必须也能
         # 解析它，否则自定义技能（name != 目录名）被模型调度时永远「未注册」
         try:

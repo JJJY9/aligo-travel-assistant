@@ -1,6 +1,7 @@
 """
 Configuration for the Aligo Multi-Agent System
 """
+import ast
 import logging
 import importlib.util
 import ipaddress
@@ -186,45 +187,101 @@ def _config_local_problem(exc: BaseException) -> str:
 # 密钥必须 strip：复制粘贴带尾随空格 / 换行时，httpx 会拒绝非法 header
 # 值（Bearer sk-xxx␠），所有请求变成「Connection error」且异常链带完整
 # 密钥进日志；纯空白值按未设置处理（否则会阻止回退 config_local.py）
+def _config_source_checkout() -> bool:
+    """config.py 是否来自源码 checkout（口径同 utils.paths.is_source_checkout）。
+
+    这里内联判断而不 import utils.paths：config 是大多数模块的引导依赖，
+    不能反过来要求 utils 包先可导入。
+    """
+    return Path(__file__).resolve().parent.joinpath("pyproject.toml").is_file()
+
+
+def _read_literal_api_key(local_file: Path) -> str:
+    """从 config_local.py 读取字面量 ``API_KEY = "..."``，不执行文件。
+
+    安装形态（wheel / console script / ``python -m``）下 config_local.py 来自
+    当前运行目录，目录可能不可信（解压后直接启动就是常见场景）：只做 AST
+    解析，绝不 exec；顶层语句里的 import / 函数调用等代码都不会运行。
+    """
+    try:
+        source = local_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(local_file))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        raise RuntimeError(_config_local_problem(exc)) from None
+    found = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "API_KEY" for t in targets):
+            continue
+        found = True
+        try:
+            literal = ast.literal_eval(value)
+        except (ValueError, TypeError, SyntaxError):
+            literal = None
+        if isinstance(literal, str):
+            logger.warning(
+                "已从 %s 读取字面量 API_KEY（安装形态不执行 config_local.py 中的代码）",
+                local_file,
+            )
+            return literal
+    if found:
+        raise RuntimeError(
+            "config_local.py 的 API_KEY 必须是字符串字面量（形如 "
+            'API_KEY = "sk-..."）；安装形态不会执行文件中的代码，'
+            "复杂配置请改用环境变量 LLM_API_KEY"
+        )
+    return ""
+
+
 _api_key = _strip_injected_quotes(
     os.environ.get("LLM_API_KEY", "").replace("\ufeff", "").strip()
 )
 if not _api_key:
-    try:
-        # 本地私有配置（已 gitignore）。注意不要用 import ... as _api_key 的写法：
-        # config_local.py 不存在时 mypy 会报 "Name already defined [no-redef]"
-        from config_local import API_KEY
+    local_file = Path.cwd() / "config_local.py"
+    if _config_source_checkout():
+        # 源码 checkout：config_local.py 是仓库根的本地私有 Python 文件，
+        # 沿用原行为（import / 显式 exec），文件自身报错必须向上暴露。
+        try:
+            from config_local import API_KEY
 
-        _api_key = _strip_injected_quotes(
-            str(API_KEY or "").replace("\ufeff", "").strip()
-        )
-    except ImportError as exc:
-        # 只吞掉「config_local 不存在 / 没有 API_KEY」；文件里自身 import 失败
-        # （例如先 import 了未安装的模块再写密钥）必须暴露，否则有效密钥
-        # 被静默忽略、各处误报「未配置 API Key」
-        if getattr(exc, "name", "") != "config_local":
-            raise
-        # wheel / console script 启动时 sys.path 不含当前目录，常规 import
-        # 找不到运行目录下的 config_local.py（README 指导的放置方式）：
-        # 按显式路径加载一次；文件自身报错照常上抛
-        local_file = Path.cwd() / "config_local.py"
-        if local_file.is_file():
-            spec = importlib.util.spec_from_file_location(
-                "config_local", local_file
+            _api_key = _strip_injected_quotes(
+                str(API_KEY or "").replace("\ufeff", "").strip()
             )
-            if spec is not None and spec.loader is not None:
-                module = importlib.util.module_from_spec(spec)
-                try:
-                    spec.loader.exec_module(module)
-                except Exception as inner:  # noqa: BLE001 - 转一行提示
-                    raise RuntimeError(_config_local_problem(inner)) from None
-                _api_key = _strip_injected_quotes(
-                    str(getattr(module, "API_KEY", "") or "")
-                    .replace("\ufeff", "")
-                    .strip()
+        except ImportError as exc:
+            # 只吞掉「config_local 不存在 / 没有 API_KEY」；文件里自身 import 失败
+            # （例如先 import 了未安装的模块再写密钥）必须暴露，否则有效密钥
+            # 被静默忽略、各处误报「未配置 API Key」
+            if getattr(exc, "name", "") != "config_local":
+                raise
+            # 源码运行但启动目录不在 sys.path（如从其它 cwd 启动）时，
+            # 按显式路径加载运行目录的 config_local.py；文件自身报错照常上抛
+            if local_file.is_file():
+                spec = importlib.util.spec_from_file_location(
+                    "config_local", local_file
                 )
-    except Exception as exc:  # noqa: BLE001 - 语法错误等不得回显源码行
-        raise RuntimeError(_config_local_problem(exc)) from None
+                if spec is not None and spec.loader is not None:
+                    module = importlib.util.module_from_spec(spec)
+                    try:
+                        spec.loader.exec_module(module)
+                    except Exception as inner:  # noqa: BLE001 - 转一行提示
+                        raise RuntimeError(_config_local_problem(inner)) from None
+                    _api_key = _strip_injected_quotes(
+                        str(getattr(module, "API_KEY", "") or "")
+                        .replace("\ufeff", "")
+                        .strip()
+                    )
+        except Exception as exc:  # noqa: BLE001 - 语法错误等不得回显源码行
+            raise RuntimeError(_config_local_problem(exc)) from None
+    elif local_file.is_file():
+        # 安装形态：运行目录不可信，只读取字面量，绝不执行文件内容
+        _api_key = _strip_injected_quotes(
+            _read_literal_api_key(local_file).replace("\ufeff", "").strip()
+        )
 
 
 class LLMConfig(TypedDict):
