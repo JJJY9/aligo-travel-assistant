@@ -363,7 +363,7 @@ pip install agentscope==1.0.16        # 多智能体框架
 # agentscope 1.0.16 的元数据未声明以下隐含依赖（缺失会导致 import 失败）：
 # mcp 必须保持 <2（2.x 移除了 streamablehttp_client），greenlet 供 SQLAlchemy asyncio 使用
 pip install mcp==1.30.0 tqdm==4.70.1 greenlet==3.5.6
-pip install PyYAML==6.0.3             # 技能 frontmatter 解析（utils/skill_loader.py 顶层 import）
+pip install PyYAML==6.0.4             # 技能 frontmatter 解析（utils/skill_loader.py 顶层 import）
 # 向量数据库（macOS / Linux）：milvus-lite 2.x 没有 Windows wheel
 pip install "pymilvus[milvus_lite]==2.6.9"
 # 向量数据库（Windows）：改用 pymilvus 3.x + milvus-lite 3.x（与 requirements.txt 一致）
