@@ -658,6 +658,9 @@ def test_kb_import_dispatch_flags(monkeypatch):
         ["cli.py", "kb-import", "--dry-run"],
         ["cli.py", "kb-import", "a.json", "b.json"],
         ["cli.py", "kb-import", "a.json", "--bad"],
+        # 显式空 / 纯空白路径（脚本变量未设置）：用法错误而不是读 CWD
+        ["cli.py", "kb-import", ""],
+        ["cli.py", "kb-import", " "],
     ):
         monkeypatch.setattr(sys, "argv", argv)
         out = io.StringIO()

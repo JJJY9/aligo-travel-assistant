@@ -371,6 +371,26 @@ def test_double_dash_json_is_positional(monkeypatch):
     print("✓ -- 之后的 --json 不再翻转错误格式")
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["cli.py", "stats", "u", "--", "--json"],
+        ["cli.py", "user-import", "u", "p", "--", "--json"],
+        ["cli.py", "weather", "--", "--json"],
+        ["cli.py", "trips-import", "u", "f", "--", "--json"],
+    ],
+)
+def test_dispatch_json_after_double_dash_stays_text(monkeypatch, argv):
+    """四个内联检测点与 _args_have_json 同口径：``--`` 之后的 --json 是位置参数。"""
+    monkeypatch.setattr(sys, "argv", argv)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    text = out.getvalue().lstrip()
+    assert text.startswith("用法"), (argv, text[:120])
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理

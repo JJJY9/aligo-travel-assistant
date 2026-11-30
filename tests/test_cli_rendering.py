@@ -33,6 +33,9 @@ def _new_cli() -> cli_module.AligoCLI:
     # run() 的 SIGINT 状态在 __init__ 里创建；这里绕过 __init__ 造实例，
     # 补上同一结构（取消来源标记）
     instance._interrupt = {"count": 0, "user": False, "at_prompt": False}
+    # 提示相关诊断（校验 / EOF / Ctrl-C 反馈）走 _prompt_console：绕过
+    # __init__ 时把它接到同一缓冲区，断言才能看到这些消息
+    instance._prompt_stderr_console = console
     return instance
 
 
@@ -296,7 +299,7 @@ def test_status_renders_assistant_plaintext():
     instance.session_id = "s1"
     instance._agent_cache = {}
     instance.model = None
-    instance.show_status()
+    asyncio.run(instance.show_status())
     output = instance._buffer.getvalue()
     assert "一线城市 600 元" in output, "助手消息应渲染正文而不是编排 JSON"
     assert "results" not in output
@@ -335,7 +338,7 @@ def test_status_table_single_lines_multiline_message():
     instance.session_id = "s1"
     instance._agent_cache = {}
     instance.model = None
-    instance.show_status()
+    asyncio.run(instance.show_status())
     output = instance._buffer.getvalue()
     assert "第一行 第二行" in output, output
     assert "回答 也换行" in output, output
@@ -358,7 +361,7 @@ def test_preferences_table_keeps_zero_and_lists():
 
     instance = _new_cli()
     instance.memory_manager = _Memory()
-    instance.show_preferences()
+    asyncio.run(instance.show_preferences())
     output = instance._buffer.getvalue()
     assert "预算等级" in output and "0" in output, "0 是合法偏好值"
     assert "座位偏好" in output and "否" in output, "False 渲染为「否」"
@@ -652,6 +655,41 @@ def test_itinerary_missing_day_matches_web_placeholder():
     print("✓ 行程缺 day 时 CLI 与 Web 同口径")
 
 
+def test_itinerary_null_fields_match_web():
+    """title / duration / time 显式为 null 时与 Web 渲染同口径，不能显示 None。"""
+    instance = _new_cli()
+    results = [
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": None,
+                    "duration": None,
+                    "daily_plans": [
+                        {
+                            "day": 1,
+                            "activities": [{"time": None, "activity": "开会"}],
+                        }
+                    ],
+                }
+            },
+        }
+    ]
+    assert instance._generate_human_response(results) is True
+    output = instance._buffer.getvalue()
+    assert "行程规划" in output, output
+    assert "None" not in output, output
+    assert "时长:" not in output, output
+
+    from utils.result_formatter import result_to_markdown
+
+    markdown = result_to_markdown({"results": results})
+    assert "## ✈️ 行程规划" in markdown, markdown
+    assert "时长" not in markdown, markdown
+    print("✓ 行程 null 字段 CLI 与 Web 同口径")
+
+
 def test_non_dict_agent_data_rendered_as_text():
     """data 是字符串（手工修过的记录）时打印正文，不再只显示「已完成」。"""
     instance = _new_cli()
@@ -778,6 +816,7 @@ if __name__ == "__main__":
     test_cli_realtime_renders_rag_sources()
     test_cli_rag_sources_escape_rich_markup()
     test_itinerary_missing_day_matches_web_placeholder()
+    test_itinerary_null_fields_match_web()
     test_non_dict_agent_data_rendered_as_text()
     print("全部通过（capsys 相关用例请用 pytest 运行）")
     test_agent_error_uses_aggregated_message()

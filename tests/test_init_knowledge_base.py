@@ -1168,6 +1168,40 @@ def test_cli_kb_init_dispatch_rejects_empty_documents(monkeypatch):
     ) as exc:
         cli.main()
     assert exc.value.code == 0 and calls == ["D:/docs"]
+
+
+def test_cli_kb_init_dispatch_rejects_dash_documents(monkeypatch):
+    """--documents=-x 与空格形式同口径：目录值不能以 - 开头（exit 2）。"""
+    import cli
+
+    calls: list = []
+
+    def fake_run(documents=None):
+        calls.append(documents)
+        return 0
+
+    monkeypatch.setattr(cli, "run_knowledge_init_standalone", fake_run)
+    for argv in (
+        ["cli.py", "kb-init", "--documents=-x"],
+        ["cli.py", "kb-init", "--documents=--json"],
+        ["cli.py", "kb-init", "--documents=--"],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2, argv
+        assert calls == [], argv
+        assert "用法：python cli.py kb-init" in out.getvalue()
+
+    monkeypatch.setattr(
+        sys, "argv", ["cli.py", "kb-init", "--documents=-ok-dir"]
+    )
+    with contextlib.redirect_stdout(io.StringIO()), pytest.raises(
+        SystemExit
+    ) as exc:
+        cli.main()
+    assert exc.value.code == 2 and calls == []
     print("✓ kb-init 空 --documents 按用法错误拒绝")
 
 
@@ -1583,6 +1617,11 @@ if __name__ == "__main__":
     _mp = pytest.MonkeyPatch()
     try:
         test_cli_kb_init_dispatch_rejects_empty_documents(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_cli_kb_init_dispatch_rejects_dash_documents(_mp)
     finally:
         _mp.undo()
     _mp = pytest.MonkeyPatch()

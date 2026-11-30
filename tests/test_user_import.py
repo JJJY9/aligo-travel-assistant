@@ -1284,6 +1284,42 @@ def _run_import(
     return code, buf.getvalue()
 
 
+def test_cli_import_truncated_skips_disclose_remaining(monkeypatch):
+    """文本模式只列前 10 条跳过原因时必须明示「其余 N 条」，--json 给全量。"""
+    payload = _export_payload()
+    payload["chat_history"] = [
+        {
+            "role": "user",
+            "content": "合法消息",
+            "timestamp": "2026-11-01T09:00:00",
+            "session_id": "s1",
+        }
+    ] + [
+        {
+            "role": "bad",
+            "content": f"坏消息{i}",
+            "timestamp": "2026-11-01T09:00:01",
+            "session_id": "s1",
+        }
+        for i in range(15)
+    ]
+    path = _write_json(payload)
+    store = _real_store("u-trunc")
+    code, out = _run_import(monkeypatch, "u-trunc", path, store, dry_run=True)
+    skip_lines = [
+        line for line in out.splitlines() if line.strip().startswith("跳过：")
+    ]
+    assert len(skip_lines) == 10, out
+    assert "其余 5 条跳过原因未显示" in out, out
+
+    code, out = _run_import(
+        monkeypatch, "u-trunc", path, store, dry_run=True, as_json=True
+    )
+    data = json.loads(out)
+    assert len(data["skipped"]) == 15
+    print("✓ user-import 文本截断明示其余条数")
+
+
 def test_runner_json_output(monkeypatch):
     path = _write_json(_export_payload())
     store = _real_store("u-cli")

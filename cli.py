@@ -254,7 +254,11 @@ def _deletable_session_id(value: object) -> bool:
         return False
     if len(value) > 512:
         return False
-    return all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in value)
+    # 控制字符口径与 _valid_pref_type / utils.console 一致：C0、DEL 与
+    # C1（0x80–0x9F，含单字节 CSI/OSC）都拒绝，日志 / Redis 键安全
+    return all(
+        ord(ch) >= 0x20 and not 0x7F <= ord(ch) <= 0x9F for ch in value
+    )
 
 
 def _countable_session_id(value: object) -> str | None:
@@ -459,7 +463,8 @@ class AligoCLI:
         self.console.print(table)
 
     def _prompt_console(self):
-        """提示符输出流：键盘与屏幕都是终端时写 stdout（交互外观不变）；
+        """提示相关输出的流：提示符与提示相关诊断（校验错误 / EOF / Ctrl-C
+        反馈）同去向——键盘与屏幕都是终端时写 stdout（交互外观不变）；
         stdin 是管道或 stdout 被重定向时改走 stderr——否则提示符会粘在命令
         输出的首行前（``用户ID: ✓ …``、``>: 表格``），``> session.log`` 时
         提示又完全不可见。"""
@@ -499,17 +504,17 @@ class AligoCLI:
                 # asyncio 默认处理器只把取消挂在主任务上，输入照常继续，
                 # 进入 REPL 后第一条命令的第一个 await 才收到取消（命令
                 # 被静默吞掉，进程退出）
-                self.console.print("\n已取消，退出", style="dim")
+                self._prompt_console().print("\n已取消，退出", style="dim")
                 raise SystemExit(130) from None
             except EOFError:
                 # 管道 / IDE 运行到末尾：退出而不是抛出 traceback 后死循环。
                 # 走 console（PipeSafeTextIO）：stdout 管道已关闭时静默丢弃，
                 # 不再等到解释器退出 flush 才抛 OSError（退出码 120）
-                self.console.print()
-                self.console.print("未检测到输入，已退出")
+                self._prompt_console().print()
+                self._prompt_console().print("未检测到输入，已退出")
                 raise SystemExit(0) from None
             except (RuntimeError, ValueError, OSError) as exc:
-                self.console.print(
+                self._prompt_console().print(
                     f"无法读取输入（{_terminal_safe(exc)}），"
                     "请改用非交互子命令或接入终端后重试"
                 )
@@ -518,7 +523,7 @@ class AligoCLI:
                 if not is_tty:
                     # 管道里首行是空行 / 纯空白：与非法非空首行同口径直接
                     # 失败，不能静默换账号、把后面的 ID 行当查询
-                    self.console.print(
+                    self._prompt_console().print(
                         "[red]用户 ID 只能包含中文、字母、数字、下划线和短横线；"
                         "当前输入不是终端，首行必须是合法的用户 ID[/red]"
                     )
@@ -532,12 +537,12 @@ class AligoCLI:
                 # 非交互管道里下一行是查询数据而不是身份重试：继续循环会把
                 # 「北京天气」之类的查询当作 ID 接受、真实查询被吞掉且以 0
                 # 退出——首个非法行直接报错，由用户显式修正输入
-                self.console.print(
+                self._prompt_console().print(
                     "[red]用户 ID 只能包含中文、字母、数字、下划线和短横线；"
                     "当前输入不是终端，首行必须是合法的用户 ID[/red]"
                 )
                 raise SystemExit(1)
-            self.console.print(
+            self._prompt_console().print(
                 "[red]用户 ID 只能包含中文、字母、数字、下划线和短横线[/red]"
             )
 
@@ -1425,12 +1430,16 @@ class AligoCLI:
                     self._print_plan_validation_warning(data)
                     current_agent_shown = True
                 elif itinerary:
-                    title = _markup_safe(str(itinerary.get("title", "行程规划")))
+                    title = _markup_safe(str(itinerary.get("title") or "行程规划"))
                     self.console.print()
                     self.console.print(f"✈️  [bold cyan]{title}[/bold cyan]")
-                    self.console.print(
-                        f"时长: {_markup_safe(str(itinerary.get('duration', '未知')))}"
-                    )
+                    # 与共享渲染器同口径：duration 为 null / 缺省时省略，
+                    # 不能打印「时长: None」
+                    duration = itinerary.get("duration")
+                    if duration:
+                        self.console.print(
+                            f"时长: {_markup_safe(str(duration))}"
+                        )
                     self.console.print()
 
                     # 每日行程（结构异常时按纯文本兜底，不能让整轮回答丢失）
@@ -1464,7 +1473,7 @@ class AligoCLI:
                             if not isinstance(slot, dict):
                                 self.console.print(_markup_safe(str(slot)))
                                 continue
-                            time_text = _markup_safe(str(slot.get("time", "")))
+                            time_text = _markup_safe(str(slot.get("time") or ""))
                             activity = _markup_safe(
                                 str(
                                     slot.get("activity")
@@ -1824,14 +1833,17 @@ class AligoCLI:
 
         return display_name(agent_name)
 
-    def show_status(self):
+    async def show_status(self):
         """显示当前状态"""
         # 其它进程（Web 面板 / CLI）可能刚写入：先重载 JSON 快照；
         # 文件在 REPL 长驻期间被隔离时提示并中止，不能把空快照当现状
         if not self._reload_long_term_checked():
             return
-        # 记忆统计
-        full_context = self.memory_manager.get_full_context()
+        # 记忆统计：PostgreSQL 后端是同步网络往返，跑在事件循环线程上会让
+        # Ctrl-C 长时间失效（与对话路径 / 长期摘要同口径，见 process_query）
+        full_context = await asyncio.to_thread(
+            self.memory_manager.get_full_context
+        )
         short_term_stats = full_context["short_term"]["statistics"]
         long_term_stats = full_context["long_term"]["statistics"]
 
@@ -1862,8 +1874,10 @@ class AligoCLI:
         self.console.print(memory_table)
         self.console.print()
 
-        # 历史对话
-        recent_messages = self.memory_manager.short_term.get_recent_context(n_turns=5)
+        # 历史对话（Redis 短期记忆同样是同步网络往返，移出事件循环线程）
+        recent_messages = await asyncio.to_thread(
+            self.memory_manager.short_term.get_recent_context, n_turns=5
+        )
         if recent_messages:
             dialogue_table = Table(title="最近对话 (最多5轮)", show_header=True, header_style="bold cyan")
             dialogue_table.add_column("角色", style="cyan", width=8)
@@ -1948,36 +1962,43 @@ class AligoCLI:
         self.console.print(text, style=style)
         self.console.print()
 
-    def show_history(self):
+    async def show_history(self):
         """显示历史行程（最近 10 条，按出发日期新→旧）"""
         if not self._reload_long_term_checked():
             return
         long_term = self.memory_manager.long_term
-        # 存储按插入序保存，备份恢复会把旧行程追加到表尾：按插入序截尾
-        # 展示的会是旧行程、真实近期行程被挤出窗口（/api/status 与跨会话
-        # 摘要同款修复）。优先走按出发日期取数的存储方法；测试替身没有
-        # 该方法时退回全量取数再按日期排序
-        by_date = getattr(long_term, "get_recent_trips_by_date", None)
-        if callable(by_date):
-            history = by_date(10)
-        elif _trip_sort_key is not None:
-            try:
-                everything = long_term.get_trip_history(limit=None)
-            except TypeError:
-                # 测试替身可能只实现单参形态（get_trip_history(n)）
-                everything = long_term.get_trip_history(10)
-            history = sorted(
-                (
-                    trip
-                    for trip in everything
-                    if isinstance(trip, dict)
-                ),
-                key=_trip_sort_key,
-            )[-10:]
-        else:
-            history = long_term.get_trip_history(10)
-        if _trip_sort_key is not None:
-            history = sorted(history, key=_trip_sort_key, reverse=True)
+
+        def _fetch_history():
+            # 存储按插入序保存，备份恢复会把旧行程追加到表尾：按插入序截尾
+            # 展示的会是旧行程、真实近期行程被挤出窗口（/api/status 与跨会话
+            # 摘要同款修复）。优先走按出发日期取数的存储方法；测试替身没有
+            # 该方法时退回全量取数再按日期排序
+            by_date = getattr(long_term, "get_recent_trips_by_date", None)
+            if callable(by_date):
+                history = by_date(10)
+            elif _trip_sort_key is not None:
+                try:
+                    everything = long_term.get_trip_history(limit=None)
+                except TypeError:
+                    # 测试替身可能只实现单参形态（get_trip_history(n)）
+                    everything = long_term.get_trip_history(10)
+                history = sorted(
+                    (
+                        trip
+                        for trip in everything
+                        if isinstance(trip, dict)
+                    ),
+                    key=_trip_sort_key,
+                )[-10:]
+            else:
+                history = long_term.get_trip_history(10)
+            if _trip_sort_key is not None:
+                history = sorted(history, key=_trip_sort_key, reverse=True)
+            return history
+
+        # PostgreSQL 后端是同步网络往返：读取移出事件循环线程，慢库 / 半开
+        # 连接时 Ctrl-C 仍能送达（否则整个 REPL 冻结数秒到一分钟）
+        history = await asyncio.to_thread(_fetch_history)
 
         if not history:
             self.console.print("暂无历史行程", style="yellow")
@@ -2009,13 +2030,16 @@ class AligoCLI:
 
         self.console.print(table)
 
-    def show_preferences(self):
+    async def show_preferences(self):
         """显示用户偏好"""
         if not self._reload_long_term_checked():
             return
         from utils.result_formatter import preference_label
 
-        prefs = self.memory_manager.long_term.get_preference()
+        # PostgreSQL 后端是同步网络往返：读取移出事件循环线程
+        prefs = await asyncio.to_thread(
+            self.memory_manager.long_term.get_preference
+        )
 
         table = Table(title="用户偏好", show_header=True, header_style="bold magenta")
         table.add_column("类型", style="cyan")
@@ -2201,7 +2225,7 @@ class AligoCLI:
             interrupt["user"] = False
             interrupt["count"] = 0
             _clear_pending_cancel()
-            self.console.print(message, style="dim")
+            self._prompt_console().print(message, style="dim")
 
         try:
             # 初始化系统。用户ID 提示符在 _prompt_user_id 里由处理器直接
@@ -2276,7 +2300,7 @@ class AligoCLI:
                         # 立即重试：无退避会刷屏并打满 CPU，永远到不了 EOF。
                         # 管道模式下命令流被截断，退出码不能仍报成功
                         self._command_failed = True
-                        self.console.print(
+                        self._prompt_console().print(
                             f"\n无法读取输入（{_markup_safe(str(exc))}），已退出",
                             style="dim",
                         )
@@ -2296,7 +2320,7 @@ class AligoCLI:
                     elif command == "help":
                         self.print_help()
                     elif command == "status":
-                        self.show_status()
+                        await self.show_status()
                     elif command == "health":
                         await self.run_health_check()
                     elif command == "doctor":
@@ -2305,9 +2329,9 @@ class AligoCLI:
                         self.memory_manager.short_term.clear()
                         self.console.print("✓ 已清空短期记忆", style="green")
                     elif command == "history":
-                        self.show_history()
+                        await self.show_history()
                     elif command == "preferences":
-                        self.show_preferences()
+                        await self.show_preferences()
                     elif command == "export":
                         self.export_memory()
                     else:
@@ -2316,21 +2340,21 @@ class AligoCLI:
 
                 except EOFError:
                     # 管道 / IDE 末尾：退出，避免每次循环都报错刷屏
-                    self.console.print()
+                    self._prompt_console().print()
                     if getattr(self, "_user_id_from_stdin", False) and not getattr(
                         self, "_processed_any_command", False
                     ):
                         # 首行被当作用户 ID、其后没有任何命令：多半是把
                         # 整段查询喂进了管道，真实请求被吞掉——不能以 0
                         # 汇报成功
-                        self.console.print(
+                        self._prompt_console().print(
                             "未从管道读取到任何命令（首行是用户 ID，其后每行"
                             "是一条命令）；如只想问一个问题，请直接运行 "
                             "python cli.py 进入交互模式后输入问题",
                             style="red",
                         )
                         raise SystemExit(2) from None
-                    self.console.print("未检测到输入，已退出", style="dim")
+                    self._prompt_console().print("未检测到输入，已退出", style="dim")
                     break
                 except asyncio.CancelledError:
                     # 只有 SIGINT 处理器自己发起的取消才回到提示符；
@@ -2345,7 +2369,7 @@ class AligoCLI:
                         # 管道模式：被中断、没有任何回答的回合仍是失败
                         # 回合，EOF 收尾不能以 0 汇报成功
                         self._command_failed = True
-                    self.console.print("\n使用 'exit' 退出", style="dim")
+                    self._prompt_console().print("\n使用 'exit' 退出", style="dim")
                 except KeyboardInterrupt:
                     interrupt["user"] = False
                     interrupt["count"] = 0
@@ -2355,7 +2379,7 @@ class AligoCLI:
                         # except 吞掉，永远退不出去）
                         self.console.print()
                         raise SystemExit(130) from None
-                    self.console.print("\n使用 'exit' 退出", style="dim")
+                    self._prompt_console().print("\n使用 'exit' 退出", style="dim")
                 except CircuitOpenError:
                     self._command_failed = True
                     self.console.print("\n[bold yellow]⚠ 服务暂时不可用，请稍后再试。[/bold yellow]", style="dim")
@@ -3454,6 +3478,8 @@ def run_agent_eval_standalone(
             "min_pass": min_pass,
             "by_category": summary["by_category"],
             "failures": summary["failures"][:20],
+            # 截断列表必须给出总数：否则 20 条之后的失败原因静默丢失
+            "failures_total": len(summary["failures"]),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if passed else 1
@@ -3468,8 +3494,12 @@ def run_agent_eval_standalone(
         ratio = (hit / total) if total else 0.0
         print(f"  {name}: {hit}/{total}（{ratio:.0%}）")
     if summary["failures"]:
-        print("失败用例（最多 5 条）：")
-        for item in summary["failures"][:5]:
+        failures = summary["failures"]
+        if len(failures) > 5:
+            print(f"失败用例（最多 5 条，共 {len(failures)} 条）：")
+        else:
+            print("失败用例（最多 5 条）：")
+        for item in failures[:5]:
             reasons = "；".join(str(reason) for reason in item["reasons"])
             print(f"  {item['id']}（{item['category']}）：{reasons}")
     if not passed:
@@ -3556,7 +3586,7 @@ def run_knowledge_export_standalone(
     )
     if rc:
         return rc
-    print(f"已导出 {len(documents)} 条知识片段到 {path}")
+    print(f"已导出 {len(documents)} 条知识片段到 {_single_line_safe(path)}")
     return 0
 
 
@@ -4352,10 +4382,10 @@ def run_user_export_standalone(
         else:
             paths = export_files(data, out_dir)
     except (OSError, UnicodeEncodeError) as exc:
-        print(f"写入失败：{exc}")
+        print(f"写入失败：{_single_line_safe(exc)}")
         return 1
     for path in paths:
-        print(f"已导出：{path}")
+        print(f"已导出：{_single_line_safe(path)}")
     return 0
 
 
@@ -4748,17 +4778,36 @@ def run_user_import_standalone(
                 "⚠ 用户数据未恢复：本次备份没有可写回的用户数据，"
                 "账号仍处于记忆隔离状态；请使用含偏好 / 行程 / 消息的备份重试"
             )
-        for error in rollback_failures[:10]:
+        shown_rollback = rollback_failures[:10]
+        for error in shown_rollback:
             print(
                 f"  ❌ 回滚失败：{_plain_safe(error)}"
                 "（被删会话的消息可能已复活，请再次删除该会话）"
             )
+        if len(rollback_failures) > len(shown_rollback):
+            print(
+                f"  … 其余 {len(rollback_failures) - len(shown_rollback)} 条"
+                "回滚失败未显示"
+            )
         # 保真处理说明（条目已写入）：与「跳过：」区分开，避免用户把
         # 已恢复的行程 / 标题误认为没有导入
-        for warning in parse_warnings[:10]:
+        shown_warnings = parse_warnings[:10]
+        for warning in shown_warnings:
             print(f"  说明：{_plain_safe(warning)}")
-        for error in errors[:10]:
+        if len(parse_warnings) > len(shown_warnings):
+            print(
+                f"  … 其余 {len(parse_warnings) - len(shown_warnings)} 条"
+                "说明未显示"
+            )
+        shown_errors = errors[:10]
+        for error in shown_errors:
             print(f"  跳过：{_plain_safe(error)}")
+        if len(errors) > len(shown_errors):
+            # 截断必须明示：否则用户以为只有 10 处问题，漏修条目被静默丢弃
+            print(
+                f"  … 其余 {len(errors) - len(shown_errors)} 条跳过原因未显示"
+                "（--json 查看完整 skipped 列表）"
+            )
     return 0 if ok else 1
 
 
@@ -4790,6 +4839,10 @@ def _parse_kb_write_args(
                 return None
             metadata[key] = value.strip()
         elif item.startswith("-"):
+            return None
+        elif not item.strip():
+            # 纯空白位置参数（如脚本里 `$FILE` 未设置）按用法错误拒绝，
+            # 与导出命令 / user-import 的 strip 口径一致
             return None
         else:
             positional.append(item)
@@ -6382,7 +6435,7 @@ def run_session_show_standalone(
             render_stored_message(message), 80
         )
         # 助手消息来自 LLM / 第三方内容：预览同样剥终端控制序列
-        print(f"  [{time_text}] {role}: {_single_line_safe(preview)}")
+        print(f"  [{time_text}] {_single_line_safe(role)}: {_single_line_safe(preview)}")
     return 0
 
 
@@ -6582,7 +6635,7 @@ def run_session_export_standalone(
     )
     if rc:
         return rc
-    print(f"已导出会话 {session_id} 到 {path}（{len(messages)} 条消息）")
+    print(f"已导出会话 {session_id} 到 {_single_line_safe(path)}（{len(messages)} 条消息）")
     return 0
 
 
@@ -6692,7 +6745,7 @@ def run_sessions_export_standalone(
     if rc:
         return rc
     print(
-        f"已导出 {count} 个会话到 {path}（{exported_messages} 条消息）"
+        f"已导出 {count} 个会话到 {_single_line_safe(path)}（{exported_messages} 条消息）"
         f"{_unassigned_note()}"
     )
     return 0
@@ -6900,7 +6953,10 @@ def run_trips_export_standalone(
     )
     if status_label:
         filter_note += f"，状态「{status_label}」"
-    print(f"已导出 {exported} 条行程到 {path}{suffix}{filter_note}")
+    print(
+        f"已导出 {exported} 条行程到 {_single_line_safe(path)}"
+        f"{suffix}{filter_note}"
+    )
     for note in _trip_export_notes(
         skipped,
         truncated_end,
@@ -7097,7 +7153,9 @@ def run_trip_calendar_standalone(
     )
     if rc:
         return rc
-    print(f"已导出行程 {trip_id} 的日历到 {path}（iCalendar）")
+    print(
+        f"已导出行程 {trip_id} 的日历到 {_single_line_safe(path)}（iCalendar）"
+    )
     if truncated_note:
         print(truncated_note)
     return 0
@@ -8467,7 +8525,7 @@ def run_preference_delete_standalone(
             )
         )
         return 0
-    print(f"已删除偏好 {preference_label(pref_type)}")
+    print(f"已删除偏好 {_single_line_safe(preference_label(pref_type))}")
     return 0
 
 
@@ -8484,9 +8542,9 @@ def _parse_kb_export_args(args: list[str]) -> tuple[str | None, bool, bool] | No
             to_stdout = True
         elif item.startswith("-"):
             return None
-        elif item == "":
-            # 显式空路径（如脚本里 `$OUT` 未设置）不是「未提供」：静默写默认
-            # exports/ 会让脚本以为写到了指定目录
+        elif not item.strip():
+            # 显式空路径 / 纯空白（如脚本里 `$OUT` 未设置）不是「未提供」：
+            # 静默写默认 exports/ 会让脚本以为写到了指定目录
             return None
         elif target is None:
             target = item
@@ -8515,8 +8573,8 @@ def _parse_session_export_args(
             html = True
         elif item.startswith("-"):
             return None
-        elif item == "":
-            # 显式空路径按用法错误拒绝（同 _parse_kb_export_args）
+        elif not item.strip():
+            # 显式空路径 / 纯空白按用法错误拒绝（同 _parse_kb_export_args）
             return None
         else:
             paths.append(item)
@@ -8593,8 +8651,8 @@ def _parse_export_args(
             status = value.strip()
         elif item.startswith("-"):
             return None
-        elif item == "":
-            # 显式空路径按用法错误拒绝（同 _parse_kb_export_args）
+        elif not item.strip():
+            # 显式空路径 / 纯空白按用法错误拒绝（同 _parse_kb_export_args）
             return None
         else:
             paths.append(item)
@@ -8721,12 +8779,13 @@ def _write_export_target(
             except OSError:
                 pass
             print(
-                f"文件已存在：{path}（使用 --force 覆盖或指定其它路径）{hint}"
+                f"文件已存在：{_single_line_safe(path)}"
+                f"（使用 --force 覆盖或指定其它路径）{hint}"
             )
             return 1
     except (OSError, UnicodeEncodeError) as exc:
         # claim_export_path 占名失败会自清，本次没有占位可删
-        print(f"写入失败：{exc}")
+        print(f"写入失败：{_single_line_safe(exc)}")
         return 1
     identity = None if force else _export_placeholder_identity(path)
     try:
@@ -8734,7 +8793,7 @@ def _write_export_target(
         write(path)
     except (OSError, UnicodeEncodeError) as exc:
         _remove_export_placeholder(path, force, identity)
-        print(f"写入失败：{exc}")
+        print(f"写入失败：{_single_line_safe(exc)}")
         return 1
     except BaseException:
         _remove_export_placeholder(path, force, identity)
@@ -8743,7 +8802,12 @@ def _write_export_target(
 
 
 def _export_fail(message: str, to_stdout: bool) -> int:
-    """导出失败输出：``--stdout`` 是数据通道，错误走 stderr，避免污染产物。"""
+    """导出失败输出：``--stdout`` 是数据通道，错误走 stderr，避免污染产物。
+
+    失败文案常回显用户提供的目标路径 / OSError 文本：与其它把不可信
+    文本送上终端的路径同口径，先剥终端控制序列。
+    """
+    message = _plain_safe(message)
     if to_stdout:
         print(message, file=sys.stderr)
     else:
@@ -8866,9 +8930,10 @@ def _main_impl():
             sys.exit(run_skills_standalone(as_json=skills_json))
         if arg == "weather":
             weather_args = sys.argv[2:]
-            # 与 _parse_json_flag 同一口径：flag 大小写不敏感
+            # 与 _parse_json_flag 同一口径：flag 大小写不敏感，`--` 之后的
+            # --json 是位置参数（不能翻转用法错误的输出格式）
             lowered = [item.lower() for item in weather_args]
-            weather_json = "--json" in lowered
+            weather_json = _args_have_json(weather_args)
             cities = [
                 item
                 for item, flag in zip(weather_args, lowered)
@@ -8971,7 +9036,9 @@ def _main_impl():
                     continue
                 if lowered.startswith("--documents="):
                     documents = item.split("=", 1)[1]
-                    if not documents:
+                    # 与空格形式同口径：目录值不能以 - 开头（下游 argparse
+                    # 会把独立 token 当选项）也不能是空串
+                    if not documents or documents.startswith("-"):
                         valid = False
                         break
                 else:
@@ -9011,7 +9078,7 @@ def _main_impl():
                     break
                 else:
                     target = item
-            if not valid or target is None:
+            if not valid or target is None or not target.strip():
                 _cli_fail(
                     "用法：python cli.py kb-import <file.json> [--dry-run] [--json]",
                     _args_have_json(sys.argv[2:]),
@@ -9178,7 +9245,7 @@ def _main_impl():
                 _cli_fail(
                     "用法：python cli.py stats <user_id> [--json] "
                     "[--today YYYY-MM-DD]",
-                    any(item.lower() == "--json" for item in sys.argv[2:]),
+                    _args_have_json(sys.argv[2:]),
                 )
                 sys.exit(2)
             stats_user, stats_json, stats_today = parsed_stats
@@ -9702,7 +9769,7 @@ def _main_impl():
                 not 1 <= len(export_args) <= 2
                 or not _valid_user_id(export_args[0])
                 or (len(export_args) == 2 and export_args[1].startswith("-"))
-                or (len(export_args) == 2 and export_args[1] == "")
+                or (len(export_args) == 2 and not export_args[1].strip())
                 or any(item.startswith("-") for item in export_args)
             ):
                 print(
@@ -9745,7 +9812,7 @@ def _main_impl():
                 _cli_fail(
                     "用法：python cli.py user-import <user_id> <json_path> "
                     "[--dry-run] [--skip-knowledge] [--json]",
-                    any(item.lower() == "--json" for item in sys.argv[2:]),
+                    _args_have_json(sys.argv[2:]),
                 )
                 sys.exit(2)
             sys.exit(
@@ -9822,7 +9889,7 @@ def _main_impl():
                 _cli_fail(
                     "用法：python cli.py trips-import <user_id> <csv_path> "
                     "[--ics] [--dry-run] [--json]",
-                    want_json,
+                    _args_have_json(sys.argv[2:]),
                 )
                 sys.exit(2)
             sys.exit(
