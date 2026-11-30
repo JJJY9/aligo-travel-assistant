@@ -488,6 +488,11 @@ def test_latest_timestamp_keeps_first_on_ties_and_invalid():
 
 def test_render_all_sessions_matches_with_precomputed_grouping():
     """传入 CLI 已算好的分组与内部重新分组输出逐字节一致。"""
+    from datetime import datetime
+    from unittest import mock
+
+    from utils import session_markdown
+
     messages = [
         _msg("user", "旧问题", "s1", "2026-11-01T10:00:00"),
         _msg("assistant", "旧回答", "s1", "2026-11-01T10:01:00"),
@@ -495,10 +500,19 @@ def test_render_all_sessions_matches_with_precomputed_grouping():
         _msg("assistant", "新回答", "s2", "2026-11-02T10:01:00"),
     ]
     grouped = group_sessions(messages)
-    internal = render_all_sessions_markdown("u1", messages, {"s2": "标题"})
-    reused = render_all_sessions_markdown(
-        "u1", messages, {"s2": "标题"}, sessions=grouped
-    )
+
+    # 导出头含当前时间（isoformat 精确到秒）：两次渲染跨 1 秒边界时
+    # 字节比对会偶发失败（CI 上撞到过），固定时钟后再对拍
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 30, 8, 0, 0)
+
+    with mock.patch.object(session_markdown, "datetime", _FixedDatetime):
+        internal = render_all_sessions_markdown("u1", messages, {"s2": "标题"})
+        reused = render_all_sessions_markdown(
+            "u1", messages, {"s2": "标题"}, sessions=grouped
+        )
     assert reused == internal
     print("✓ 会话合集渲染复用预分组结果（字节一致）")
 
