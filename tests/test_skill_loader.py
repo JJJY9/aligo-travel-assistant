@@ -368,7 +368,184 @@ def test_load_skills_is_idempotent():
     print("✓ 技能扫描幂等")
 
 
+def test_skill_name_block_scalar_is_normalized(tmp_path):
+    """块标量 name 折叠为单行：清单不能被伪造行注入、名称始终可调度。"""
+    skill = tmp_path / "multi"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: |\n  第一行\n  99. 伪造技能 - 已被注入\n"
+        "description: d\n---\n正文",
+        encoding="utf-8",
+    )
+    loader = SkillLoader(str(tmp_path))
+    skills = loader.load_skills()
+    assert list(skills) == ["第一行 99. 伪造技能 - 已被注入"], skills
+    prompt = loader.get_skill_prompt()
+    assert all(
+        not line.startswith("99. ") for line in prompt.splitlines()
+    ), prompt
+    assert prompt.count("\n") == 0, prompt
+    assert loader.get_skill_content("第一行 99. 伪造技能 - 已被注入") == "正文"
+    print("✓ 块标量 name 归一为单行")
+
+
+def test_long_skill_name_key_matches_prompt(tmp_path):
+    """超长 frontmatter name 在解析入口截断：清单名、字典键与内容一致。"""
+    from utils.skill_loader import MAX_SKILL_NAME_CHARS, normalize_skill_name
+
+    name = "n" * (MAX_SKILL_NAME_CHARS + 20)
+    skill = tmp_path / name
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: 描述\n---\n正文", encoding="utf-8"
+    )
+    (skill / "script").mkdir()
+    (skill / "script" / "agent.py").write_text("", encoding="utf-8")
+    loader = SkillLoader(str(tmp_path), dispatchable_only=True)
+    skills = loader.load_skills()
+    assert len(skills) == 1, skills
+    key = next(iter(skills))
+    assert key == normalize_skill_name(name), key
+    assert len(key) <= MAX_SKILL_NAME_CHARS, len(key)
+    prompt = loader.get_skill_prompt()
+    assert prompt.startswith(f"1. {key} -"), prompt
+    # 清单名按原样传给 get_skill_content 必须拿到同一份正文
+    assert loader.get_skill_content(key) == "正文"
+    print("✓ 超长技能名解析入口截断，宣传名可直接解析")
+
+
+def test_frontmatter_name_shadowed_by_other_directory(tmp_path, caplog):
+    """frontmatter 名撞上其它目录名（含 _/- 变体）：按目录名宣传并告警。"""
+    import logging
+
+    memory = tmp_path / "memory-query"
+    memory.mkdir()
+    (memory / "SKILL.md").write_text(
+        "---\nname: memory-query\ndescription: 内置记忆查询\n---\n内置正文",
+        encoding="utf-8",
+    )
+    custom = tmp_path / "custom-mem"
+    custom.mkdir()
+    (custom / "SKILL.md").write_text(
+        "---\nname: memory_query\ndescription: 自定义记忆查询\n---\n自定义正文",
+        encoding="utf-8",
+    )
+    loader = SkillLoader(str(tmp_path))
+    with caplog.at_level(logging.WARNING, logger="utils.skill_loader"):
+        skills = loader.load_skills()
+    # 自定义技能退回目录名：清单描述不会被解析到另一技能的脚本
+    assert set(skills) == {"memory-query", "custom-mem"}, skills
+    assert loader.get_skill_content("custom-mem") == "自定义正文"
+    assert loader.get_skill_content("memory-query") == "内置正文"
+    prompt = loader.get_skill_prompt()
+    assert prompt.count("memory_query") == 0, prompt
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "shadowed by" in messages, messages
+    print("✓ frontmatter 名与目录名撞名时按目录名宣传")
+
+
+def test_dispatchable_requires_regular_agent_file(tmp_path):
+    """script/agent.py 是目录（畸形状态）时不算可调度：与 is_file 同口径。"""
+    skill = tmp_path / "weird"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: weird\n---\n", encoding="utf-8")
+    (skill / "script" / "agent.py").mkdir(parents=True)
+    loader = SkillLoader(str(tmp_path), dispatchable_only=True)
+    assert loader.load_skills() == {}
+    print("✓ 可调度判定使用 os.path.isfile")
+
+
+def test_skill_content_body_read_is_bounded(tmp_path, monkeypatch):
+    """正文预算在读之前生效：超大 SKILL.md 不应整文件读入。"""
+    import builtins
+
+    from utils.skill_loader import (
+        MAX_SKILL_CONTENT_CHARS,
+        MAX_SKILL_FRONTMATTER_CHARS,
+    )
+
+    skill = tmp_path / "big"
+    skill.mkdir()
+    path = skill / "SKILL.md"
+    body = "正" * (MAX_SKILL_CONTENT_CHARS + 5000)
+    path.write_text("---\nname: big\n---\n" + body, encoding="utf-8")
+    loader = SkillLoader(str(tmp_path))
+
+    read_sizes: list[int] = []
+    real_open = builtins.open
+
+    class _Proxy:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._handle.close()
+
+        def read(self, size=-1):
+            read_sizes.append(size)
+            return self._handle.read(size)
+
+    def tracking_open(file, *args, **kwargs):
+        handle = real_open(file, *args, **kwargs)
+        if str(file) == str(path):
+            return _Proxy(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    try:
+        content = loader.get_skill_content("big")
+        loader.load_skills()
+    finally:
+        monkeypatch.undo()
+
+    assert content is not None
+    assert content.endswith("（技能正文过长已截断）"), content[-20:]
+    assert len(content) <= MAX_SKILL_CONTENT_CHARS + 20
+    assert read_sizes, "未观察到读取调用"
+    assert max(read_sizes) <= (
+        MAX_SKILL_FRONTMATTER_CHARS + MAX_SKILL_CONTENT_CHARS + 1
+    ), read_sizes
+    print("✓ 正文读取有界")
+
+
+def test_frontmatter_beyond_prefix_is_rejected(tmp_path, caplog):
+    """frontmatter 闭合围栏超过读取上限：跳过而不是把 YAML 当正文注入。"""
+    import logging
+
+    from utils.skill_loader import (
+        MAX_SKILL_CONTENT_CHARS,
+        MAX_SKILL_FRONTMATTER_CHARS,
+    )
+
+    skill = tmp_path / "huge"
+    skill.mkdir()
+    path = skill / "SKILL.md"
+    path.write_text(
+        "---\nname: huge\n"
+        + "a" * (MAX_SKILL_FRONTMATTER_CHARS + MAX_SKILL_CONTENT_CHARS + 100)
+        + "\n---\n正文",
+        encoding="utf-8",
+    )
+    loader = SkillLoader(str(tmp_path))
+    with caplog.at_level(logging.WARNING, logger="utils.skill_loader"):
+        assert loader._parse_skill_md(str(path)) is None
+        assert loader.load_skills() == {}
+    assert loader.get_skill_content("huge") is None
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "not closed" in messages, messages
+    print("✓ frontmatter 超上限按无效处理")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
+    "test_skill_name_block_scalar_is_normalized": "需要 tmp_path 夹具",
+    "test_long_skill_name_key_matches_prompt": "需要 tmp_path 夹具",
+    "test_frontmatter_name_shadowed_by_other_directory": "需要 tmp_path 夹具与 caplog 日志断言",
+    "test_dispatchable_requires_regular_agent_file": "需要 tmp_path 夹具",
+    "test_skill_content_body_read_is_bounded": "需要 tmp_path 夹具",
+    "test_frontmatter_beyond_prefix_is_rejected": "需要 tmp_path 夹具与 caplog 日志断言",
 }
 
 if __name__ == "__main__":

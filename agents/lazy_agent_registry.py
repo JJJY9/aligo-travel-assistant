@@ -3,10 +3,8 @@
 懒加载智能体注册器
 基于 .claude/skills 目录结构的插件化加载机制
 """
-import importlib.util
 import inspect
 import logging
-import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,21 +13,14 @@ from agentscope.agent import AgentBase
 from rich.console import Console
 
 from utils.log_redact import redact_paths
+from utils.skill_module import (  # noqa: F401 - 保留模块级别名兼容既有引用
+    _MODULE_CACHE,
+    _module_lock,
+    load_skill_module,
+)
 from utils.skill_paths import resolve_skills_root, skill_scripts
 
 logger = logging.getLogger(__name__)
-
-# 每个技能脚本只执行一次：Web 每个会话都会构造一个注册器（上限 50），
-# 不复用模块会让同一技能被重复 exec，模块级状态按会话复制（RAG 嵌入
-# 模型等昂贵初始化重复执行）。按脚本路径缓存，自定义技能目录互不串用。
-_MODULE_CACHE: dict[str, Any] = {}
-_MODULE_LOCKS: dict[str, threading.Lock] = {}
-_MODULE_LOCKS_GUARD = threading.Lock()
-
-
-def _module_lock(key: str) -> threading.Lock:
-    with _MODULE_LOCKS_GUARD:
-        return _MODULE_LOCKS.setdefault(key, threading.Lock())
 
 
 class LazyAgentRegistry:
@@ -122,6 +113,10 @@ class LazyAgentRegistry:
             # SkillLoader.load_skills 的「排序后保留首个」同向
             for directory, script_path in sorted(self._skill_map.items()):
                 skill_md = Path(script_path).parent.parent / "SKILL.md"
+                # 缺 SKILL.md 是受支持配置（注册器按目录名直接调度）：
+                # 不先判存在会让 _parse_skill_md 报一次误导性的读取失败
+                if not skill_md.is_file():
+                    continue
                 info = loader._parse_skill_md(str(skill_md)) or {}
                 name = info.get("name")
                 if isinstance(name, str) and name and name != directory:
@@ -222,40 +217,33 @@ class LazyAgentRegistry:
         self._say(f"[dim]🔄 正在加载 {agent_name} (from {skill_name})...[/dim]")
 
         try:
-            # 1. 动态加载模块（同一脚本进程内只执行一次；并发首载按路径串行）
-            module_name = f"skills.{skill_name}.agent"
-            cache_key = str(script_path)
-            with _module_lock(cache_key):
-                module = _MODULE_CACHE.get(cache_key)
-                if module is None:
-                    spec = importlib.util.spec_from_file_location(
-                        module_name, script_path
-                    )
-                    if spec is None or spec.loader is None:
-                        raise ImportError(f"Cannot load spec from {script_path}")
-
-                    module = importlib.util.module_from_spec(spec)
-                    sys.modules[module_name] = module
-
-                    # 关键：确保模块能找到项目根目录的包 (utils, config 等)
-                    project_root = str(Path(__file__).parent.parent.absolute())
-                    if project_root not in sys.path:
-                        sys.path.insert(0, project_root)
-
-                    spec.loader.exec_module(module)
-                    _MODULE_CACHE[cache_key] = module
+            # 1. 动态加载模块（同一脚本进程内只执行一次；并发首载按路径
+            # 串行）。与 agents._skill_compat 共用 utils.skill_module 的
+            # 缓存：聊天链路与知识管理 / 评测链路不再各 exec 一份模块。
+            module = load_skill_module(script_path, skill_name)
 
             # 2. 查找 Agent 类：只看本技能模块里定义的类，避免选中它
             # import 进来的其它 AgentBase 子类 / 辅助类
-            agent_class = None
-            for name, obj in inspect.getmembers(module):
+            candidates = [
+                obj
+                for _name, obj in inspect.getmembers(module)
                 if (
                     inspect.isclass(obj)
                     and issubclass(obj, AgentBase)
                     and obj is not AgentBase
                     and getattr(obj, "__module__", None) == module.__name__
+                )
+            ]
+            # 同一模块内可能有本地中间基类 + 具体子类：按名字序取首个会
+            # 实例化 BaseAgent 而不是真智能体，必须选最派生的本地子类。
+            # 互不继承的兄弟类仍按名字序取第一个（与原行为一致）。
+            agent_class = None
+            for cls in sorted(candidates, key=lambda item: item.__name__):
+                if not any(
+                    other is not cls and cls in other.__mro__
+                    for other in candidates
                 ):
-                    agent_class = obj
+                    agent_class = cls
                     break
 
             if not agent_class:

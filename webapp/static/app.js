@@ -918,14 +918,19 @@ function renderMarkdown(text) {
     const line = lines[index];
 
     // 开围栏允许任意 info string（```c# / ``` python / ```js title="a" 都是
-    // 合法写法）；闭围栏仍只认「纯反引号 + 空白」，否则会先把正文吞进代码块、
-    // 直到下一个 ``` 才「闭合」——开围栏识别过窄时闭合行会被误当成新的开围栏
-    const fence = line.match(/^(`{3,})(.*)$/);
+    // 合法写法），并按 CommonMark 接受最多 3 个空格缩进；闭围栏仍只认
+    // 「纯反引号 + 空白」，否则会先把正文吞进代码块、直到下一个 ``` 才
+    // 「闭合」——开围栏识别过窄时闭合行会被误当成新的开围栏。
+    // result_formatter 为未闭合的缩进围栏补的是列 0 闭合行：这里不认
+    // 缩进开围栏时，补出的闭合行反而会新开一个代码块吞掉后续结果。
+    const fence = line.match(/^( {0,3})(`{3,})(.*)$/);
     if (fence) {
       flushParagraph();
-      const fenceLength = fence[1].length;
+      const fenceLength = fence[2].length;
       // 闭围栏必须至少同样长：四反引号围栏里可以安全包含三反引号代码块
-      const closing = new RegExp("^`{" + fenceLength + ",}" + "\\s*$");
+      const closing = new RegExp(
+        "^ {0,3}`{" + fenceLength + ",}" + "\\s*$",
+      );
       const code = [];
       index += 1;
       while (index < lines.length && !closing.test(lines[index])) {

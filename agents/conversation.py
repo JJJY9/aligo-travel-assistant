@@ -45,7 +45,11 @@ from utils.preference_values import (
     preference_prompt_lines,
 )
 from utils.prompt_safety import neutralize_prompt_text
-from utils.result_formatter import normalize_results, result_to_markdown
+from utils.result_formatter import (
+    normalize_results,
+    preference_label,
+    result_to_markdown,
+)
 from utils.turn_meta import attach_turn_meta, build_turn_meta, strip_turn_meta
 from utils.usage import add_usage
 
@@ -314,7 +318,14 @@ class ConversationRuntime:
                 "type": "plan",
                 "intents": intents,
                 "reasoning": intention_data.get("reasoning") or "",
-                "schedule": self._normalized_schedule(schedule),
+                "schedule": self._normalized_schedule(
+                    schedule,
+                    getattr(
+                        getattr(self, "registry", None),
+                        "resolve_agent_name",
+                        None,
+                    ),
+                ),
             },
         )
         logger.info("Plan: %s agents", len(schedule))
@@ -596,6 +607,9 @@ class ConversationRuntime:
         if memory_failures:
             deduped: list[str] = []
             for label in memory_failures:
+                # 与 CLI 同一口径：编排层记录的是原始偏好键（hotel_brands
+                # 等），Web 回复不能直接拼英文键
+                label = preference_label(label)
                 if label not in deduped:
                     deduped.append(label)
             reply_text += (
@@ -1124,12 +1138,18 @@ class ConversationRuntime:
             logger.debug("Progress callback failed", exc_info=True)
 
     @staticmethod
-    def _normalized_schedule(schedule: list[Any]) -> list[dict[str, Any]]:
+    def _normalized_schedule(
+        schedule: list[Any], resolver: Any = None
+    ) -> list[dict[str, Any]]:
         """进度事件的调度计划：统一名称、过滤空白项与非法优先级。
 
         同一技能以目录名 / 标准名 / 大小写变体重复出现时按 canonical 名
         去重（保留首次）：编排层执行前会同样去重，计划事件不能给前端多报
         一个永远不会执行的 pending 步骤。
+
+        ``resolver``（注册器的 resolve_agent_name）用于把 frontmatter 别名
+        解析回目录名：编排层结果 / 事件已按解析名标注，计划步骤若仍用
+        请求名，前端会把同一技能显示成两个步骤（一个永远 pending）。
         """
         normalized: list[dict[str, Any]] = []
         seen_names: set[str] = set()
@@ -1139,7 +1159,13 @@ class ConversationRuntime:
             name = str(item.get("agent_name") or "").strip()
             if not name:
                 continue
-            canonical = canonical_agent_name(name)
+            resolved = None
+            if resolver is not None:
+                try:
+                    resolved = resolver(name)
+                except Exception:  # noqa: BLE001 - 解析失败按请求名处理
+                    resolved = None
+            canonical = canonical_agent_name(resolved or name)
             if canonical.casefold() in seen_names:
                 continue
             seen_names.add(canonical.casefold())

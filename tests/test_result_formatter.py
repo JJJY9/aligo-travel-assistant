@@ -1201,6 +1201,60 @@ def test_unclosed_code_fence_does_not_swallow_next_result():
     print("✓ 未闭合围栏按块补齐，不吞并后续结果")
 
 
+def test_error_block_unclosed_fence_does_not_swallow_next_result():
+    """失败原因里的换行 + 未闭合围栏同样要平衡，后续结果不能进代码块。"""
+    data = _wrap([
+        {
+            "agent_name": "plan-trip",
+            "status": "error",
+            "data": {},
+            "message": "上游 502\n```json\n{\"error\": ",
+        },
+        {
+            "agent_name": "trip-budget",
+            "status": "success",
+            "data": {"answer": "预算约 2500 元"},
+        },
+    ])
+    md = result_to_markdown(data)
+    assert md.count("```") % 2 == 0, md
+    assert md.rstrip().endswith("预算约 2500 元"), md
+    print("✓ 失败块未闭合围栏按块补齐")
+
+
+def test_mixed_case_and_directory_names_render_structured_payloads():
+    """历史 / 导入结果的混合大小写或目录名 agent_name 不能退化成占位。"""
+    itinerary = {
+        "itinerary": {
+            "title": "北京三日行程",
+            "daily_plans": [{"day": 1, "activities": [{"time": "09:00", "activity": "出发"}]}],
+        }
+    }
+    for name in ("Itinerary_Planning", "Plan-Trip", "itinerary-planning"):
+        md = result_to_markdown(
+            _wrap([
+                {
+                    "agent_name": name,
+                    "status": "success",
+                    "data": itinerary,
+                }
+            ])
+        )
+        assert "北京三日行程" in md, (name, md)
+        assert md != "已处理您的请求。", (name, md)
+    md = result_to_markdown(
+        _wrap([
+            {
+                "agent_name": "Event_Collection",
+                "status": "success",
+                "data": {"destination": "上海"},
+            }
+        ])
+    )
+    assert "上海" in md and "上海" in md.split("已收集行程信息")[1], md
+    print("✓ 混合大小写 / 目录名 agent_name 正确渲染")
+
+
 def test_simple_skill_result_key_without_answer_still_renders():
     """外部 / 人工记录只有六技能 result_key、缺 answer 时正文不被丢弃。"""
     for agent, key in (
@@ -1406,6 +1460,8 @@ if __name__ == "__main__":
     test_rag_nested_data_fallback()
     test_rag_duplicate_source_names_not_merged()
     test_unclosed_code_fence_does_not_swallow_next_result()
+    test_error_block_unclosed_fence_does_not_swallow_next_result()
+    test_mixed_case_and_directory_names_render_structured_payloads()
     test_simple_skill_result_key_without_answer_still_renders()
     _mp = __import__("pytest").MonkeyPatch()
     try:

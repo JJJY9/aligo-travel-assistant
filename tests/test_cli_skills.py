@@ -81,9 +81,38 @@ def test_json_output():
     assert code == 0
     assert payload["ok"] is True
     assert payload["skills"] == sorted(payload["skills"])
+    assert payload["loadable"] == len(payload["skills"])
     assert "plan-trip" in payload["skills"]
     assert payload["root"].replace("\\", "/").endswith(".claude/skills")
     print("✓ skills --json 输出")
+
+
+def test_unloadable_skills_fail(monkeypatch):
+    """目录里有 agent.py 但都不可加载：与 doctor 同口径退出 1。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        skill = Path(tmp) / "broken"
+        (skill / "script").mkdir(parents=True)
+        (skill / "script" / "agent.py").write_text(
+            "raise RuntimeError('no agent class')\n", encoding="utf-8"
+        )
+        (skill / "SKILL.md").write_text(
+            "---\nname: broken\n---\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(
+            skill_paths, "resolve_skills_root", lambda: Path(tmp)
+        )
+        code, output = _run()
+        assert code == 1, output
+        assert "均无法加载" in output, output
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli.run_skills_standalone(as_json=True)
+        payload = json.loads(buf.getvalue())
+        assert code == 1
+        assert payload["ok"] is False
+        assert payload["loadable"] == 0
+        assert payload["skills"] == ["broken"]
+    print("✓ 技能全部损坏 → 退出码 1，JSON ok=false")
 
 
 def test_main_rejects_unknown_flag(monkeypatch):
@@ -119,6 +148,11 @@ if __name__ == "__main__":
     finally:
         mp.undo()
     test_json_output()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_unloadable_skills_fail(mp)
+    finally:
+        mp.undo()
     mp = pytest.MonkeyPatch()
     try:
         test_main_rejects_unknown_flag(mp)

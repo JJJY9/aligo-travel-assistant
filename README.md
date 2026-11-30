@@ -570,7 +570,7 @@ python cli.py
 
 环境自检（不进入交互）：`python cli.py doctor`，逐项检查运行环境并给出修复提示，退出码 0/1（存在必须处理的问题时为 1）；`python cli.py doctor --json` 输出机器可读的 `status` / `checks`，便于监控脚本解析，退出码不变；`--offline`（或 `--no-network`）跳过 LLM 连通性检查，适合网络不可达或 CI 环境——该开关**只**跳过 LLM 检查；配置了 `REDIS_URL` / `DATABASE_URL` 时仍会以 1.5s / 3s 超时探测存储（失败只记警告、不影响退出码 0，网络隔离 CI 若无需存储自检可不配置这两个变量）。
 
-技能目录（不进入交互）：`python cli.py skills`，输出当前技能目录与已发现的技能名，退出码 0/1；`--json` 输出 `root` / `skills` / `ok`，便于脚本读取。安装 wheel 或设置 `ALIGO_SKILLS_DIR` 后可用它确认技能是否生效。
+技能目录（不进入交互）：`python cli.py skills`，输出当前技能目录与已发现的技能名，退出码 0/1（按 doctor 同款静态校验：至少一个技能的 SKILL.md 与 `script/agent.py` 都可用才算成功，目录里有脚本但全部损坏同样退出 1）；`--json` 输出 `root` / `skills` / `loadable` / `ok`，便于脚本读取。安装 wheel 或设置 `ALIGO_SKILLS_DIR` 后可用它确认技能是否生效。
 
 天气查询（不进入交互）：`python cli.py weather <城市>`，输出当前天气与未来几天预报（Open-Meteo，无需 API Key，10 分钟缓存，配置 `REDIS_URL` 时与 Web / 其它进程共享；上游故障时沿用 1 小时内的成功数据并标注）；`--json` 输出完整结果并附带 `ok`，城市不存在或接口不可用时退出码 1。
 
@@ -939,8 +939,8 @@ python -m webapp.server --port 8002   # 另一个进程 / 机器
 - **行程导入编码**：面板读取 CSV / ICS 文件时识别 UTF-16（BOM 或无 BOM 的 NUL 规律）、严格 UTF-8，失败后回退 GB18030（Excel 中文 CSV）；Big5 等与 GB18030 字节重叠的编码无法可靠区分（可能解码为乱码），请先另存为 UTF-8。服务端 `content` 上限 50 万字符、单次最多 5000 行；请求体 2 MB 上限按**原始 UTF-8 字节**计算——面板按原文发送，50 万中文字符约 1.5 MB 可通过；用 Python `requests` 的 `json=` 默认会转义非 ASCII（每个中文字符 6 字节），有效上限约 34.9 万字符，请改用 `ensure_ascii=False` 或 CLI。面板同时限制文件 ≤ 2 MB；缺省目的不会覆盖已有行程的目的。
 - **Milvus Lite 是单进程文件锁**：Web 服务运行且已打开知识库后，外部再运行 `init_knowledge_base.py` / `cli.py kb*` / `doctor` 会提示锁占用；请先停止 Web 服务再执行这些命令。`reset_milvus_client` / `shutdown_milvus_clients` 会关闭客户端并停止对应的进程内 milvus-lite server（释放数据目录锁与文件句柄，初始化脚本「不可读库改名重建」与清理新建库目录因此可以在 Windows 上完成），但已持有旧客户端的在途请求无法阻止（Milvus Lite 不支持事务性替换）——重连仍失败时请重启进程（Web 服务）。
 - **知识库目录在进程内固定**：`default_knowledge_dir()` 首次解析成功后固定在进程内（Skill 数据目录与项目根兼容目录二选一）——面板管理接口与 RAG 智能体始终使用同一个库，服务运行期间新建 / 迁移出另一个库目录不会出现「面板看似被清空、新增写进旧库」的分裂；切换库（重建 / 迁移）后请重启 Web 进程（或调用 `reset_default_knowledge_dir()`）。半初始化状态（库文件存在但集合缺失）下，管理接口与 `GET /api/knowledge`、`python cli.py doctor` 一致提示「集合不存在，请重新运行初始化脚本」。
-- **技能模块在进程内缓存**：`LazyAgentRegistry` 按技能脚本路径缓存已加载模块（同一技能的多个会话注册器共享模块与模块级状态）；运行中修改技能脚本 / SKILL.md 不会热更新，需重启进程生效（`ALIGO_SKILLS_DIR` 指向不同目录的技能互不串用）。
-- **技能元数据预算与重名**：SKILL.md 的 frontmatter `name` 会去首尾空白；同名技能按排序保留首个（目录名与 name 相同的目录优先）并向 stderr 告警（`doctor` 的「技能目录」检查同时报出重名）；description 单条 500 / 合计 4000 字符、技能名 80 字符、技能正文注入上限 20000 字符（超出截断并注明）——外部技能包写出超长元数据不会再撑爆每轮意图 prompt 或技能 prompt。
+- **技能模块在进程内缓存**：`LazyAgentRegistry` 与知识管理 / 检索评测 / CLI eval 的兼容导入共用 `utils/skill_module` 的按脚本路径缓存——同一技能的多个会话注册器与评测链路共享同一份模块与模块级状态（含 ask-question 的检索缓存与集合初始化锁）；运行中修改技能脚本 / SKILL.md 不会热更新，需重启进程生效（`ALIGO_SKILLS_DIR` 指向不同目录的技能互不串用）。
+- **技能元数据预算与重名**：SKILL.md 的 frontmatter `name` 在解析入口统一归一（折叠换行 / 制表等内部空白、超 80 字符截断并带「…」）；同名技能按排序保留首个（目录名与 name 相同的目录优先）并向日志告警（`doctor` 的「技能目录」检查同时报出重名与「frontmatter name 撞上其它目录名 / 旧标准名」的遮蔽——后者的技能按目录名宣传，保证清单描述与执行技能一致）；description 单条 500 / 合计 4000 字符、技能名 80 字符、技能正文注入上限 20000 字符（超出截断并注明），SKILL.md 解析有界读取（frontmatter 前缀 256KiB）——外部技能包写出超长元数据或大文件不会再撑爆每轮意图 prompt、技能 prompt 或进程内存；结构性诊断按「类别 + 路径」去重写入日志（不再裸写 stderr，Web JSON 日志模式不被破坏）。
 - **非 ASCII 路径**：Milvus Lite 3.x 在含中文等非 ASCII 字符的目录下无法写入 Faiss 索引（同进程自检走内存索引仍会「通过」，重启后集合不可加载）；建议把项目放在纯英文路径（如 `D:\Code\chailv`）。wheel 安装的知识库固定在 `%LOCALAPPDATA%\aligo\data\rag_knowledge`，中文用户名下同样命中——请把 `ALIGO_DATA_DIR` 指向纯英文目录后重建（wheel 安装下 `ALIGO_SKILLS_DIR` 不移动知识库）。初始化脚本会提前失败并给出提示；状态接口在加载失败时也会直接给出该原因。
 - **请求指标是进程内统计**：多实例部署时 `/api/metrics` 只反映当前进程；限流在配置 `REDIS_URL` 后由 Redis 共享计数，未配置时为进程内实现。
 - **天气缓存**：`/api/weather` 的成功结果 10 分钟新鲜缓存默认在进程内；配置 `REDIS_URL` 时同时写入共享缓存（`aligo:weather:<城市>`，10 分钟 TTL），多实例直接复用、不再各自请求上游，Redis 故障进入 60 秒本地冷却后退回进程内。共享负载带抓取时刻并做结构与有限数值校验，回填进程内缓存按真实年龄计（10 分钟窗口不会因回填翻倍、stale 兜底窗口不被拉长）；同城并发合并（单飞）与失败 / 降级缓存仍在各进程内：多实例同时未命中的首个请求仍可能各自访问上游一次；失败缓存不共享，避免一个实例的上游故障把其它实例钉死。上游并发（默认 5）与每分钟额度（默认 120，按真实上游请求记账、单次抓取按最坏 2–4 个预扣）是**进程内**闸门：多 worker / 同出口多实例会按进程数放大、可能触发 Open-Meteo 429 并短时降级，可用 `WEATHER_UPSTREAM_MAX_IN_FLIGHT` / `WEATHER_UPSTREAM_MAX_PER_MINUTE` 按进程数下调；`/api/weather` 的 per-IP 天气桶（Redis 共享）并不保护这一路。

@@ -586,7 +586,9 @@ def test_cli_rag_sources_escape_rich_markup():
     assert "[https://example.com]" in output, output
 
 
-def test_skill_loader_warns_missing_manifest(tmp_path, capsys):
+def test_skill_loader_warns_missing_manifest(tmp_path, capsys, caplog):
+    import logging
+
     from utils.skill_loader import SkillLoader
 
     empty_dir = tmp_path / "empty-skill"
@@ -595,13 +597,16 @@ def test_skill_loader_warns_missing_manifest(tmp_path, capsys):
     no_fm.mkdir()
     (no_fm / "SKILL.md").write_text("没有 frontmatter 的内容", encoding="utf-8")
     loader = SkillLoader(str(tmp_path))
-    loader.load_skills()
-    # 诊断输出必须走 stderr：stdout 要留给 --json 等机器可读输出
+    with caplog.at_level(logging.WARNING, logger="utils.skill_loader"):
+        loader.load_skills()
+    # 诊断输出走日志（Web JSON-lines 契约不再被裸 print 破坏），stdout 仍
+    # 留给 --json 等机器可读输出
     captured = capsys.readouterr()
-    assert "missing SKILL.md" in captured.err
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "missing SKILL.md" in messages
     assert captured.out == "", "--json 命令的 stdout 不能被技能加载警告污染"
-    assert "no valid" in captured.err
-    print("✓ 技能缺 SKILL.md / frontmatter 时有警告")
+    assert "no valid" in messages
+    print("✓ 技能缺 SKILL.md / frontmatter 时有告警")
 
 
 def test_local_timestamp_text_tolerates_extreme_years():
@@ -619,6 +624,49 @@ def test_local_timestamp_text_tolerates_extreme_years():
         == "2026-01-01 00:00:00"
     )
     print("✓ 展示时间容忍极端年份")
+
+
+def test_itinerary_missing_day_matches_web_placeholder():
+    """day 缺失 / null 时与 Web 同口径显示「第 ? 天」。"""
+    instance = _new_cli()
+    results = [
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "测试行程",
+                    "daily_plans": [
+                        {"activities": [{"time": "09:00", "activity": "出发"}]},
+                        {"day": None, "activities": []},
+                    ],
+                }
+            },
+        }
+    ]
+    assert instance._generate_human_response(results) is True
+    output = instance._buffer.getvalue()
+    assert "第 ? 天" in output, output
+    assert "第 1 天" not in output, output
+    assert "第 None 天" not in output, output
+    print("✓ 行程缺 day 时 CLI 与 Web 同口径")
+
+
+def test_non_dict_agent_data_rendered_as_text():
+    """data 是字符串（手工修过的记录）时打印正文，不再只显示「已完成」。"""
+    instance = _new_cli()
+    results = [
+        {
+            "agent_name": "trip-budget",
+            "status": "success",
+            "data": "三天预算约 2400 元",
+        }
+    ]
+    assert instance._generate_human_response(results) is True
+    output = instance._buffer.getvalue()
+    assert "2400" in output, output
+    assert "已完成" not in output, output
+    print("✓ 非 dict 载荷在 CLI 打印正文")
 
 
 _DIRECT_RUN_SKIP: dict[str, str] = {
@@ -729,6 +777,8 @@ if __name__ == "__main__":
     test_cli_realtime_renders_itinerary_missing_info()
     test_cli_realtime_renders_rag_sources()
     test_cli_rag_sources_escape_rich_markup()
+    test_itinerary_missing_day_matches_web_placeholder()
+    test_non_dict_agent_data_rendered_as_text()
     print("全部通过（capsys 相关用例请用 pytest 运行）")
     test_agent_error_uses_aggregated_message()
     if _DIRECT_RUN_SKIP:

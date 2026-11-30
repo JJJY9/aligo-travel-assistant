@@ -5122,9 +5122,20 @@ def test_aggregate_backfills_event_data_from_key_entities():
     entry = aggregated["results"][0]["data"]
     assert entry["destination"] == "上海", entry
     assert entry["start_date"] == "2026-11-30", entry
+    # 条目级 missing_info 同步过滤：Web / 历史 / CLI 渲染的是这份数据，
+    # 否则同一条回复既给出目的地又要求补充目的地
+    assert entry["missing_info"] == ["签证材料"], entry
     assert aggregated["missing_info"] == ["签证材料"], aggregated
     assert "目的地" not in aggregated["clarification"]
     assert "出发日期" not in aggregated["clarification"]
+    from utils.result_formatter import result_to_markdown
+
+    rendered = result_to_markdown(aggregated)
+    assert "目的地：上海" in rendered, rendered
+    assert "出发日期：2026-11-30" in rendered, rendered
+    supplement = rendered.split("还需要补充：", 1)[1]
+    assert "目的地" not in supplement and "出发日期" not in supplement, rendered
+    assert "签证材料" in supplement, rendered
 
     # 本轮事项已有值：不被 key_entities 覆盖
     aggregated = orchestrator._aggregate_results(
@@ -5136,7 +5147,7 @@ def test_aggregate_backfills_event_data_from_key_entities():
                     "status": "success",
                     "data": {
                         "destination": "杭州",
-                        "missing_info": ["目的地"],
+                        "missing_info": ["目的地", "预算"],
                     },
                 },
             }
@@ -5144,7 +5155,9 @@ def test_aggregate_backfills_event_data_from_key_entities():
         {"key_entities": {"destination": "上海"}},
     )
     assert aggregated["results"][0]["data"]["destination"] == "杭州", aggregated
-    assert "missing_info" not in aggregated, aggregated
+    # 未回填但字段已存在：missing_info 仍按同口径裁剪
+    assert aggregated["results"][0]["data"]["missing_info"] == ["预算"], aggregated
+    assert aggregated["missing_info"] == ["预算"], aggregated
 
     # key_entities 为空：行为不变
     aggregated = orchestrator._aggregate_results(
@@ -5162,6 +5175,29 @@ def test_aggregate_backfills_event_data_from_key_entities():
     )
     assert aggregated["missing_info"] == ["目的地"], aggregated
     print("✓ 聚合按 key_entities 回填事项字段")
+
+
+def test_resolved_label_maps_frontmatter_alias_via_registry():
+    """结果 / 事件标注先经注册器解析别名：别名标准技能落库与渲染不丢失。"""
+
+    class _AliasRegistry(dict):
+        def resolve_agent_name(self, name):
+            return {
+                "trip-planner": "plan-trip",
+                "pref-mgr": "preference",
+            }.get(name)
+
+    orchestrator = OrchestrationAgent(
+        agent_registry=_AliasRegistry({"placeholder": object()})
+    )
+    assert orchestrator._resolved_label("trip-planner") == "itinerary_planning"
+    assert orchestrator._resolved_label("pref-mgr") == "preference"
+    # 已知标准名 / 简单名（含大小写与连字符变体）保持原语义
+    assert orchestrator._resolved_label("Plan-Trip") == "itinerary_planning"
+    assert orchestrator._resolved_label("trip_budget") == "trip-budget"
+    # 解析不到已知名时保留请求名
+    assert orchestrator._resolved_label("custom_skill") == "custom_skill"
+    print("✓ 别名解析后按标准名标注结果")
 
 
 def test_update_memory_unparseable_start_date_alias_falls_back_to_date():
