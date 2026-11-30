@@ -465,6 +465,9 @@ let kbActionResultSeq = 0;
 // 共享结果条上的「进行中」文案归属：被清理等动作作废后，取消路径必须
 // 把它清掉，否则面板永久停在「检索评测中…」
 let kbResultPending = null;
+// 结果条上最近一次成功渲染的评测文本：知识库写入成功后，仅当结果条仍
+// 展示这份旧指标时才追加「已变更」标注（查重复 / 清理占用时不动）
+let kbEvalRenderedText = null;
 let memorySheetOpener = null;
 // 面板内拖选文本后在卡片外释放：click 的目标是 mousedown / mouseup 的最近
 // 公共祖先（整个遮罩），会把选择操作误判成「点了遮罩」而关闭面板。
@@ -7797,6 +7800,7 @@ async function runSemanticSearch({ silent = false, silentFailure = false } = {})
 
 function setKbPendingResult(seq, text) {
   kbResultPending = { seq, text };
+  kbEvalRenderedText = null;
   if (els.kbEvalResult) {
     els.kbEvalResult.hidden = false;
     els.kbEvalResult.textContent = text;
@@ -7811,6 +7815,15 @@ function clearKbPendingResult(seq) {
     els.kbEvalResult.classList.remove("warn");
   }
   kbResultPending = null;
+}
+
+function markKbEvalStale() {
+  // 知识库写入成功后：仍展示的旧评测指标不能冒充当前库的质量
+  const el = els.kbEvalResult;
+  if (!el || el.hidden || !kbEvalRenderedText) return;
+  if (el.textContent !== kbEvalRenderedText) return;
+  el.textContent = `${kbEvalRenderedText} · 知识库已变更，建议重新评测`;
+  el.classList.toggle("warn", true);
 }
 
 async function runKbEval() {
@@ -7860,12 +7873,21 @@ async function runKbEval() {
         (warning ? ` · ${warning}` : "") +
         missedText;
       els.kbEvalResult.classList.toggle("warn", hit5 < 0.8 || Boolean(warning));
+      kbEvalRenderedText = els.kbEvalResult.textContent;
     }
   } catch (error) {
     if (seq === kbActionResultSeq && els.kbEvalResult) {
       kbResultPending = null;
-      els.kbEvalResult.textContent =
-        error && error.message === "请求超时，请稍后重试"
+      // 评测锁 429（另一标签页 / 超时重试撞锁）是「仍在运行」而不是
+      // 「评测失败」；先按 status + 服务端文案区分，避免把限流 429
+      // （「知识库操作过于频繁」）也误说成评测运行中
+      const lockBusy =
+        error &&
+        error.status === 429 &&
+        /已有检索评测在运行/.test(String(error.message || ""));
+      els.kbEvalResult.textContent = lockBusy
+        ? "评测仍在进行中：已有检索评测在运行，请等待当前评测完成后再试"
+        : error && error.message === "请求超时，请稍后重试"
           ? "评测结果未知：服务端可能仍在评测，请稍后再试"
           : `评测失败：${error.message}`;
     } else {
@@ -8248,6 +8270,7 @@ async function removeKnowledgeDocument(doc) {
     state.kbDeleting.delete(docId);
   }
   if (removed) {
+    markKbEvalStale();
     const editingGroup = String(
       (state.kbEditingMetadata && state.kbEditingMetadata.group) || "",
     );
@@ -8538,6 +8561,9 @@ async function addKnowledgeDocument(event) {
       message += `；${leftover.length} 个旧分片未删除，请稍后重试或手动删除`;
     }
     toast(message);
+    // 内容未修改的服务端 200 不改变知识库；新增 / 编辑成功都让旧评测
+    // 指标失效（结果条仍展示时追加「知识库已变更」）
+    if (!(editingId && unchanged)) markKbEvalStale();
     // 提交期间用户可能继续输入下一条，只清空仍是本次提交内容的输入框
     if (els.kbContent.value.trim() === content) els.kbContent.value = "";
     if (els.kbCategory.value.trim() === category) els.kbCategory.value = "";
@@ -8806,6 +8832,7 @@ async function importKnowledgeFile() {
             : ""),
       );
     }
+    if (imported > 0) markKbEvalStale();
     // 收尾刷新全部静默：429 / 写锁 503 的 toast 会覆盖刚显示的导入摘要
     await Promise.all([
       refreshKnowledge(),

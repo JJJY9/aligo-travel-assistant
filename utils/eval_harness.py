@@ -24,9 +24,14 @@ def _normalize(text: object) -> str:
 
 def _intents(value: object) -> set[str]:
     if isinstance(value, str):
-        return {value.casefold()} if value.strip() else set()
+        stripped = value.strip()
+        return {stripped.casefold()} if stripped else set()
     if isinstance(value, (list, tuple, set)):
-        return {str(item).casefold() for item in value if str(item).strip()}
+        return {
+            str(item).strip().casefold()
+            for item in value
+            if str(item).strip()
+        }
     return set()
 
 
@@ -116,10 +121,10 @@ def evaluate_case(
                 # 归一化放在 try 内：非数字返回值（字符串 / 容器）此前会在
                 # 保护块外抛 ValueError 让整轮评测崩溃
                 score = float(score)
-                if not math.isfinite(score):
-                    # NaN / Infinity 混入会让 judge_mean 变成 NaN，
-                    # 且 ``nan < 阈值`` 恒为 False 把用例静默判通过
-                    raise ValueError(f"非有限分数 {score!r}")
+                if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                    # NaN / Infinity 混入会让 judge_mean 变成 NaN；0–100
+                    # 分制的越界分数（6、85）会被当成 ≥ 阈值静默判通过
+                    raise ValueError(f"非法 Judge 分数 {score!r}")
         except Exception as exc:  # noqa: BLE001 - Judge 失败按未评分处理
             score = None
             reasons.append(f"Judge 调用失败：{type(exc).__name__}")
@@ -153,7 +158,10 @@ def run_eval(
     results: list[dict[str, Any]] = []
     for case in cases:
         try:
-            prediction = predict(case) or {}
+            # 不要用 ``or {}`` 兜底：None / "" / 0 / [] 等假值非对象会被
+            # 静默转成空预测，greeting/other 用例白送通过；交给
+            # evaluate_case 的非 dict 守卫按失败计分
+            prediction = predict(case)
         except Exception as exc:  # noqa: BLE001 - 预测失败计为未通过
             prediction = {}
             results.append(

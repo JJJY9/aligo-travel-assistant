@@ -173,6 +173,12 @@ def _pick_slots(template: str, rng: random.Random) -> dict[str, str]:
     for name, values in _slot_values().items():
         if "{" + name + "}" in template:
             slots[name] = rng.choice(list(values))
+    origin = slots.get("origin")
+    if origin is not None and slots.get("city") == origin:
+        # 出发地与目的地独立抽样且两集合有 6 个交集城市：「我从北京出发
+        # 去北京」不是有效出行查询。替换为 origin 的下一个城市，不额外
+        # 消耗随机数——同 seed 下其余用例保持逐字节不变
+        slots["city"] = _CITIES[(_CITIES.index(origin) + 1) % len(_CITIES)]
     return slots
 
 
@@ -210,7 +216,10 @@ def build_cases(count: int = 500, seed: int = 7) -> list[dict[str, Any]]:
         ]
         template = templates[(index // len(_TEMPLATES)) % len(templates)]
         slots = _pick_slots(template, rng)
-        query = template.format(**slots)
+        # base_query 保留自然问句：重复查询的唯一化后缀只用于用例标识，
+        # 不能进入模型输入（否则评测分布与线上不一致）
+        base_query = template.format(**slots)
+        query = base_query
         index += 1
         if query in seen:
             # 重复查询加一个确定性的时间限定词，保证评测集不重复计分
@@ -223,9 +232,10 @@ def build_cases(count: int = 500, seed: int = 7) -> list[dict[str, Any]]:
                 "id": f"case_{len(cases) + 1:04d}",
                 "category": category,
                 "query": query,
+                "base_query": base_query,
                 "expected_intents": list(agents),
                 "required_keywords": _required_keywords(
-                    keyword_slots, slots
+                    keyword_slots, slots, template
                 ),
                 "forbidden_keywords": [],
             }

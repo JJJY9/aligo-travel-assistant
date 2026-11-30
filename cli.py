@@ -3071,6 +3071,33 @@ def run_rag_eval_standalone(min_hit5: float = 0.8, as_json: bool = False) -> int
             # 数据库文件存在但集合缺失（初始化中断）：Web 评测返回 503、
             # doctor 提示重新初始化，CLI 不能以 0 退出让 `eval || exit 1`
             # 之类的质量门禁直接放行
+            #
+            # 显式配置的本地嵌入模型缺失时，初始化脚本同样会失败：先按
+            # 模型原因早退，别让「跑初始化」的指引必然再失败
+            from utils.embedding_model import configured_embedding_problem
+
+            model_problem = configured_embedding_problem()
+            if model_problem is not None:
+                message = (
+                    "评测失败：知识库不可用"
+                    f"（{_plain_safe(redact_paths(model_problem))}）"
+                )
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "skipped": False,
+                                "model_unavailable": True,
+                                "error": message,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(message)
+                return 1
             if as_json:
                 print(
                     json.dumps(
@@ -3095,7 +3122,14 @@ def run_rag_eval_standalone(min_hit5: float = 0.8, as_json: bool = False) -> int
         if as_json:
             print(
                 json.dumps(
-                    {"ok": False, "skipped": False, "reason": safe_reason},
+                    {
+                        "ok": False,
+                        "skipped": False,
+                        # 统一字段：其它失败分支都用 error，脚本按 .error
+                        # 取原因时不会在此分支得到 null；reason 兼容保留
+                        "error": safe_reason,
+                        "reason": safe_reason,
+                    },
                     ensure_ascii=False,
                     indent=2,
                 )
@@ -3280,10 +3314,24 @@ def run_rag_eval_standalone(min_hit5: float = 0.8, as_json: bool = False) -> int
     if not passed:
         if result["hit5"] == 0:
             print("提示：所有问题均未命中，可能是索引未加载 / 知识库故障")
-        print(
-            f"低于阈值 hit@5 >= {min_hit5:.0%}，"
-            "请检查知识库内容、切分策略或 min_score 阈值"
-        )
+        if f"{result['hit5']:.0%}" == f"{min_hit5:.0%}":
+            # 取整后得分与阈值显示相同（0.7667 / 0.77 都是 77%）时，
+            # 「低于阈值 >= 77%」与上一行「hit@5 77%」自相矛盾：升精度
+            hits = sum(
+                1
+                for row in result["rows"]
+                if row.get("rank") and row["rank"] <= 5
+            )
+            print(
+                f"低于阈值 hit@5 {hits}/{result['total']}"
+                f"（{result['hit5']:.1%}）< 阈值 {min_hit5:g}，"
+                "请检查知识库内容、切分策略或 min_score 阈值"
+            )
+        else:
+            print(
+                f"低于阈值 hit@5 >= {min_hit5:.0%}，"
+                "请检查知识库内容、切分策略或 min_score 阈值"
+            )
         return 1
     return 0
 
@@ -3378,7 +3426,9 @@ def run_eval_cases_standalone(
                 )
             )
         else:
-            print(str(exc))
+            # 路径与异常文本来自用户输入：剥离终端控制 / 双向格式符，
+            # 与其它导出命令回显口径一致
+            print(_single_line_safe(str(exc)))
         return 1
     except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
         if as_json:
@@ -3390,7 +3440,7 @@ def run_eval_cases_standalone(
                 )
             )
         else:
-            print(f"生成评测用例失败：{exc}")
+            print(_single_line_safe(f"生成评测用例失败：{exc}"))
         return 1
 
     categories: dict[str, int] = {}
@@ -3402,6 +3452,11 @@ def run_eval_cases_standalone(
         "count": len(cases),
         "seed": seed,
         "categories": dict(sorted(categories.items())),
+        # 去掉「（第 N 次确认）」后缀后的独立问题数：Pass@1 按用例计分，
+        # 不等于独立问题准确率，发布口径时两者都要给出
+        "unique_queries": len(
+            {str(case.get("base_query") or case.get("query") or "") for case in cases}
+        ),
     }
     if out_path:
         payload["path"] = str(Path(out_path))
@@ -3415,7 +3470,7 @@ def run_eval_cases_standalone(
     for name, number in sorted(categories.items()):
         print(f"  {name}: {number}")
     if out_path:
-        print(f"已写入：{out_path}")
+        print(f"已写入：{_single_line_safe(out_path)}")
     return 0
 
 
@@ -3578,7 +3633,15 @@ def run_agent_eval_standalone(
             reasons = "；".join(str(reason) for reason in item["reasons"])
             print(f"  {item['id']}（{item['category']}）：{reasons}")
     if not passed:
-        print(f"低于阈值 Pass@1 >= {min_pass:.0%}")
+        if f"{summary['pass_at_1']:.0%}" == f"{min_pass:.0%}":
+            # 得分与阈值取整后相同（0.8 / 0.8001 都是 80%）：升精度展示，
+            # 避免「Pass@1 80%」紧接着「低于阈值 >= 80%」
+            print(
+                f"低于阈值 Pass@1 {summary['passed']}/{summary['total']}"
+                f"（{summary['pass_at_1']:.1%}）< 阈值 {min_pass:g}"
+            )
+        else:
+            print(f"低于阈值 Pass@1 >= {min_pass:.0%}")
     elif min_pass <= 0.0:
         # 默认阈值 0.0 恒达标：明确告知这不是门禁，避免 CI 误用
         print("提示：--min-pass 0.0 仅生成报告（任何得分都退出 0），CI 回归请显式设置阈值")

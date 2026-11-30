@@ -36,7 +36,12 @@ def test_numeric_keyword_does_not_match_longer_number():
     assert hit["hit1"] == 1.0
     assert keyword_hit("500元", "标准500元") is True
     assert keyword_hit("500元", "1500元") is False
-    print("✓ 数字关键词边界：不命中更长数字")
+    # 区间端点不是独立数字：「50-100元」不能被「100元」命中
+    assert keyword_hit("100元", "人均50-100元") is False
+    assert keyword_hit("100元", "人均100元") is True
+    assert keyword_hit("30天", "建议提前21-30天预订") is False
+    assert keyword_hit("30天", "请于30天内提交") is True
+    print("✓ 数字关键词边界：不命中更长数字 / 区间端点")
 
 
 def test_all_hits_at_one():
@@ -170,6 +175,18 @@ def test_eval_cases_match_bundled_documents():
     print("✓ 评测题库与知识文档一致且全量覆盖")
 
 
+def test_eval_keywords_distinguish_confusable_sections():
+    """评测关键词不能是跨章节高频数字：住宿「500元/晚」与业务招待「500元」互不冒充。"""
+    from utils.rag_eval import EVAL_CASES
+
+    lodging = next(case for case in EVAL_CASES if "住宿标准" in case.query)
+    assert "500元/晚" in lodging.keywords, lodging
+    entertainment = next(case for case in EVAL_CASES if "业务招待" in case.query)
+    assert "500元" not in entertainment.keywords, entertainment
+    assert keyword_hit("业务招待", "业务招待费超过500元需要审批") is True
+    print("✓ 评测关键词可区分同文档不同章节")
+
+
 def test_discount_figures_consistent_across_documents():
     """协议价优惠区间在知识文档之间必须一致。
 
@@ -218,5 +235,6 @@ if __name__ == "__main__":
     test_empty_cases()
     test_numeric_keyword_does_not_match_longer_number()
     test_eval_cases_match_bundled_documents()
+    test_eval_keywords_distinguish_confusable_sections()
     test_discount_figures_consistent_across_documents()
     print("\n全部通过")

@@ -15172,6 +15172,48 @@ def test_knowledge_eval_api(monkeypatch):
     print("✓ /api/knowledge/eval 检索评测（结果 / 503 / 额度头 / 并发 429 不耗额度）")
 
 
+def test_knowledge_eval_flags_kb_writes_during_eval(monkeypatch):
+    """评测途中的知识库写入必须打标：hit@K 可能混合新旧内容。"""
+    from utils.hybrid_retrieval import invalidate_bm25_cache
+    from utils.rate_limit import RateLimiter
+    from webapp import server as server_module
+
+    class FakeAgent:
+        def __init__(self, collection_name):
+            self.collection_name = collection_name
+            self.initialized = True
+
+        def search_knowledge(self, query, top_k=5, strict=False):
+            return [{"content": query}]
+
+    def fake_evaluate(search, **kwargs):
+        # 模拟评测进行中另一标签页完成一次知识写入
+        invalidate_bm25_cache()
+        return {
+            "total": 1,
+            "hit1": 1.0,
+            "hit3": 1.0,
+            "hit5": 1.0,
+            "mrr": 1.0,
+            "rows": [],
+        }
+
+    monkeypatch.setattr("agents.rag_knowledge_agent.RAGKnowledgeAgent", FakeAgent)
+    monkeypatch.setattr("utils.rag_eval.evaluate_retrieval", fake_evaluate)
+    monkeypatch.setattr(
+        server_module,
+        "knowledge_status",
+        lambda **_: {"available": True, "collection": "kb", "documents": 3},
+    )
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    app.state.aligo.kb_limiter = RateLimiter(limit=5, window_sec=60)
+    response = TestClient(app).get("/api/knowledge/eval")
+    assert response.status_code == 200
+    warning = response.json().get("warning", "")
+    assert "知识库发生了写入" in warning, warning
+    print("✓ 评测期间知识库写入打标")
+
+
 def test_knowledge_list_sanitizes_legacy_surrogates(monkeypatch):
     """历史脏数据里的孤立代理项在列表 / 分类响应里清洗，不再整条 500。"""
     from utils.rate_limit import RateLimiter
@@ -16707,6 +16749,8 @@ def test_knowledge_eval_bounded_lock_and_masked_status(monkeypatch):
     detail = response.json()["detail"]
     assert "正在写入" in detail
     assert "milvus_lite.db" not in detail and "C:\\" not in detail
+    # 导入持写锁的忙态是瞬时的：与搜索 / 评测途中同一忙态同口径附 Retry-After
+    assert response.headers.get("Retry-After") == "5"
     print("✓ 评测端点有界等待写锁且不泄露路径 / 原始异常")
 
 

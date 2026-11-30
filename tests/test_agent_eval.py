@@ -170,7 +170,54 @@ def test_case_message_matches_production_shape():
     msg = case_message({"query": "帮我规划杭州 3 天行程"})
     assert msg.content == "帮我规划杭州 3 天行程"
     assert msg.role == "user"
+    # 重复用例的唯一化后缀只用于标识，不能进入模型输入
+    msg = case_message(
+        {"query": "你好（第 29 次确认）", "base_query": "你好"}
+    )
+    assert msg.content == "你好"
     print("✓ 评测输入与线上一致（用户原话）")
+
+
+def test_case_ids_must_be_unique_and_present():
+    """预测按 id 对齐：重复 / 缺失 id 必须显式拒绝，不能串用预测。"""
+    base = {
+        "category": "plan_trip",
+        "query": "帮我规划行程",
+        "expected_intents": ["itinerary_planning"],
+        "required_keywords": [],
+        "forbidden_keywords": [],
+    }
+    duplicate = [dict(base, id="same"), dict(base, id="same")]
+    with pytest.raises(ValueError, match="id 重复"):
+        asyncio.run(collect_intent_predictions(duplicate, _KeywordIntention()))
+    with pytest.raises(ValueError, match="id 重复"):
+        evaluate_intent_predictions(duplicate, {})
+    missing = [dict(base)]
+    with pytest.raises(ValueError, match="缺少 id"):
+        asyncio.run(collect_intent_predictions(missing, _KeywordIntention()))
+    with pytest.raises(ValueError, match="缺少 id"):
+        evaluate_intent_predictions(missing, {})
+    print("✓ 重复 / 缺失 id 显式拒绝")
+
+
+def test_evaluate_intent_predictions_isolates_non_dict_cases():
+    """非对象用例只判该条「用例无效」，不能抛 TypeError 中止整批。"""
+    case = build_cases(1, 7)[0]
+    predictions = {
+        case["id"]: {"intents": list(case["expected_intents"]), "answer": ""}
+    }
+    summary = evaluate_intent_predictions([object(), case], predictions)
+    assert summary["total"] == 2
+    assert summary["passed"] == 1, summary
+    assert "用例无效" in " ".join(summary["failures"][0]["reasons"])
+    # 非对象用例在采集阶段同样逐条记账，不抛 AttributeError
+    class _AlwaysBoom:
+        async def reply(self, message):
+            raise RuntimeError("401")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(collect_intent_predictions([object()], _AlwaysBoom()))
+    print("✓ 非对象用例按坏用例隔离")
 
 
 def test_parse_failure_is_marked_error_not_empty_intents():
@@ -272,6 +319,25 @@ def test_collect_retries_transient_error(monkeypatch):
         asyncio.run(collect_intent_predictions(cases, agent))
     assert agent.calls == len(cases), "非可重试错误不能反复重试"
     print("✓ 评测瞬时错误重试、永久错误直接失败")
+
+
+def test_agent_eval_threshold_display_does_not_contradict_itself():
+    """Pass@1 与阈值取整后相同（50% / 0.5001）时不能输出「低于阈值 >= 50%」。"""
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli.run_agent_eval_standalone(
+            count=2,
+            seed=7,
+            min_pass=0.5001,
+            as_json=False,
+            intention_factory=_AlwaysPlan,
+        )
+    assert code == 1
+    text = output.getvalue()
+    assert "Pass@1 50%" in text, text
+    assert "低于阈值 Pass@1 1/2（50.0%）< 阈值 0.5001" in text, text
+    assert "低于阈值 Pass@1 >= 50%" not in text
+    print("✓ eval-agent 阈值显示撞车时升精度")
 
 
 def test_parse_eval_agent_args():
@@ -423,6 +489,8 @@ if __name__ == "__main__":
     test_prediction_parses_and_canonicalizes_schedule()
     test_collect_and_evaluate_intent_predictions()
     test_case_message_matches_production_shape()
+    test_case_ids_must_be_unique_and_present()
+    test_evaluate_intent_predictions_isolates_non_dict_cases()
     test_parse_failure_is_marked_error_not_empty_intents()
     test_other_cases_expect_no_scheduled_agent()
     test_collect_isolates_single_failure_and_raises_when_all_fail()
@@ -434,6 +502,7 @@ if __name__ == "__main__":
     test_degraded_output_is_not_scored_as_prediction()
     test_default_min_pass_is_report_only_notice()
     test_parse_eval_agent_args()
+    test_agent_eval_threshold_display_does_not_contradict_itself()
     test_run_agent_eval_with_fake_intention()
     mp = pytest.MonkeyPatch()
     try:

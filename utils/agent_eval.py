@@ -24,8 +24,11 @@ def case_message(case: dict[str, Any]) -> Msg:
     直接把 content 当【用户Query】。此前这里包装成子智能体契约的 JSON
     信封（context / previous_results），评测 prompt 与生产不一致，Pass@1
     不可比。
+
+    ``base_query`` 是去掉「（第 N 次确认）」唯一化后缀后的自然问句：评测
+    输入必须与线上同形，重复用例的后缀只用于标识。
     """
-    query = str(case.get("query") or "")
+    query = str(case.get("base_query") or case.get("query") or "")
     return Msg(name="user", content=query, role="user")
 
 
@@ -84,17 +87,44 @@ def prediction_from_intention_content(content: object) -> dict[str, Any]:
     return {"intents": intents, "answer": ""}
 
 
+def _validate_case_ids(cases: Sequence[Any]) -> None:
+    """预测按 id 对齐：缺失 / 重复 id 会让多条用例串用同一预测。
+
+    非对象条目交给 ``run_eval`` 逐条判「用例无效」（坏用例隔离），但
+    字典用例必须带非空且唯一的 id，否则 Pass@1 会静默失真。
+    """
+    keys: list[str] = []
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        case_id = case.get("id")
+        key = "" if case_id is None else str(case_id)
+        if not key:
+            raise ValueError("评测用例缺少 id，预测无法按 id 对齐")
+        keys.append(key)
+    if len(set(keys)) != len(keys):
+        raise ValueError("评测用例 id 重复，预测无法按 id 对齐")
+
+
 async def collect_intent_predictions(
     cases: Sequence[dict[str, Any]],
     intention_agent: Any,
-    limit: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """逐条调用意图智能体，返回 ``{case_id: prediction}``。"""
-    selected = list(cases) if limit is None else list(cases)[: max(0, limit)]
+    selected = list(cases)
+    _validate_case_ids(selected)
     predictions: dict[str, dict[str, Any]] = {}
     failed = 0
     resilience: Any = None
     for case in selected:
+        if not isinstance(case, dict):
+            failed += 1
+            predictions[f"__invalid_{len(predictions)}"] = {
+                "intents": [],
+                "answer": "",
+                "error": "用例不是对象",
+            }
+            continue
         try:
             if resilience is None:
                 # 延迟导入：评测命令不应在 import 阶段拉起整个配置/重试栈
@@ -145,8 +175,14 @@ def evaluate_intent_predictions(
     predictions: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """只按意图集合验收（答案关键词清空，不做 Judge）。"""
+    _validate_case_ids(cases)
     intent_cases: list[dict[str, Any]] = []
     for case in cases:
+        if not isinstance(case, dict):
+            # 非对象条目交给 run_eval/_case_problem 判「用例无效」，
+            # 不能在 dict(case) 处抛异常中止整批评测
+            intent_cases.append(case)
+            continue
         intent_case = dict(case)
         intent_case["required_keywords"] = []
         intent_case["forbidden_keywords"] = []
@@ -156,8 +192,10 @@ def evaluate_intent_predictions(
         "answer": "",
         "error": "未收集到预测",
     }
-    return run_eval(
-        intent_cases,
-        lambda case: predictions.get(str(case.get("id")))
-        or dict(missing_prediction),
-    )
+
+    def _predict(case: Any) -> dict[str, Any]:
+        if not isinstance(case, dict):
+            return {}
+        return predictions.get(str(case.get("id"))) or dict(missing_prediction)
+
+    return run_eval(intent_cases, _predict)
