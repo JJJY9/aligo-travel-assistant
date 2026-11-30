@@ -405,23 +405,101 @@ def _reject_constant(constant: str) -> Any:
     raise WeatherError(f"天气接口返回异常数值：{constant}")
 
 
+# 连接与读取分离超时 + 单次请求总墙钟预算：requests 的 read timeout 只是
+# 单次 socket 读的上限，慢速滴流（每个字节都在超时内到达）能让请求永久
+# 占住天气线程池（技能池 4 / Web 池 8），耗尽后所有天气查询排队到进程重启
+_WEATHER_CONNECT_TIMEOUT_SEC = 5.0
+_WEATHER_TOTAL_TIMEOUT_FACTOR = 2.0
+# Open-Meteo 正常响应约 2–6KB；分块响应也需要上限，防止无界内存占用
+_WEATHER_MAX_BODY_BYTES = 2 * 1024 * 1024
+_WEATHER_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _response_socket(response: Any) -> Any:
+    """取底层 socket 供总截止强制中断；结构不兼容时返回 None（仅靠超时兜底）。"""
+    try:
+        sock = getattr(getattr(response.raw, "connection", None), "sock", None)
+        if sock is not None:
+            return sock
+    except Exception:  # noqa: BLE001 - urllib3 各版本内部结构不同
+        pass
+    try:
+        return response.raw._fp.fp.raw._sock
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _read_streamed_json(response: Any, deadline: float) -> Any:
+    """分块读取响应体：总截止 + 体积上限，超限统一转 WeatherError。"""
+    try:
+        length = int(response.headers.get("Content-Length") or 0)
+    except (AttributeError, TypeError, ValueError):
+        length = 0
+    if length > _WEATHER_MAX_BODY_BYTES:
+        raise WeatherError("天气接口响应异常")
+    timer = None
+    sock = _response_socket(response)
+    if sock is not None:
+        import socket as _socket
+
+        def _abort() -> None:
+            try:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(0.1, deadline - time.monotonic()), _abort)
+        timer.daemon = True
+        timer.start()
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(_WEATHER_READ_CHUNK_BYTES):
+            if time.monotonic() >= deadline:
+                raise WeatherError("天气接口响应超时")
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > _WEATHER_MAX_BODY_BYTES:
+                raise WeatherError("天气接口响应异常")
+            chunks.append(chunk)
+        try:
+            return json.loads(b"".join(chunks), parse_constant=_reject_constant)
+        except ValueError as exc:
+            raise WeatherError("天气接口返回格式异常") from exc
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
 def _get_json(url: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+    connect_timeout = min(timeout, _WEATHER_CONNECT_TIMEOUT_SEC)
+    deadline = time.monotonic() + timeout * _WEATHER_TOTAL_TIMEOUT_FACTOR
     response = requests.get(
         url,
         params=params,
-        timeout=timeout,
+        timeout=(connect_timeout, timeout),
         headers={"User-Agent": _USER_AGENT},
+        stream=True,
     )
-    response.raise_for_status()
     try:
-        # NaN / Infinity 字面量按错误处理（requests 默认宽松解析）
-        data = response.json(parse_constant=_reject_constant)
-    except ValueError as exc:
-        raise WeatherError("天气接口返回格式异常") from exc
-    if not isinstance(data, dict):
-        raise WeatherError("天气接口返回格式异常")
-    _ensure_finite(data)
-    return data
+        response.raise_for_status()
+        if getattr(response, "raw", None) is None:
+            # 测试替身（仅实现 json()）：沿用原有解析路径
+            try:
+                data = response.json(parse_constant=_reject_constant)
+            except ValueError as exc:
+                raise WeatherError("天气接口返回格式异常") from exc
+        else:
+            data = _read_streamed_json(response, deadline)
+        if not isinstance(data, dict):
+            raise WeatherError("天气接口返回格式异常")
+        _ensure_finite(data)
+        return data
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
 
 
 def _cache_hit(name: str) -> dict[str, Any] | None:
@@ -572,22 +650,42 @@ def _store_failure(key: str, message: str) -> None:
         _failures[key] = (now, message)
 
 
-def _admit_upstream() -> float:
+def _max_upstream_requests(name: str) -> int:
+    """单次 fetch_weather 最坏情况下会发出的上游 HTTP 请求数。
+
+    全局额度按真实上游请求记账：非中文 2（en 地理编码 + 预报）；中文
+    非别名 3（zh 原名 + 「X市」变体补查 + 预报）；别名城市 4（en 无可信
+    结果时回退 zh + 变体 + 预报的最坏复合路径）。
+    """
+    raw = name.strip()
+    if not _has_cjk(raw):
+        return 2
+    units = 3
+    if raw in _CITY_ALIASES_ZH_EN:
+        units += 1
+    return units
+
+
+def _admit_upstream(units: int = 1) -> list[float]:
     """全进程上游额度：滑动窗口内请求数达到上限时直接拒绝。
 
     /api/weather 的按 IP 桶保护不到对话链路（query-info 直接调
     fetch_weather），城市名由用户输入、缓存按城市隔离，轮换城市名即可
     把 Open-Meteo 免费额度打爆——所有用户一起退化为 stale / 503。
 
-    返回本次占用的窗口时间戳 token：随后未真正发出上游请求（并发闸门
-    超时 / 单飞等待耗尽）时用 ``_refund_upstream`` 退还，避免幽灵调用
-    压低真实可用额度。
+    按本次调用最坏 fan-out 预扣 ``units`` 个窗口名额（单次 fetch 实际
+    会发 2–4 个上游请求，按 1 计会让保护额度被稀释 2–4 倍）。
+
+    返回本次占用的窗口时间戳 token 列表：随后未真正发出上游请求（并发
+    闸门超时 / 单飞等待耗尽）时用 ``_refund_upstream`` 逐个退还，避免
+    幽灵调用压低真实可用额度。
     """
     now = time.monotonic()
+    units = max(1, int(units))
     with _cache_lock:
         while _upstream_calls and now - _upstream_calls[0] >= 60.0:
             _upstream_calls.popleft()
-        if len(_upstream_calls) >= _UPSTREAM_MAX_PER_MINUTE:
+        if len(_upstream_calls) + units > _UPSTREAM_MAX_PER_MINUTE:
             # 没有发出任何上游请求：带上真实恢复等待，调用方据此回 429
             # 而不是把它当上游故障重试（503）
             retry_after = (
@@ -597,18 +695,24 @@ def _admit_upstream() -> float:
                 "天气查询过于频繁，请稍后再试",
                 retry_after=max(1, math.ceil(retry_after)),
             )
-        _upstream_calls.append(now)
-        return now
+        tokens = []
+        for _ in range(units):
+            _upstream_calls.append(now)
+            tokens.append(now)
+        return tokens
 
 
-def _refund_upstream(token: float) -> None:
+def _refund_upstream(tokens: list[float] | None) -> None:
     """退还 _admit_upstream 占用的窗口额度（未发出上游请求的本地拒绝）。"""
+    if not tokens:
+        return
     with _cache_lock:
-        try:
-            _upstream_calls.remove(token)
-        except ValueError:
-            # 已被过窗清理：无需处理
-            pass
+        for token in tokens:
+            try:
+                _upstream_calls.remove(token)
+            except ValueError:
+                # 已被过窗清理：无需处理
+                pass
 
 
 class WeatherResult(dict):
@@ -660,7 +764,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
     # event.wait(timeout*2+1) 后重新登记；轮次用尽仍无结果时按「服务繁忙」
     # 报错——绝不能未抢到名额就自行请求上游（慢上游 / DNS 挂起时所有等待
     # 线程会同时重打，把单飞变成惊群并放大上游请求）
-    admitted_token: float | None = None
+    admitted_tokens: list[float] | None = None
     for _ in range(_FOLLOWER_WAIT_ROUNDS + 1):
         leader, event = _claim_fetch(key)
         if leader:
@@ -678,7 +782,7 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
                 _finish_fetch(key, event)
                 return _zero_upstream_result(degraded)
             try:
-                admitted_token = _admit_upstream()
+                admitted_tokens = _admit_upstream(_max_upstream_requests(name))
             except WeatherError:
                 # 全局额度用尽：先沿用该城市 1 小时内的成功数据。额度是全局
                 # 状态，不能按城市写失败缓存——否则窗口释放后该城市仍被钉住
@@ -720,10 +824,10 @@ def fetch_weather(city: str, timeout: float = 8.0) -> dict[str, Any]:
         # 否则名额释放后该城市仍被钉住 60 秒；有旧数据则沿用。未发出上游
         # 请求时退还 _admit_upstream 占用的全局窗口额度（上游 429 是真实
         # 发出的请求，保留计数）
-        if admitted_token is not None and not getattr(
+        if admitted_tokens is not None and not getattr(
             exc, "upstream_request_sent", False
         ):
-            _refund_upstream(admitted_token)
+            _refund_upstream(admitted_tokens)
         entry = _stale_entry(key)
         if entry is not None:
             _stored_at, stale = entry

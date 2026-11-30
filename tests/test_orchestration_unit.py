@@ -2821,6 +2821,51 @@ def test_outer_cancel_cancels_running_skill():
     print("✓ 外层取消终止在途技能")
 
 
+def test_outer_cancel_during_timeout_cleanup_propagates(monkeypatch):
+    """超时收尾等待期间的外层取消必须传播（Python 3.10 同样成立）。"""
+    import agents.orchestration_agent as module
+
+    cleanup_started = asyncio.Event()
+    observed = {"cancelled": False}
+
+    class StubbornCleanup(_StubAgent):
+        async def reply(self, x):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cleanup_started.set()
+                # 取消收尾短暂不配合：外层取消必须仍能立即传播，而不是
+                # 等技能收尾完再转成超时结果继续跑完回合
+                deadline = time.monotonic() + 0.3
+                while time.monotonic() < deadline:
+                    try:
+                        await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        continue
+                raise
+            return Msg(name=self.name, content='{"ok": true}', role="assistant")
+
+    monkeypatch.setattr(module, "_AGENT_TIMEOUT_SEC", 0.05)
+    orchestrator = OrchestrationAgent(
+        agent_registry={"a": StubbornCleanup("a")}
+    )
+
+    async def _run():
+        task = asyncio.ensure_future(
+            orchestrator.reply(_intent([{"agent_name": "a", "priority": 1}]))
+        )
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            observed["cancelled"] = True
+
+    asyncio.run(_run())
+    assert observed["cancelled"] is True, "超时收尾期间的外层取消被吞掉了"
+    print("✓ 超时收尾期间外层取消照常传播")
+
+
 def test_duplicate_schedule_agents_deduped():
     """同一智能体以别名 / 重复条目出现时只执行一次（避免重复调用与双份结果）。"""
     plan = _StubAgent("plan-trip", {"itinerary": {"title": "杭州行程"}})

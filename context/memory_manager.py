@@ -24,6 +24,7 @@ from utils import tombstones
 from utils.access_log import MAX_LOG_TEXT, _safe_log_text
 from utils.json_parser import extract_json_from_async_response
 from utils.json_safe import sanitize_json
+from utils.llm_resilience import provider_error_from_completion_text
 from utils.log_redact import redact_secret
 from utils.metrics import REQUEST_METRICS
 from utils.preference_values import (
@@ -974,6 +975,12 @@ class MemoryManager:
             # 处理模型响应（兼容非流式 ChatResponse / 流式生成器）
             summary = await extract_json_from_async_response(response)
 
+            # 网关/反代可能以 HTTP 200 返回 {"error": {...}} 错误体：
+            # 若把它当摘要缓存，会注入每一轮意图 prompt 且长期复用
+            provider_error = provider_error_from_completion_text(summary)
+            if provider_error is not None:
+                raise provider_error
+
             # 孤立代理项（截断的 emoji）会让请求体 UTF-8 编码在后续每一轮
             # 抛 UnicodeEncodeError，且指纹不变使被污染的缓存一直命中
             summary = sanitize_json(summary.strip())
@@ -1117,6 +1124,10 @@ class MemoryManager:
                 [{"role": "user", "content": prompt}]
             )
             summary = await extract_json_from_async_response(response)
+            # 与长期总结同口径：HTTP 200 的错误体不能当最近摘要缓存
+            provider_error = provider_error_from_completion_text(summary)
+            if provider_error is not None:
+                raise provider_error
             summary = sanitize_json(str(summary or "").strip())
             if not summary:
                 self._recent_summary_failure_until = (

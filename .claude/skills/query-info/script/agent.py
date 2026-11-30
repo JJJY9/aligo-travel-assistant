@@ -129,6 +129,43 @@ def _ddgs_proxy_for_backend(backend: str) -> str | None:
     except Exception:  # noqa: BLE001 - 代理解析失败按无代理（ddgs 自身兜底）
         return None
 
+
+def _record_ddgs_http_statuses(
+    dg: Any, backend: str, statuses: list[int]
+) -> None:
+    """尽力记录 ddgs 引擎的 HTTP 响应状态码。
+
+    ddgs 把非 200 响应（429/403/202/验证码页）统一折叠成
+    ``DDGSException("No results found.")``，调用方无法区分「真的没有结果」
+    与「服务被限流 / 拦截」。这里在引擎的 http 客户端上包一层只读记录；
+    ddgs 内部结构变化时静默放弃（保持原有行为）。
+    """
+    try:
+        engines = dg._get_engines("text", backend)  # noqa: SLF001
+    except Exception:  # noqa: BLE001 - 版本不支持 / 后端名无效
+        return
+    for engine in engines or ():
+        try:
+            client = engine.http_client
+            original = client.request
+        except Exception:  # noqa: BLE001
+            continue
+
+        def _record(*args, _original=original, **kwargs):
+            response = _original(*args, **kwargs)
+            try:
+                code = int(getattr(response, "status_code", 0) or 0)
+            except (TypeError, ValueError):
+                code = 0
+            if code:
+                statuses.append(code)
+            return response
+
+        try:
+            client.request = _record
+        except Exception:  # noqa: BLE001 - 只读属性 / 实例不可改写
+            continue
+
 # 疑似垃圾/低质域名：多为 SEO 或不良站，不展示给用户
 _SUSPICIOUS_DOMAIN_PATTERN = re.compile(
     r"\.(cc|tk|ml|ga|cf|gq|xyz|top|work|click|link|pw|buzz)(/|$)",
@@ -795,15 +832,16 @@ class InformationQueryAgent(AgentBase):
             for backend in ("duckduckgo", "auto"):
                 try:
                     started = threading.Event()
+                    statuses: list[int] = []
 
                     def _search(backend_name: str = backend) -> list:
                         # 每个后端用全新 DDGS 实例：共享实例在前两个后端失败后
                         # 会让 auto 兜底直接报网络错误（实测），逐一新建可恢复
                         started.set()
+                        dg = DDGS(proxy=_ddgs_proxy_for_backend(backend_name))
+                        _record_ddgs_http_statuses(dg, backend_name, statuses)
                         return list(
-                            DDGS(
-                                proxy=_ddgs_proxy_for_backend(backend_name)
-                            ).text(
+                            dg.text(
                                 query,
                                 max_results=10,
                                 safesearch="on",
@@ -874,6 +912,22 @@ class InformationQueryAgent(AgentBase):
                     # ("No results found.")：这是空结果而不是服务故障，
                     # 否则冷门查询会被报成「搜索失败」且「未找到」分支不可达
                     if "no results" in str(e).lower():
+                        # 有非 200 状态时是服务被限流 / 拦截，不是「没有
+                        # 结果」：按服务故障上报（含状态码，编排层据此重试）
+                        non_200 = [code for code in statuses if code != 200]
+                        if non_200:
+                            codes = "、".join(
+                                str(code) for code in sorted(set(non_200))
+                            )
+                            backend_errors.append(
+                                f"搜索后端 {backend} 返回 HTTP {codes}"
+                            )
+                            logger.warning(
+                                "DDGS backend %s returned HTTP %s",
+                                backend,
+                                codes,
+                            )
+                            continue
                         empty_backends += 1
                         logger.debug("DDGS backend %s returned no results", backend)
                         continue

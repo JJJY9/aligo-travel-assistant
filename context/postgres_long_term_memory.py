@@ -669,8 +669,35 @@ class PostgresLongTermMemory:
                 ) from exc
             raise exc
 
-        def _drift(exc: Exception) -> None:
+        def _drift(exc: Exception) -> Any:
+            # 表结构漂移（空库重建 / 表被删）：失效本 DSN 的建表标记并
+            # 立即重跑幂等 DDL，让「发现漂移」的这个请求自愈，而不是把
+            # 既有实例（Web 常驻会话）钉在持续 503 直到进程重启
             self._invalidate_schema_state()
+            try:
+                self._ensure_schema()
+            except Exception as ensure_exc:  # noqa: BLE001 - 保留原始漂移错误
+                logger.warning(
+                    "PostgreSQL 表结构漂移后重建失败：%s",
+                    redact_secret(ensure_exc),
+                )
+                raise MemoryPersistenceError(
+                    f"PostgreSQL 操作失败：{redact_secret(exc)}"
+                ) from exc
+            # 只读副本 / 无 DDL 权限等：重建未完成，按持久化失败上报
+            if replay_safe and self.dsn in _SCHEMA_READY:
+                try:
+                    return operation()
+                except self._retry_errors as retry_exc:
+                    raise MemoryPersistenceError(
+                        f"PostgreSQL 操作失败：{redact_secret(retry_exc)}"
+                    ) from retry_exc
+                except getattr(self, "_schema_drift_errors", ()) as drift_exc:
+                    raise MemoryPersistenceError(
+                        f"PostgreSQL 操作失败：{redact_secret(drift_exc)}"
+                    ) from drift_exc
+                except Exception as op_exc:  # noqa: BLE001 - 数据错误按持久化失败上报
+                    _wrap(op_exc)
             raise MemoryPersistenceError(
                 f"PostgreSQL 操作失败：{redact_secret(exc)}"
             ) from exc
@@ -695,11 +722,11 @@ class PostgresLongTermMemory:
                     f"PostgreSQL 操作失败：{redact_secret(retry_exc)}"
                 ) from retry_exc
             except getattr(self, "_schema_drift_errors", ()) as drift_exc:
-                _drift(drift_exc)
+                return _drift(drift_exc)
             except Exception as exc:  # noqa: BLE001 - 数据错误按持久化失败上报
                 _wrap(exc)
         except getattr(self, "_schema_drift_errors", ()) as drift_exc:
-            _drift(drift_exc)
+            return _drift(drift_exc)
         except Exception as exc:  # noqa: BLE001 - 数据错误按持久化失败上报
             _wrap(exc)
         raise AssertionError("unreachable")

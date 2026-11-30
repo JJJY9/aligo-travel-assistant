@@ -1654,17 +1654,15 @@ class OrchestrationAgent(AgentBase):
                         raise skill_exc
                 else:
                     attempt.cancel()
-                    try:
-                        await attempt
-                    except asyncio.CancelledError:
-                        current = asyncio.current_task()
-                        cancelling = getattr(current, "cancelling", None)
-                        if callable(cancelling) and cancelling() > 0:
-                            # 收尾期间外层被取消（断连 / 停止）：如实传播，
-                            # 不能转成 timeout 错误结果继续跑完回合
-                            raise
-                    except Exception:  # noqa: BLE001 - 技能收尾失败不影响超时结果
-                        pass
+                    # asyncio.wait 不会把 attempt 自身被取消的 CancelledError
+                    # 抛给调用方，但外层（用户停止 / 断连）在收尾期间取消
+                    # 当前任务时 CancelledError 会照常传播——Python 3.10
+                    # 同样成立，不依赖 3.11+ 的 Task.cancelling() 判定
+                    await asyncio.wait({attempt})
+                    if not attempt.cancelled():
+                        # 技能在取消收尾中抛出的异常：取回消费，避免
+                        # "Task exception was never retrieved"
+                        attempt.exception()
                     raise _AgentTimeoutInternal(agent_name) from None
 
             # 解析响应
