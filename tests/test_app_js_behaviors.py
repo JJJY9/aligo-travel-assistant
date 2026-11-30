@@ -135,6 +135,24 @@ def test_frontend_render_helpers():
     assert "&lt;&gt;" in fence and "<p>" not in fence, "代码块内容必须转义"
     assert "```inner" in results["fence_four"], "四反引号围栏内可包含三反引号"
 
+    # CommonMark 允许 0-3 空格缩进：result_formatter 为未闭合的缩进围栏
+    # 补的列 0 闭合行必须被认成闭合，后续结果不能整段被吞进 <code>
+    indent_open = results["fence_indent_open"]
+    assert indent_open.startswith("<pre>"), indent_open
+    assert "<code>print(1)</code>" in indent_open, indent_open
+    assert indent_open.index("</pre>") < indent_open.index("后续答案"), (
+        "缩进围栏闭合后，后续答案必须回到代码块外"
+    )
+    assert "<code>" not in indent_open.split("</pre>", 1)[1], indent_open
+    indent_close = results["fence_indent_close"]
+    assert indent_close.index("</pre>") < indent_close.index("正文"), (
+        "3 空格缩进的闭合同样按 CommonMark 生效"
+    )
+    too_indented = results["fence_too_indented"]
+    assert "<pre>" not in too_indented, (
+        "4 空格缩进按普通文本，与 CommonMark 和 result_formatter 同口径"
+    )
+
     inline = results["inline_code"]
     assert "<code>**[x]**</code>" in inline, inline
     assert "<strong>" not in inline, "行内代码里的 ** 不能参与强调渲染"

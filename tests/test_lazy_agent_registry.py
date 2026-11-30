@@ -293,9 +293,9 @@ def test_alias_resolution_case_insensitive(monkeypatch):
 def test_spec_loader_missing_raises(monkeypatch):
     """spec_from_file_location 返回 None 时报明确错误。"""
     registry = _registry(monkeypatch, {"demo": _AGENT_SOURCE})
+    # 共享加载助手 utils.skill_module 与测试共用同一个 importlib.util 模块对象
     monkeypatch.setattr(
-        lazy_agent_registry.importlib.util,
-        "spec_from_file_location",
+        "importlib.util.spec_from_file_location",
         lambda *args, **kwargs: None,
     )
     with pytest.raises(ImportError, match="Cannot load spec"):
@@ -445,6 +445,33 @@ def test_console_can_be_injected(monkeypatch):
     print("✓ LazyAgentRegistry 支持注入调用方控制台")
 
 
+def test_agent_class_selection_prefers_most_derived_local_subclass(monkeypatch):
+    """本地基类 + 具体子类时选最派生者（字母序 BaseAgent 不能抢先）。"""
+    source = '''
+from agentscope.agent import AgentBase
+from agentscope.message import Msg
+
+
+class BaseAgent(AgentBase):
+    def __init__(self, name="BaseAgent", model=None, **kwargs):
+        super().__init__()
+        self.name = name
+        self.model = model
+
+    async def reply(self, x=None):
+        raise AssertionError("instantiating local base class")
+
+
+class MyAgent(BaseAgent):
+    async def reply(self, x=None):
+        return Msg(name=self.name, content="specific", role="assistant")
+'''
+    registry = _registry(monkeypatch, {"demo": source})
+    agent = registry["demo"]
+    assert type(agent).__name__ == "MyAgent", type(agent).__name__
+    print("✓ 选择最派生的本地 AgentBase 子类")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -474,6 +501,7 @@ if __name__ == "__main__":
         test_console_can_be_injected,
         test_cache_is_keyed_by_skill_name,
         test_cached_agent_not_blocked_by_other_skill_slow_load,
+        test_agent_class_selection_prefers_most_derived_local_subclass,
     ):
         mp = pytest.MonkeyPatch()
         try:

@@ -1402,6 +1402,30 @@ def test_skills_check_distinguishes_problem_sources(monkeypatch):
     print("✓ 技能问题按来源分措辞")
 
 
+def test_skills_check_reports_shadowed_frontmatter_name(monkeypatch):
+    """frontmatter 名撞上其它目录名：doctor 与 SkillLoader 同口径告警。"""
+    from utils import skill_paths
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, add = _make_skill_root(tmp)
+        add(
+            "memory-query",
+            _GOOD_AGENT,
+            skill_md="---\nname: memory-query\ndescription: a\n---\n",
+        )
+        add(
+            "custom-mem",
+            _GOOD_AGENT,
+            skill_md="---\nname: memory_query\ndescription: b\n---\n",
+        )
+        monkeypatch.setattr(skill_paths, "resolve_skills_root", lambda: root)
+        result = check_skills()
+    assert result.status == STATUS_WARN, result.detail
+    assert "与其它技能目录/标准名冲突" in result.detail, result.detail
+    assert "custom-mem" in result.detail, result.detail
+    print("✓ frontmatter 名称遮蔽在 doctor 可见")
+
+
 def test_skills_check_fails_when_all_broken(monkeypatch):
     """脚本存在但全部损坏 = 无可调度技能：与零脚本同口径返回 FAIL。"""
     from utils import skill_paths
@@ -1529,6 +1553,11 @@ if __name__ == "__main__":
     mp = pytest.MonkeyPatch()
     try:
         test_doctor_json_output(mp)
+    finally:
+        mp.undo()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_skills_check_reports_shadowed_frontmatter_name(mp)
     finally:
         mp.undo()
     print("\n全部通过")

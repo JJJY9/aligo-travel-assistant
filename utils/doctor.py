@@ -296,7 +296,7 @@ def _skill_md_name(script_path: Path) -> str:
         text = skill_md.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return fallback
-    from utils.skill_loader import _frontmatter_bounds
+    from utils.skill_loader import _frontmatter_bounds, normalize_skill_name
 
     bounds = _frontmatter_bounds(text)
     if bounds is None:
@@ -309,8 +309,12 @@ def _skill_md_name(script_path: Path) -> str:
         return fallback
     if isinstance(data, dict):
         name = data.get("name")
-        if isinstance(name, str) and name.strip():
-            return name.strip()
+        if isinstance(name, str):
+            # 与 SkillLoader 解析入口同一归一：清单键、注册器别名与
+            # doctor 的重名诊断必须看同一个字符串
+            normalized = normalize_skill_name(name)
+            if normalized:
+                return normalized
     return fallback
 
 
@@ -415,6 +419,25 @@ def check_skills() -> CheckResult:
             for skill_name, dirs in name_owners.items()
             if len(dirs) > 1
         }
+        # frontmatter name 与其它技能目录名 / 旧标准名同形（含大小写与
+        # 连字符变体）时，注册器会先解析到那个目录：清单宣传 A、执行 B。
+        # SkillLoader 已按目录名宣传并告警，这里要让 doctor 也能看到。
+        from utils.skill_loader import reserved_name_forms, skill_name_forms
+
+        reserved = reserved_name_forms(sorted(scripts))
+        shadowed: list[str] = []
+        for directory in sorted(scripts):
+            skill_name = _skill_md_name(Path(scripts[directory]))
+            if skill_name == directory:
+                continue
+            for form in skill_name_forms(skill_name):
+                owner = reserved.get(form)
+                if owner is not None and owner != directory:
+                    shadowed.append(
+                        f"{directory}（frontmatter name {skill_name} 被 "
+                        f"{owner} 遮蔽，按目录名宣传）"
+                    )
+                    break
         details: list[str] = []
         if md_problems:
             details.append(
@@ -435,6 +458,12 @@ def check_skills() -> CheckResult:
                     for skill_name, dirs in sorted(duplicates.items())
                 )
                 + "：同名技能只保留一个，其余目录的同名技能被遮蔽"
+            )
+        if shadowed:
+            details.append(
+                "frontmatter name 与其它技能目录/标准名冲突："
+                + "、".join(shadowed)
+                + "：按目录名宣传，避免清单描述与执行技能不一致"
             )
         if loadable == 0:
             # 与「目录下没有脚本」同口径：全部损坏 = 没有可调度技能，

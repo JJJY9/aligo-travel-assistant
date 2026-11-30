@@ -43,11 +43,11 @@ def test_unloadable_spec_raises(monkeypatch):
     with tempfile.TemporaryDirectory() as tmp:
         _write_agent(Path(tmp), "demo", "class Demo:\n    pass\n")
         monkeypatch.setattr(_skill_compat, "resolve_skills_root", lambda: Path(tmp))
-        monkeypatch.setattr(
-            _skill_compat.importlib.util,
-            "spec_from_file_location",
-            lambda name, path: None,
-        )
+
+        def _fail(path, skill):
+            raise ImportError("cannot load spec")
+
+        monkeypatch.setattr(_skill_compat, "load_skill_module", _fail)
         with pytest.raises(ImportError, match="无法加载"):
             _skill_compat.load_skill_agent("demo", "Demo")
     print("✓ spec 建立失败抛 ImportError")

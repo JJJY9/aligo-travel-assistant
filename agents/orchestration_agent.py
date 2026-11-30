@@ -30,7 +30,7 @@ from typing import Any
 from agentscope.agent import AgentBase
 from agentscope.message import Msg
 
-from utils.agent_names import canonical_agent_name
+from utils.agent_names import canonical_agent_name, is_known_agent_name
 from utils.daemon_executor import DaemonThreadPoolExecutor
 from utils.entity_normalize import normalize_city
 from utils.json_safe import sanitize_json, strip_nul
@@ -155,6 +155,33 @@ _AGENT_DEPENDENCIES: dict[str, set[str]] = {
     "travel-checklist": {"event_collection"},
     "safety-tips": {"event_collection"},
     "trip-notes": {"event_collection"},
+}
+
+# missing_info 文案 → 事项字段：聚合层（顶层汇总）与回填后条目共用同一
+# 口径（已由 key_entities 回填的字段不再要求用户补充）
+_MISSING_FIELD_BY_LABEL = {
+    "出发地": "origin",
+    "出发城市": "origin",
+    "起点": "origin",
+    "目的地": "destination",
+    "目的城市": "destination",
+    "终点": "destination",
+    "出发日期": "start_date",
+    "开始日期": "start_date",
+    "出行日期": "start_date",
+    "start_date": "start_date",
+    "返程日期": "end_date",
+    "回程日期": "end_date",
+    "结束日期": "end_date",
+    "end_date": "end_date",
+    "返程地": "return_location",
+    "返回地": "return_location",
+    "回程地": "return_location",
+    "天数": "duration_days",
+    "时长": "duration_days",
+    "事由": "trip_purpose",
+    "出行目的": "trip_purpose",
+    "目的": "trip_purpose",
 }
 
 # 技能智能体通常把 LLM / 网络异常吞成 {"error": ...} 返回，外层重试等不到
@@ -1097,6 +1124,31 @@ class OrchestrationAgent(AgentBase):
             logger.warning("整轮重试预算已耗尽，停止发起新的编排批次")
             raise RetryBudgetExhausted("本轮处理时间超出预算，请重试")
 
+    def _resolved_label(self, requested: str) -> str:
+        """结果 / 事件 / 计划的统一名称：先按注册器解析别名，再 canonical。
+
+        意图清单展示的是 SKILL.md frontmatter name（注册器支持 name !=
+        目录名）；只用请求名 canonical 时，形如 ``trip-planner`` 的别名
+        不命中任何标准名，结果会被标注成别名：落库（按标准名精确匹配）、
+        渲染与偏好合并全部静默失效。请求名本身已能 canonical 到已知标准
+        名 / 简单名时保持原语义，避免把已工作的名称改写。
+        """
+        requested = str(requested or "").strip()
+        canonical = canonical_agent_name(requested)
+        if is_known_agent_name(canonical):
+            return canonical
+        resolver = getattr(self.agent_registry, "resolve_agent_name", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(requested)
+            except Exception:  # noqa: BLE001 - 解析失败按请求名处理
+                resolved = None
+            if resolved:
+                resolved_canonical = canonical_agent_name(resolved)
+                if is_known_agent_name(resolved_canonical):
+                    return resolved_canonical
+        return canonical
+
     async def _execute_parallel_agents(
         self,
         tasks: list[dict],
@@ -1135,7 +1187,7 @@ class OrchestrationAgent(AgentBase):
             )
             requested_name = str(task.get("agent_name") or "")
             return [{
-                "agent_name": canonical_agent_name(requested_name),
+                "agent_name": self._resolved_label(requested_name),
                 "priority": task.get("priority", 0),
                 "result": result
             }]
@@ -1186,7 +1238,7 @@ class OrchestrationAgent(AgentBase):
         # 整理结果
         results: list[dict[str, Any]] = []
         for (agent_name, priority, _), exec_result in zip(parallel_coroutines, execution_results):
-            canonical_name = canonical_agent_name(agent_name)
+            canonical_name = self._resolved_label(agent_name)
             if isinstance(exec_result, BaseException):
                 # 异常文本可能含本机路径 / 上游 URL：与 _run_agent 同口径
                 # 先脱敏再进回答与日志（text 日志还要压成单行）
@@ -1334,8 +1386,9 @@ class OrchestrationAgent(AgentBase):
         cache_key: str = "",
     ) -> dict[str, Any]:
         """执行单个智能体，并在开始 / 结束时发出进度事件。"""
-        # 注册器两种名称都接受，但事件与结果统一用标准名
-        canonical_name = canonical_agent_name(agent_name)
+        # 注册器两种名称都接受，但事件与结果统一用标准名（frontmatter
+        # 别名先经注册器解析，避免结果落到别名上）
+        canonical_name = self._resolved_label(agent_name)
         # 整轮重试缓存的键必须绑定本步骤实际可见的输入（上游批次结果 /
         # 记忆偏好 / 抽取实体 / 重写后的查询）：同轮回退时上游已由失败
         # 重跑为成功，下游若只按计划文本命中缓存会复用「基于失败上游」的
@@ -1819,7 +1872,26 @@ class OrchestrationAgent(AgentBase):
                             merged[target] = value
                             backfilled = True
                             break
-                if backfilled:
+                # 回填后的字段不能再出现在 missing_info 里（否则同一条回复
+                # 既给出「目的地：上海」又要求补充目的地）：与聚合层同一
+                # 口径过滤，Web 实时 / 历史 / CLI 三个出口自动一致
+                info = normalize_missing_items(merged.get("missing_info"))
+                filtered = [
+                    text
+                    for text in info
+                    if not (
+                        _MISSING_FIELD_BY_LABEL.get(text)
+                        and merged.get(_MISSING_FIELD_BY_LABEL[text])
+                        not in (None, "")
+                    )
+                ]
+                missing_pruned = filtered != info
+                if missing_pruned:
+                    if filtered:
+                        merged["missing_info"] = filtered
+                    else:
+                        merged.pop("missing_info", None)
+                if backfilled or missing_pruned:
                     entry["data"] = merged
                 reconciled_event_data[id(result)] = merged
             aggregated["results"].append(entry)
@@ -1833,30 +1905,7 @@ class OrchestrationAgent(AgentBase):
         # v2.0：事项收集 / 行程规划的缺失信息随结果返回（不阻断规划，
         # 前端 / CLI 可提示用户补充；字段归一兼容字符串与
         # {field/name/description} 对象）
-        missing_field_by_label = {
-            "出发地": "origin",
-            "出发城市": "origin",
-            "起点": "origin",
-            "目的地": "destination",
-            "目的城市": "destination",
-            "终点": "destination",
-            "出发日期": "start_date",
-            "开始日期": "start_date",
-            "出行日期": "start_date",
-            "start_date": "start_date",
-            "返程日期": "end_date",
-            "回程日期": "end_date",
-            "结束日期": "end_date",
-            "end_date": "end_date",
-            "返程地": "return_location",
-            "返回地": "return_location",
-            "回程地": "return_location",
-            "天数": "duration_days",
-            "时长": "duration_days",
-            "事由": "trip_purpose",
-            "出行目的": "trip_purpose",
-            "目的": "trip_purpose",
-        }
+        missing_field_by_label = _MISSING_FIELD_BY_LABEL
         missing: list[str] = []
         for result in results:
             if canonical_agent_name(
@@ -1876,11 +1925,13 @@ class OrchestrationAgent(AgentBase):
                         **data["data"],
                         **{key: value for key, value in data.items() if key != "data"},
                     }
-            info = data.get("missing_info") if isinstance(data, dict) else None
+            raw_missing = (
+                data.get("missing_info") if isinstance(data, dict) else None
+            )
             # 模型偶发返回 null / 数字 / 包装对象：与展示层同一归一
             # （直接 str() 会把 "None" / "123" 当「还需要补充」）；已被
             # key_entities 回填的字段不再重复追问
-            for text in normalize_missing_items(info):
+            for text in normalize_missing_items(raw_missing):
                 field = missing_field_by_label.get(text)
                 if field and isinstance(data, dict) and data.get(field) not in (
                     None,

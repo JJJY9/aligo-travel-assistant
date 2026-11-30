@@ -1539,6 +1539,22 @@ def test_normalized_schedule_filters_invalid_entries():
     ], deduped
     print("✓ 调度计划过滤非法条目并按 canonical 名去重")
 
+    # frontmatter 别名经注册器解析后再 canonical：计划步骤与 agent_done
+    # 事件同名，前端不会多出一个永远 pending 的步骤
+    alias_schedule = runtime._normalized_schedule(
+        [{"agent_name": "trip-planner", "priority": 1}],
+        lambda name: "plan-trip" if name == "trip-planner" else None,
+    )
+    assert [item["agent_name"] for item in alias_schedule] == [
+        "itinerary_planning"
+    ], alias_schedule
+    # 解析失败（resolver 抛错）按请求名处理，不阻断计划事件
+    fallback_schedule = runtime._normalized_schedule(
+        [{"agent_name": "custom-skill", "priority": 1}],
+        lambda name: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert fallback_schedule[0]["agent_name"] == "custom-skill"
+
 
 def test_deferred_memory_failure_is_surfaced_in_reply():
     """偏好 / 行程写入失败不能吞成「已更新」：Web 回复追加可见提示。"""
@@ -1568,7 +1584,9 @@ def test_deferred_memory_failure_is_surfaced_in_reply():
     runtime.orchestrator = _ListedFailureOrch()
     result = asyncio.run(runtime.ask("记住我住汉庭"))
     assert "写入记忆失败" in result["reply"]
-    assert "hotel_brands" in result["reply"]
+    # 与 CLI 同口径：原始偏好键映射为中文标签，不把英文键拼进用户回复
+    assert "酒店偏好" in result["reply"], result["reply"]
+    assert "hotel_brands" not in result["reply"], result["reply"]
     print("✓ 延迟记忆提交失败 / 逐条跳过都在回复中提示")
 
 

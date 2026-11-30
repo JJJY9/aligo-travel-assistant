@@ -10,6 +10,7 @@ from typing import Any
 import logging
 import re
 
+from utils.agent_names import canonical_agent_name
 from utils.itinerary_validation import RENDER_ACTIVITY_KEYS, day_activities
 from utils.log_redact import redacted_exc_text
 from utils.preference_values import (
@@ -172,7 +173,9 @@ def result_to_markdown(result_data: dict[str, Any]) -> str:
     for item in results:
         if not isinstance(item, dict):
             continue
-        agent_name = item.get("agent_name", "")
+        # 历史 / 导入结果可能保存了混合大小写或技能目录名（Plan-Trip 等）：
+        # 渲染分派按标准名精确匹配，不归一会整块退化成「已处理您的请求。」
+        agent_name = canonical_agent_name(item.get("agent_name", ""))
         status = item.get("status")
         data = item.get("data")
         if not isinstance(data, dict):
@@ -187,7 +190,10 @@ def result_to_markdown(result_data: dict[str, Any]) -> str:
                 or data.get("message")
                 or "未知错误"
             )
-            blocks.append(f"> ⚠️ **{display_name(agent_name)}** 执行失败：{error}")
+            error_block = f"> ⚠️ **{display_name(agent_name)}** 执行失败：{error}"
+            # 错误文本来自上游响应，可能含换行与未闭合 ```：与成功块一样
+            # 先平衡围栏，否则后续智能体结果会被整段吞进代码块
+            blocks.append(_balance_code_fences(error_block))
             continue
         try:
             rendered = _render_agent(agent_name, data)

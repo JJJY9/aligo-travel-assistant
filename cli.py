@@ -1369,8 +1369,10 @@ class AligoCLI:
                 continue
             agent_name = result.get("agent_name", "")
             status = result.get("status", "")
-            data = result.get("data", {})
-            data = data if isinstance(data, dict) else {}
+            raw_data = result.get("data", {})
+            # 与 Web / 历史渲染同口径：非 dict 载荷（字符串答案）包成
+            # {"result": ...}，交给通用兜底打印正文，不再静默显示「已完成」
+            data = raw_data if isinstance(raw_data, dict) else {"result": raw_data}
             current_agent_shown = False  # 标记当前Agent是否有内容展示
 
             # 处理失败的智能体
@@ -1437,7 +1439,10 @@ class AligoCLI:
                         if not isinstance(day_plan, dict):
                             self.console.print(_markup_safe(str(day_plan)))
                             continue
-                        day_num = _markup_safe(str(day_plan.get("day", 1)))
+                        day = day_plan.get("day")
+                        # 与 Web / 历史同一口径：缺失或 null 显示「第 ? 天」，
+                        # 不能伪造「第 1 天」或输出「第 None 天」
+                        day_num = "?" if day is None else _markup_safe(str(day))
                         self.console.print(f"[bold yellow]第 {day_num} 天[/bold yellow]")
 
                         # 与校验层同一归一：activities / schedule / 安排 /
@@ -2690,23 +2695,32 @@ def run_skills_standalone(as_json: bool = False) -> int:
     Returns:
         0 至少发现一个技能；1 技能目录缺失或没有可加载技能
     """
+    from utils.doctor import (
+        _agent_script_problem,
+        _skill_md_problem,
+        skill_loadable_count,
+    )
     from utils.skill_paths import resolve_skills_root, skill_scripts
 
     root = resolve_skills_root()
     scripts = skill_scripts(root)
+    # 与 doctor / /api/health 同一口径：只数 agent.py 会把「全部技能损坏」
+    # 误报为可用，退出码必须按真正可调度的技能计算
+    loadable = skill_loadable_count(scripts)
     if as_json:
         print(
             json.dumps(
                 {
                     "root": str(root),
                     "skills": sorted(scripts),
-                    "ok": bool(scripts),
+                    "loadable": loadable,
+                    "ok": loadable > 0,
                 },
                 ensure_ascii=False,
                 indent=2,
             )
         )
-        return 0 if scripts else 1
+        return 0 if loadable > 0 else 1
     if not scripts:
         if not root.is_dir():
             print(f"未找到技能目录：{root}")
@@ -2715,8 +2729,17 @@ def run_skills_standalone(as_json: bool = False) -> int:
             print(f"技能目录没有可加载的技能：{root}")
             print("每个技能需要包含 script/agent.py")
         return 1
+    if loadable == 0:
+        print(f"技能目录中的技能均无法加载：{root}")
+        for name in sorted(scripts):
+            script_path = Path(scripts[name])
+            problem = _skill_md_problem(script_path) or _agent_script_problem(
+                script_path
+            )
+            print(f"  - {name}：{problem}")
+        return 1
     print(f"技能目录：{root}")
-    print(f"已发现 {len(scripts)} 个技能：")
+    print(f"已发现 {len(scripts)} 个技能（{loadable} 个可调度）：")
     for name in sorted(scripts):
         print(f"  - {name}")
     return 0

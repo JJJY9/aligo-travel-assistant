@@ -439,6 +439,20 @@ function scenarioRender(source) {
       '```js title="a"\nconst x = "<>";\n```'
     ),
     fence_four: invoke("renderMarkdown", "````\n```inner\n````"),
+    // ≤3 空格缩进的围栏按 CommonMark 识别；result_formatter 为未闭合的
+    // 缩进围栏补的是列 0 闭合行，这里必须认成闭合而不是新开围栏
+    fence_indent_open: invoke(
+      "renderMarkdown",
+      "  ```python\nprint(1)\n```\n\n后续答案：北京晴，25 度"
+    ),
+    fence_indent_close: invoke(
+      "renderMarkdown",
+      "  ```python\nprint(1)\n   ```\n\n正文"
+    ),
+    fence_too_indented: invoke(
+      "renderMarkdown",
+      "    ```python\nprint(1)\n    ```"
+    ),
     inline_code: invoke("renderMarkdown", "`**[x]**`"),
     link_paren: invoke(
       "renderMarkdown",
