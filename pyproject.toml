@@ -35,7 +35,7 @@ dependencies = [
     "mcp==1.30.0",
     # utils/skill_loader.py 顶层 import yaml（技能 frontmatter 解析）；
     # 此前仅靠 agentscope 的间接依赖带入，CI 的 --no-deps 安装会漏装
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.4",
     "redis==8.1.0",
     "psycopg[binary]==3.3.9",
     "fastapi==0.162.0",
