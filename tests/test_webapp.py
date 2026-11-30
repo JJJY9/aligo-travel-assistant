@@ -3855,6 +3855,9 @@ def test_chat_message_cap_surfaces_cleanup_hint(monkeypatch):
                     events.append(json.loads(line[5:].strip()))
         errors = [event for event in events if event.get("type") == "error"]
         assert errors and "清理历史消息" in errors[-1]["message"], events[-3:]
+        # 流式 error 事件带与非流式同源的分类：永久上限 409、不可重试
+        assert errors[-1]["status"] == 409, errors[-1]
+        assert errors[-1]["retryable"] is False, errors[-1]
     finally:
         _cleanup(user_id)
     print("✓ 聊天消息上限回 409 并保留清理提示")
@@ -18206,6 +18209,9 @@ def test_kb_import_backpressure_rejects_when_busy():
         )
         assert response.status_code == 503
         assert "已有知识库导入" in response.json()["detail"]
+        assert response.headers.get("retry-after") == "5", (
+            "槽位繁忙 503 应给出可重试节奏"
+        )
         assert state.import_limiter.status("testclient")[0] == 1, (
             "槽位繁忙的零成本 503 必须归还导入桶额度"
         )
@@ -18213,6 +18219,9 @@ def test_kb_import_backpressure_rejects_when_busy():
             "/api/knowledge/import/preview", json={"documents": [{"content": "x"}]}
         )
         assert preview.status_code == 503
+        assert preview.headers.get("retry-after") == "5", (
+            "预览槽位繁忙同样给出可重试节奏"
+        )
         assert state.import_limiter.status("testclient")[0] == 1, (
             "预览同样归还导入桶额度"
         )
@@ -21826,3 +21835,378 @@ def test_sessions_whitespace_query_uses_cached_path(monkeypatch):
         print("✓ 空白 q 与无查询词走同一缓存路径")
     finally:
         _cleanup(user_id)
+
+
+def test_trip_update_unrelated_fields_on_inverted_dates(monkeypatch):
+    """存量日期倒置时，只改目的 / 出发地等无关字段不应被 422 挡住；
+    本次请求确实把日期改成倒置时仍拒绝（与存储层「脏日期不参与」同口径）。"""
+    from webapp import server as server_module
+
+    class _Store:
+        def __init__(self):
+            self.calls = []
+
+        def get_trip_history(self, limit=None):
+            return [
+                {
+                    "trip_id": "trip_1",
+                    "origin": "北京",
+                    "destination": "上海",
+                    "start_date": "2026-12-10",
+                    "end_date": "2026-12-01",
+                    "purpose": "出差",
+                }
+            ]
+
+        def update_trip(self, trip_id, fields):
+            self.calls.append(fields)
+            return True
+
+        def close(self):
+            pass
+
+    store = _Store()
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=False, **kwargs: store,
+    )
+    client = _client()
+    response = client.put(
+        "/api/trips/trip_1", json={"user_id": "u-trip-inv", "purpose": "会议"}
+    )
+    assert response.status_code == 200, response.text
+    assert store.calls == [{"purpose": "会议"}]
+    origin = client.put(
+        "/api/trips/trip_1", json={"user_id": "u-trip-inv", "origin": "天津"}
+    )
+    assert origin.status_code == 200, origin.text
+    # 本次请求确实提交倒置日期：仍 422
+    inverted = client.put(
+        "/api/trips/trip_1",
+        json={"user_id": "u-trip-inv", "end_date": "2026-12-05"},
+    )
+    assert inverted.status_code == 422
+    assert "不能早于" in inverted.json()["detail"]
+    print("✓ 行程存量日期倒置：无关字段可编辑、提交倒置日期仍 422")
+
+
+def test_session_metadata_readback_failure_returns_success(monkeypatch):
+    """会话标题 / 置顶 / 归档：写入已提交、读回失败只降级为 warning，
+    不再把已生效的写入报成 503「保存失败 / 操作失败」。"""
+    from webapp import server as server_module
+
+    class _Store:
+        def set_session_title(self, *args):
+            return True
+
+        def set_session_pinned(self, *args):
+            return True
+
+        def set_session_archived(self, *args):
+            return True
+
+        def get_session_titles(self):
+            raise RuntimeError("read timeout")
+
+        def get_pinned_sessions(self):
+            raise RuntimeError("read timeout")
+
+        def get_archived_sessions(self):
+            raise RuntimeError("read timeout")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=False, **kwargs: _Store(),
+    )
+    client = _client()
+    title = client.put(
+        "/api/sessions/s-readback/title",
+        json={"user_id": "u-readback", "title": " 新标题 "},
+    )
+    assert title.status_code == 200, title.text
+    assert title.json()["title"] == "新标题"
+    assert "warning" in title.json()
+
+    pinned = client.put(
+        "/api/sessions/s-readback/pin",
+        json={"user_id": "u-readback", "pinned": True},
+    )
+    assert pinned.status_code == 200, pinned.text
+    assert pinned.json()["pinned"] is True
+    assert "warning" in pinned.json()
+
+    archived = client.put(
+        "/api/sessions/s-readback/archive",
+        json={"user_id": "u-readback", "archived": False},
+    )
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived"] is False
+    assert "warning" in archived.json()
+    print("✓ 会话元数据写后读回失败降级为 200 + warning")
+
+
+def test_preference_delete_normalizes_padded_type(monkeypatch):
+    """PUT 会规范化首尾空白类型：DELETE 同一 URL 未精确命中时回退规范键；
+    精确命中（影子行）优先，不误删规范键。"""
+    from webapp import server as server_module
+
+    class _Store:
+        def __init__(self, prefs):
+            self.prefs = dict(prefs)
+
+        def get_preference(self, pref_type=None):
+            if pref_type is None:
+                return dict(self.prefs)
+            return self.prefs.get(pref_type)
+
+        def delete_preference(self, pref_type):
+            if pref_type in self.prefs:
+                del self.prefs[pref_type]
+                return True
+            return False
+
+        def close(self):
+            pass
+
+    canonical = _Store({"home_location": "上海"})
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=False, **kwargs: canonical,
+    )
+    client = _client()
+    response = client.delete(
+        "/api/preferences/%20home_location", params={"user_id": "u-pref-pad"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"type": "home_location", "deleted": True}
+    assert canonical.prefs == {}
+
+    shadow = _Store({" home_location": "北京", "home_location": "上海"})
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=False, **kwargs: shadow,
+    )
+    exact = client.delete(
+        "/api/preferences/%20home_location", params={"user_id": "u-pref-pad"}
+    )
+    assert exact.status_code == 200, exact.text
+    assert exact.json() == {"type": " home_location", "deleted": True}
+    assert shadow.prefs == {"home_location": "上海"}
+    print("✓ 偏好 DELETE 回退规范化类型（精确影子键优先）")
+
+
+def test_import_busy_maps_actionable_reason_and_retry(monkeypatch):
+    """导入互斥锁冲突：行程导入不再吞成「导入行程失败」；/api/import 与
+    行程导入的 503 都带 Retry-After。"""
+    from utils import user_import as user_import_module
+    from utils.errors import MemoryPersistenceError
+    from webapp import server as server_module
+
+    def busy(*args, **kwargs):
+        raise MemoryPersistenceError(
+            "另一个导入正在进行，请稍后重试：无法获取文件锁"
+        )
+
+    monkeypatch.setattr(user_import_module, "import_user_data", busy)
+    client = _client()
+    user = _unique_user("web_import_busy")
+    try:
+        backup = {
+            "chat_history": [
+                {
+                    "role": "user",
+                    "content": "导入忙碌测试",
+                    "timestamp": "2026-11-01T09:00:00",
+                    "session_id": "s-busy",
+                }
+            ]
+        }
+        response = client.post(
+            "/api/import", params={"user_id": user}, json={"backup": backup}
+        )
+        assert response.status_code == 503, response.text
+        assert "另一个导入正在进行" in response.json()["detail"]
+        assert response.headers.get("retry-after") == "5"
+
+        monkeypatch.setattr(server_module, "import_trips_from_text", busy)
+        trips = client.post(
+            f"/api/trips/import?user_id={user}", json={"content": "x"}
+        )
+        assert trips.status_code == 503, trips.text
+        assert "另一个导入正在进行" in trips.json()["detail"]
+        assert trips.headers.get("retry-after") == "5"
+    finally:
+        _cleanup(user)
+    print("✓ 导入忙保留可行动原因并带 Retry-After")
+
+
+def _seed_incomplete_stream_cache(client, user_id, session_id, key):
+    from utils.idempotency import make_key
+
+    request_key = make_key(
+        user_id,
+        session_id,
+        key,
+        endpoint="chat_stream",
+        message="你好",
+    )
+    client.app.state.aligo.idempotency.put(
+        request_key,
+        {
+            "session_id": session_id,
+            "__incomplete__": True,
+            "message": "上一请求已处理但响应未送达，请刷新会话历史",
+        },
+    )
+    return request_key
+
+
+def test_chat_stream_replay_counts_delivered_incomplete_error():
+    """__incomplete__ 回放的 error 终态确认送达后计入 sse_errors（与 live 同口径）。"""
+    from utils.metrics import REQUEST_METRICS
+
+    REQUEST_METRICS.reset()
+    client = _client()
+    user_id = _unique_user("web_test_replay_sse_err")
+    try:
+        payload = {
+            "message": "你好",
+            "user_id": user_id,
+            "session_id": "sess-replay-err",
+            "idempotency_key": "req-replay-err",
+        }
+        _seed_incomplete_stream_cache(
+            client, user_id, "sess-replay-err", "req-replay-err"
+        )
+        with client.stream("POST", "/api/chat/stream", json=payload) as response:
+            events = [
+                json.loads(line[5:].strip())
+                for line in response.iter_lines()
+                if line.startswith("data:")
+            ]
+        assert [event["type"] for event in events] == ["session", "error"]
+        assert REQUEST_METRICS.snapshot()["sse_errors"] == 1
+    finally:
+        _cleanup(user_id)
+        REQUEST_METRICS.reset()
+    print("✓ 回放送达的 error 终态计入 sse_errors")
+
+
+def test_chat_stream_replay_skips_sse_error_when_not_delivered(monkeypatch):
+    """回放终态帧未送达（客户端已断开）时不置 terminal_delivered、
+    不计 sse_errors，交由响应包装器按断连（499）记账。"""
+    from utils.metrics import REQUEST_METRICS
+    from webapp import server as server_module
+
+    async def _not_delivered(request):
+        return False
+
+    monkeypatch.setattr(server_module, "_terminal_frame_delivered", _not_delivered)
+    REQUEST_METRICS.reset()
+    client = _client()
+    user_id = _unique_user("web_test_replay_undelivered")
+    try:
+        payload = {
+            "message": "你好",
+            "user_id": user_id,
+            "session_id": "sess-replay-undelivered",
+            "idempotency_key": "req-replay-undelivered",
+        }
+        _seed_incomplete_stream_cache(
+            client,
+            user_id,
+            "sess-replay-undelivered",
+            "req-replay-undelivered",
+        )
+        with client.stream("POST", "/api/chat/stream", json=payload) as response:
+            events = [
+                json.loads(line[5:].strip())
+                for line in response.iter_lines()
+                if line.startswith("data:")
+            ]
+        assert [event["type"] for event in events] == ["session", "error"]
+        assert REQUEST_METRICS.snapshot()["sse_errors"] == 0
+    finally:
+        _cleanup(user_id)
+        REQUEST_METRICS.reset()
+    print("✓ 回放终态未送达不误记 sse_errors")
+
+
+def test_chat_stream_replay_disconnect_after_lock_returns_499(monkeypatch):
+    """缓存命中回放：取锁后的墓碑复查期间客户端断开 → 499 并归还对话额度。"""
+    from starlette.requests import Request as StarletteRequest
+    from webapp import server as server_module
+
+    calls = {"n": 0}
+
+    async def _fake_is_disconnected(self):
+        calls["n"] += 1
+        # 第一次：_acquire_chat_lock 拿到锁后的复检；第二次：回放分支复检
+        return calls["n"] >= 2
+
+    monkeypatch.setattr(
+        StarletteRequest, "is_disconnected", _fake_is_disconnected
+    )
+    refunded: list[str] = []
+    monkeypatch.setattr(
+        server_module,
+        "_refund_rate_limit",
+        lambda state, user_id, request: refunded.append(user_id),
+    )
+    client = _client()
+    user_id = _unique_user("web_test_replay_disc")
+    try:
+        payload = {
+            "message": "你好",
+            "user_id": user_id,
+            "session_id": "sess-replay-disc",
+            "idempotency_key": "req-replay-disc",
+        }
+        _seed_incomplete_stream_cache(
+            client, user_id, "sess-replay-disc", "req-replay-disc"
+        )
+        with client.stream("POST", "/api/chat/stream", json=payload) as response:
+            assert response.status_code == 499
+        assert refunded == [user_id], "断连回放必须归还入口已扣的额度"
+    finally:
+        _cleanup(user_id)
+    print("✓ 回放取锁后断连返回 499 并归还额度")
+
+
+def test_chat_stream_persistence_error_reports_status(monkeypatch):
+    """流式持久化失败：error 事件带与非流式同源的 status / retryable，
+    瞬时故障（503）可重试。"""
+    from agents.orchestration_agent import OrchestrationAgent
+    from utils.errors import MemoryPersistenceError
+
+    async def boom(self, intention, on_event=None):
+        raise MemoryPersistenceError("磁盘已满")
+
+    monkeypatch.setattr(OrchestrationAgent, "reply", boom)
+    client = _client()
+    user_id = _unique_user("web_test_sse_status")
+    try:
+        with client.stream(
+            "POST",
+            "/api/chat/stream",
+            json={"message": "你好", "user_id": user_id, "session_id": "sse-status"},
+        ) as response:
+            events = [
+                json.loads(line[5:].strip())
+                for line in response.iter_lines()
+                if line.startswith("data:")
+            ]
+        errors = [event for event in events if event.get("type") == "error"]
+        assert errors, events
+        assert errors[-1]["status"] == 503
+        assert errors[-1]["retryable"] is True
+    finally:
+        _cleanup(user_id)
+    print("✓ 流式持久化失败事件带 status / retryable")
