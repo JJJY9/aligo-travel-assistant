@@ -1,7 +1,7 @@
 [build-system]
 # milvus_lite 仍依赖 pkg_resources，setuptools 需 <82（与 requirements.txt 一致）；
 # 下限 77 是因为下面用了 PEP 639 的 SPDX license 字段
-requires = ["setuptools>=77.0.0,<82", "wheel"]
+requires = ["setuptools>=77.0.0,<85", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "setuptools>=69.0.0,<82",
+    "setuptools>=69.0.0,<85",
     "agentscope==1.0.16",
     "requests==2.34.2",
     "pymilvus[milvus_lite]==2.6.9; sys_platform != 'win32'",
