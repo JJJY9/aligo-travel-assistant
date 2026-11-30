@@ -872,6 +872,10 @@ def test_kb_write_args_and_dispatch(monkeypatch):
     ) == (["a.txt"], {"category": "住宿", "title": "标题"})
     assert cli._parse_kb_write_args(["a.txt", "--category"]) is None
     assert cli._parse_kb_write_args(["--bad", "a.txt"]) is None
+    # 显式空 / 纯空白文件路径（脚本变量未设置）：用法错误而不是读 CWD
+    assert cli._parse_kb_write_args([""]) is None
+    assert cli._parse_kb_write_args([" "]) is None
+    assert cli._parse_kb_write_args(["", "--title", "T"]) is None
 
     calls = {}
     monkeypatch.setattr(
@@ -893,6 +897,29 @@ def test_kb_write_args_and_dispatch(monkeypatch):
     with contextlib.redirect_stdout(buf), pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2 and "用法" in buf.getvalue()
+
+    # kb-add / kb-update 的空 / 纯空白路径同样在 dispatch 层拒绝
+    monkeypatch.setattr(
+        cli,
+        "run_knowledge_update_standalone",
+        lambda doc_id, path, meta=None: calls.update(
+            update=(doc_id, path)
+        )
+        or 0,
+    )
+    calls.clear()
+    for argv in (
+        ["cli.py", "kb-add", ""],
+        ["cli.py", "kb-add", " "],
+        ["cli.py", "kb-update", "7", ""],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2, argv
+        assert "用法" in buf.getvalue(), argv
+    assert calls == {}, "空白路径不能被当作合法文件传给 run_*"
     print("✓ kb-add / kb-update 参数解析与 dispatch")
 
 

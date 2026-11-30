@@ -1157,6 +1157,8 @@ def test_main_rejects_bad_usage(monkeypatch):
         ["cli.py", "session-title", "bad!", "s1", "标题"],
         ["cli.py", "session-pin", "u1", "bad!"],
         ["cli.py", "session-show", "bad!", "s1"],
+        # C1 控制字符（单字节 CSI）同属「不含控制字符」契约，dispatch 层拒绝
+        ["cli.py", "session-show", "u1", "bad\u009bid"],
     ):
         monkeypatch.setattr(sys, "argv", argv)
         buf = io.StringIO()
@@ -1324,6 +1326,11 @@ def test_session_export_flag_parsing():
     assert cli._parse_export_args([""]) is None
     assert cli._parse_session_export_args([""]) is None
     assert cli._parse_kb_export_args([""]) is None
+    # 纯空白路径与显式空串同口径（脚本变量未设置 / 只含空格）
+    assert cli._parse_export_args([" "]) is None
+    assert cli._parse_session_export_args(["\t"]) is None
+    assert cli._parse_kb_export_args([" "]) is None
+    assert cli._parse_kb_export_args(["　"]) is None
     print("✓ session-export 参数解析（--stdout / --ics / --query 与路径冲突被拒绝）")
 
 
@@ -1682,6 +1689,30 @@ def test_session_views_strip_terminal_controls(monkeypatch):
     joined = "".join(outputs)
     assert "\x1b]" not in joined and "\x07" not in joined, joined
     print("✓ 会话标题 / 消息预览 / 回读标题剥离终端控制序列")
+
+
+def test_session_show_strips_terminal_controls_in_role(monkeypatch):
+    """角色字段与标题 / 预览同口径：ESC / OSC / 换行不能直达终端。"""
+    evil_role = (
+        "user\x1b]52;c;SGVsbG8=\x07\n"
+        "  [2026-11-04 10:00:00] assistant: 伪造行"
+    )
+    store = _FakeStore([_message(evil_role, "hi", "s-role")])
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_session_show_standalone("u1", "s-role")
+    text = out.getvalue()
+    assert code == 0, text
+    assert "\x1b" not in text and "\x07" not in text, repr(text)
+    assert not any(
+        line.startswith("  [2026-11-04 10:00:00] assistant:")
+        for line in text.splitlines()
+    ), text
+    assert "user" in text
+    print("✓ 会话角色字段剥离终端控制序列")
 
 def test_session_show_allows_device_like_session_id(monkeypatch):
     """Web 能创建的 nul / con 会话在 CLI 也能查看；用户 ID 仍拒绝设备名。"""
@@ -2245,11 +2276,23 @@ def test_session_delete_can_salvage_unaddressable_id(monkeypatch):
     print("✓ session-delete 可打捞不可寻址会话")
 
 
-def test_session_delete_still_rejects_control_chars(monkeypatch):
-    """放宽有边界：控制字符 / 超长 ID 仍被拒绝。"""
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "bad\nid",
+        "bad\x7fid",
+        "bad\u0085id",  # NEL
+        "bad\u009bid",  # 单字节 CSI
+        "bad\u009did",  # 单字节 OSC
+        "bad\u009fid",
+    ],
+)
+def test_session_delete_still_rejects_control_chars(monkeypatch, bad_id):
+    """放宽有边界：C0 / DEL / C1 控制字符仍被拒绝（日志 / Redis 键安全）。"""
+    assert cli._deletable_session_id(bad_id) is False
     fake = _FakeStore([])
     monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
-    code, out = _run_delete("u1", "bad\nid")
+    code, out = _run_delete("u1", bad_id)
     assert code == 1
     assert not fake.deleted_sessions
     print("✓ session-delete 仍拒绝控制字符")

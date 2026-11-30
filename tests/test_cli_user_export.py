@@ -232,6 +232,9 @@ def test_user_export_dispatch(monkeypatch):
         ["cli.py", "user-export", "u1", "--x"],
         # 显式空目录（脚本变量未设置）不能静默回退到默认 exports/
         ["cli.py", "user-export", "u1", ""],
+        # 纯空白目录与空串同口径（变量只含空格 / 制表符）
+        ["cli.py", "user-export", "u1", " "],
+        ["cli.py", "user-export", "u1", "\t"],
     ):
         monkeypatch.setattr(sys, "argv", argv)
         buf = io.StringIO()

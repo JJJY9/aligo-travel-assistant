@@ -445,6 +445,39 @@ def test_export_reports_unassigned_messages(monkeypatch):
     print("✓ sessions-export 提示无会话归属消息（stdout 保持纯净）")
 
 
+def test_export_message_strips_controls_from_target(monkeypatch):
+    """成功消息回显的目标路径也要剥终端控制序列（OSC 52 / 伪造链接）。"""
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *a, **k: _store())
+    monkeypatch.setattr(cli, "_write_export_target", lambda path, force, write: 0)
+    target = "aligo_\x1b]52;c;SGVsbG8=\x07_export.md"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_sessions_export_standalone("u-export", target)
+    text = out.getvalue()
+    assert code == 0, text
+    assert "\x1b" not in text and "\x07" not in text, repr(text)
+    assert "已导出" in text and "export.md" in text
+    print("✓ 导出成功消息剥离目标路径控制序列")
+
+
+def test_export_existing_message_strips_display_format_controls(monkeypatch):
+    """「文件已存在」消息同样剥格式符（U+202E 本机可落盘复现）。"""
+    import tempfile
+
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *a, **k: _store())
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "exists‮.md"
+        target.write_text("x", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.run_sessions_export_standalone("u-export", str(target))
+    text = out.getvalue()
+    assert code == 1, text
+    assert "‮" not in text, repr(text)
+    assert "文件已存在" in text
+    print("✓ 文件已存在消息剥离格式符")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -469,6 +502,8 @@ if __name__ == "__main__":
         test_export_without_sessions_hints_unassigned,
         test_export_writes_lf_newlines,
         test_export_cleans_orphan_temp_from_previous_crash,
+        test_export_message_strips_controls_from_target,
+        test_export_existing_message_strips_display_format_controls,
     ):
         mp = pytest.MonkeyPatch()
         try:

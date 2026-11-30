@@ -331,6 +331,24 @@ def test_pref_delete_text_and_json(monkeypatch):
     print("✓ pref-delete 文本 / JSON / 未设置")
 
 
+def test_pref_delete_echo_strips_display_format_controls(monkeypatch):
+    """删除回显的偏好类型必须与 pref-set 同口径剥格式符（RLO / 零宽）。"""
+    evil = "hotel‮brands"
+    store = _WriteStore({evil: "汉庭"})
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_preference_delete_standalone("u1", evil)
+    text = out.getvalue()
+    assert code == 0
+    assert "‮" not in text, repr(text)
+    assert "已删除偏好 hotelbrands" in text, text
+    assert store.deleted == [evil]
+    print("✓ pref-delete 回显剥离显示格式符")
+
+
 def test_pref_delete_allows_legacy_container(monkeypatch):
     """pref-delete 允许删除保留类型 preferences（清历史脏数据）；pref-set 仍拒绝。"""
     store = _WriteStore({"preferences": {"nested": "旧格式"}})
@@ -1026,6 +1044,7 @@ if __name__ == "__main__":
         test_pref_set_json_value_depth_guard,
         test_preferences_json_filters_blank_list_items,
         test_pref_delete_text_and_json,
+        test_pref_delete_echo_strips_display_format_controls,
         test_pref_delete_allows_legacy_container,
         test_pref_set_preserves_text_value_whitespace,
         test_pref_delete_cleans_shadow_keys,

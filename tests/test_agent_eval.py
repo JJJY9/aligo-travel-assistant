@@ -320,6 +320,65 @@ def test_run_agent_eval_with_fake_intention():
     print("✓ eval-agent 未达标退出 1")
 
 
+def test_eval_agent_failures_total_disclosed(monkeypatch):
+    """--json 的 failures 列表截到 20 条时必须给出 failures_total。"""
+
+    import utils.agent_eval as agent_eval_mod
+    import utils.eval_cases as eval_cases_mod
+
+    monkeypatch.setattr(
+        eval_cases_mod,
+        "build_cases",
+        lambda count, seed: [object() for _ in range(count)],
+    )
+
+    async def fake_collect(cases, agent, **kwargs):
+        return list(cases)
+
+    monkeypatch.setattr(agent_eval_mod, "collect_intent_predictions", fake_collect)
+    summary = {
+        "total": 25,
+        "pass_at_1": 0.0,
+        "by_category": {"未知": {"total": 25, "passed": 0}},
+        "failures": [
+            {"id": f"case-{i}", "category": "未知", "reasons": ["r"]}
+            for i in range(25)
+        ],
+    }
+    monkeypatch.setattr(
+        agent_eval_mod, "evaluate_intent_predictions", lambda *a, **k: summary
+    )
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli.run_agent_eval_standalone(
+            count=25,
+            seed=7,
+            min_pass=1.0,
+            as_json=True,
+            intention_factory=_KeywordIntention,
+        )
+    assert code == 1
+    payload = json.loads(output.getvalue())
+    assert len(payload["failures"]) == 20
+    assert payload["failures_total"] == 25
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli.run_agent_eval_standalone(
+            count=25,
+            seed=7,
+            min_pass=1.0,
+            as_json=False,
+            intention_factory=_KeywordIntention,
+        )
+    assert code == 1
+    text = output.getvalue()
+    assert "共 25 条" in text, text
+    assert sum(1 for line in text.splitlines() if "case-" in line) == 5
+    print("✓ eval-agent 截断失败列表明示总数")
+
+
 def test_eval_agent_dispatch(monkeypatch):
     calls: dict = {}
     monkeypatch.setattr(
@@ -376,6 +435,11 @@ if __name__ == "__main__":
     test_default_min_pass_is_report_only_notice()
     test_parse_eval_agent_args()
     test_run_agent_eval_with_fake_intention()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_eval_agent_failures_total_disclosed(mp)
+    finally:
+        mp.undo()
     mp = pytest.MonkeyPatch()
     try:
         test_eval_agent_dispatch(mp)

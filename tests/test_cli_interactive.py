@@ -95,6 +95,7 @@ def test_eof_at_main_prompt_breaks_loop(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
@@ -164,7 +165,7 @@ def test_history_table_strips_terminal_controls():
             get_trip_history=lambda n: [trip],
         ),
     )
-    agent.show_history()
+    asyncio.run(agent.show_history())
     text = buffer.getvalue()
     assert "上海" in text
     assert "\x1b]" not in text, "OSC 序列必须被剥离"
@@ -191,13 +192,15 @@ def test_pending_cancel_cleared_when_loop_ends_by_eof(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
         agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
 
-    def fake_history():
-        # 同步命令不让出事件循环：取消只挂在主任务上，随后 stdin 直接 EOF
+    async def fake_history():
+        # 命令体不含 await（不让出事件循环）：取消只挂在主任务上，随后
+        # stdin 直接 EOF
         signal_module.raise_signal(signal_module.SIGINT)
 
     monkeypatch.setattr(agent, "initialize_system", fake_init)
@@ -420,9 +423,9 @@ def test_read_commands_reload_snapshot():
     agent.memory_manager = _Manager()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
-    agent.show_preferences()
-    agent.show_history()
-    agent.show_status()
+    asyncio.run(agent.show_preferences())
+    asyncio.run(agent.show_history())
+    asyncio.run(agent.show_status())
     assert reloaded["n"] == 3, "三个读命令都应先重载长期记忆"
     print("✓ preferences / history / status 刷新长期记忆快照")
 
@@ -830,12 +833,13 @@ def test_pending_cancel_does_not_kill_next_command(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
         agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
 
-    def fake_history():
+    async def fake_history():
         signal_module.raise_signal(signal_module.SIGINT)
 
     calls = {"health": 0}
@@ -862,15 +866,15 @@ def test_double_ctrl_c_forces_exit(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
         agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
 
-    def fake_history():
+    async def fake_history():
         signal_module.raise_signal(signal_module.SIGINT)
         signal_module.raise_signal(signal_module.SIGINT)
-
     monkeypatch.setattr(agent, "initialize_system", fake_init)
     monkeypatch.setattr(agent, "print_banner", lambda: None)
     monkeypatch.setattr(agent, "show_history", fake_history)
@@ -1109,6 +1113,7 @@ def _sigint_cli(monkeypatch, ask, process):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
@@ -1261,6 +1266,7 @@ def test_sigint_at_user_id_prompt_exits_cleanly(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
     monkeypatch.setattr(cli.Prompt, "ask", fake_ask)
     with pytest.raises(SystemExit) as excinfo:
         asyncio.run(agent.run())
@@ -1277,6 +1283,7 @@ def test_sigint_during_initialization_does_not_poison_first_command(monkeypatch)
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
     monkeypatch.setattr(agent, "print_banner", lambda: None)
 
     async def fake_init():
@@ -1333,6 +1340,7 @@ def test_prompt_oserror_exits_instead_of_hot_loop(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
@@ -1387,7 +1395,7 @@ def test_history_prefers_recent_by_date_and_renders_null_fields():
         reload_long_term=lambda: None,
         long_term=types.SimpleNamespace(get_recent_trips_by_date=by_date),
     )
-    agent.show_history()
+    asyncio.run(agent.show_history())
     text = buffer.getvalue()
     assert calls == [10], "优先按出发日期取最近窗口"
     assert "None" not in text, "NULL 字段按占位符展示"
@@ -1649,8 +1657,8 @@ def test_read_commands_stop_on_quarantine():
 
     agent, buffer = _capture_console()
     agent.memory_manager = _Memory()
-    agent.show_history()
-    agent.show_preferences()
+    asyncio.run(agent.show_history())
+    asyncio.run(agent.show_preferences())
     output = buffer.getvalue()
     assert "记忆文件损坏" in output, output
     assert "暂无历史行程" not in output, "隔离不能被显示成没有数据"
@@ -1678,13 +1686,14 @@ def test_prompt_ctrl_c_after_sync_command_does_not_force_exit(monkeypatch):
     agent = cli.AligoCLI()
     buffer = io.StringIO()
     agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
 
     async def fake_init():
         agent.user_id = "u1"
         agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
 
-    def fake_history():
-        # 同步命令不让出事件循环：取消只挂在主任务上
+    async def fake_history():
+        # 命令体不含 await（不让出事件循环）：取消只挂在主任务上
         signal_module.raise_signal(signal_module.SIGINT)
 
     answers = iter(["history", "PROMPT_CTRL_C", "exit"])
@@ -1807,6 +1816,170 @@ def test_health_and_doctor_failures_set_pipeline_exit(monkeypatch):
     asyncio.run(agent.run_doctor())
     assert agent._command_failed is True, "doctor 失败必须反映到管道退出码"
     print("✓ REPL health / doctor 失败进入管道退出码")
+
+
+def test_prompt_validation_message_routes_to_stderr_when_stdout_redirected(monkeypatch):
+    """stdin 是终端、stdout 被重定向时：用户 ID 校验错误必须写到 stderr。
+
+    `python cli.py > session.log` 场景里，错误只进日志等于终端静默重试。
+    """
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    class _FakeTty(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(sys, "stdin", _FakeTty(""))
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    answers = iter(["bad id!", "alice"])
+    monkeypatch.setattr(
+        cli.Prompt, "ask", staticmethod(lambda *args, **kwargs: next(answers))
+    )
+    agent = cli.AligoCLI()
+    assert agent._prompt_user_id() == "alice"
+    assert "用户 ID 只能包含" in stderr.getvalue()
+    assert "用户 ID 只能包含" not in stdout.getvalue()
+    print("✓ 重定向时用户 ID 校验错误走 stderr")
+
+
+def test_pipeline_invalid_first_line_error_routes_to_stderr(monkeypatch):
+    """管道首行非法用户 ID 的报错不能混进 stdout 数据通道。"""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("bad id!\nstatus\n"))
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    agent = cli.AligoCLI()
+    with pytest.raises(SystemExit) as exc:
+        agent._prompt_user_id()
+    assert exc.value.code == 1
+    assert "当前输入不是终端" in stderr.getvalue()
+    assert "当前输入不是终端" not in stdout.getvalue()
+    print("✓ 管道首行非法时错误走 stderr")
+
+
+def test_repl_prompt_messages_route_to_stderr_when_stdout_redirected(monkeypatch):
+    """REPL 的 Ctrl-C / EOF 提示与提示符同去向：stdout 重定向时写 stderr。"""
+    import types
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    agent = cli.AligoCLI()
+
+    async def fake_init():
+        agent.user_id = "u1"
+        agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
+
+    calls = {"n": 0}
+
+    def fake_ask(prompt, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise KeyboardInterrupt
+        raise EOFError
+
+    monkeypatch.setattr(agent, "initialize_system", fake_init)
+    monkeypatch.setattr(agent, "print_banner", lambda: None)
+    monkeypatch.setattr(cli.Prompt, "ask", staticmethod(fake_ask))
+    asyncio.run(agent.run())
+    text = stderr.getvalue()
+    assert "使用 'exit' 退出" in text
+    assert "未检测到输入，已退出" in text
+    out = stdout.getvalue()
+    assert "使用 'exit' 退出" not in out
+    assert "未检测到输入，已退出" not in out
+    print("✓ REPL 提示消息在重定向时走 stderr")
+
+
+def test_read_commands_read_long_term_off_loop_thread():
+    """status / history / preferences 的存储读取不能在事件循环线程执行。
+
+    PostgreSQL 后端是同步网络往返：慢库 / 半开连接时在事件循环线程上
+    读取会让 Ctrl-C 长时间失效（与对话路径 to_thread 同口径）。
+    """
+    import threading
+
+    main_thread = threading.current_thread()
+    seen: dict[str, object] = {}
+
+    class _LongTerm:
+        def get_recent_trips_by_date(self, limit):
+            seen["history"] = threading.current_thread()
+            return []
+
+        def get_preference(self):
+            seen["prefs"] = threading.current_thread()
+            return {}
+
+    class _ShortTerm:
+        def get_recent_context(self, n_turns=5):
+            seen["short"] = threading.current_thread()
+            return []
+
+    class _Manager:
+        def __init__(self):
+            self.long_term = _LongTerm()
+            self.short_term = _ShortTerm()
+
+        def reload_long_term(self):
+            seen["reload"] = threading.current_thread()
+
+        def get_full_context(self):
+            seen["status"] = threading.current_thread()
+            return {
+                "short_term": {"statistics": {"total_messages": 0}},
+                "long_term": {"statistics": {"total_trips": 0}},
+            }
+
+    agent = cli.AligoCLI()
+    agent.memory_manager = _Manager()
+    agent.console = Console(file=io.StringIO(), force_terminal=False, width=100)
+    asyncio.run(agent.show_status())
+    asyncio.run(agent.show_history())
+    asyncio.run(agent.show_preferences())
+    for key in ("status", "short", "history", "prefs"):
+        assert seen[key] is not main_thread, f"{key} 的存储读取不应在事件循环线程"
+    print("✓ 读命令的长期记忆读取走线程池")
+
+
+def test_read_command_cancellable_during_slow_store():
+    """慢存储读取期间取消能送达（不再等查询返回才响应 Ctrl-C）。"""
+    import threading
+
+    release = threading.Event()
+    started = threading.Event()
+
+    class _Manager:
+        def reload_long_term(self):
+            pass
+
+        def get_full_context(self):
+            started.set()
+            release.wait(timeout=10)
+            return {
+                "short_term": {"statistics": {"total_messages": 0}},
+                "long_term": {"statistics": {"total_trips": 0}},
+            }
+
+    agent = cli.AligoCLI()
+    agent.memory_manager = _Manager()
+    agent.console = Console(file=io.StringIO(), force_terminal=False, width=100)
+
+    async def scenario():
+        task = asyncio.create_task(agent.show_status())
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    print("✓ 读命令阻塞期间取消可送达")
 
 
 if __name__ == "__main__":
@@ -1950,10 +2123,15 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_sanitized_console_strips_controls_from_print()
+    test_read_commands_read_long_term_off_loop_thread()
+    test_read_command_cancellable_during_slow_store()
     for _case in (
         test_console_adaptive_when_columns_unset,
         test_prompt_ctrl_c_after_sync_command_does_not_force_exit,
         test_prompt_console_routes_to_stderr_when_captured,
+        test_prompt_validation_message_routes_to_stderr_when_stdout_redirected,
+        test_pipeline_invalid_first_line_error_routes_to_stderr,
+        test_repl_prompt_messages_route_to_stderr_when_stdout_redirected,
         test_read_commands_refuse_pg_fallback,
         test_pipeline_marks_export_failure,
         test_health_and_doctor_failures_set_pipeline_exit,
