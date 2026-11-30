@@ -4478,7 +4478,13 @@ def test_doctor_detail_redacts_paths_and_tokens():
     assert "venv" not in cleaned and "torch" not in cleaned
     assert "/usr/lib" not in cleaned
     assert "<路径>" in cleaned
-    print("✓ doctor 详情脱敏（路径 / 凭据 / 查询串）")
+    # 终端控制 / 双向格式符与 CLI doctor 表格同口径剥除；ZWJ 保留
+    dirty = detail + " \x1b]52;c;ZXZpbA==\x07‮"
+    cleaned_control = server_module._redact_doctor_detail(dirty)
+    assert "\x1b" not in cleaned_control
+    assert "‮" not in cleaned_control
+    assert "‍" in server_module._redact_doctor_detail("a‍b")
+    print("✓ doctor 详情脱敏（路径 / 凭据 / 查询串 / 控制符）")
 def test_side_effect_get_rejects_cross_site():
     """带副作用 GET（doctor / search / eval / weather）拒绝浏览器跨站请求。"""
     client = _client()
@@ -17115,7 +17121,7 @@ def test_doctor_rate_limited(monkeypatch):
     """未鉴权的自检接口接入知识库桶限流。"""
     from webapp import server as server_module
 
-    async def fake_run_doctor(include_network=False):
+    async def fake_run_doctor(include_network=False, executor=None):
         return []
 
     monkeypatch.setattr(server_module, "run_doctor", fake_run_doctor)
@@ -17128,6 +17134,90 @@ def test_doctor_rate_limited(monkeypatch):
     second = client.get("/api/doctor")
     assert int(second.headers["x-ratelimit-remaining"]) < int(remaining)
     print("✓ /api/doctor 接入限流桶")
+
+
+def test_doctor_network_flag_maps_to_include_network(monkeypatch):
+    """?network=true 必须映射到 include_network，并使用 doctor 专用线程池。"""
+    from webapp import server as server_module
+
+    calls: list[tuple[bool, bool]] = []
+
+    async def fake_run_doctor(include_network=False, executor=None):
+        calls.append((include_network, executor is not None))
+        return []
+
+    monkeypatch.setattr(server_module, "run_doctor", fake_run_doctor)
+    client = _client()
+    assert client.get("/api/doctor").status_code == 200
+    assert client.get("/api/doctor?network=true").status_code == 200
+    assert [item[0] for item in calls] == [False, True]
+    assert all(item[1] for item in calls), "自检应使用专用执行器"
+    print("✓ /api/doctor network 参数映射与专用执行器")
+
+
+def _skills_status_fixture(monkeypatch, tmp_path):
+    from webapp import server as server_module
+
+    root = tmp_path / "skills"
+    script_dir = root / "good" / "script"
+    script_dir.mkdir(parents=True)
+    agent = script_dir / "agent.py"
+    agent.write_text("x", encoding="utf-8")
+    (root / "good" / "SKILL.md").write_text(
+        "---\nname: good\n---\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(server_module, "resolve_skills_root", lambda: root)
+    server_module._skills_status_cache.clear()
+    return server_module, agent
+
+
+def test_skills_status_ttl_cache_and_signature(monkeypatch, tmp_path):
+    """技能静态校验按目录指纹 60 秒 TTL 缓存，文件变化后立即重算。"""
+    server_module, agent = _skills_status_fixture(monkeypatch, tmp_path)
+    clock = {"t": 1_000_000.0}
+
+    class _Clock:
+        @staticmethod
+        def monotonic():
+            return clock["t"]
+
+    monkeypatch.setattr(server_module, "time", _Clock)
+    calls = {"n": 0}
+
+    def fake_count(scripts):
+        calls["n"] += 1
+        return 1
+
+    monkeypatch.setattr(server_module, "skill_loadable_count", fake_count)
+    assert server_module._skills_status() == (True, 1, True, 1)
+    assert server_module._skills_status() == (True, 1, True, 1)
+    assert calls["n"] == 1, "TTL 内必须命中缓存"
+    agent.write_text("y" * 10, encoding="utf-8")
+    server_module._skills_status()
+    assert calls["n"] == 2, "文件大小 / mtime 变化后指纹失效、重新校验"
+    clock["t"] += server_module._SKILLS_STATUS_TTL_SEC + 1
+    server_module._skills_status()
+    assert calls["n"] == 3, "TTL 过期后重新校验"
+    server_module._skills_status_cache.clear()
+    print("✓ 技能校验 TTL 缓存与指纹失效")
+
+
+def test_skills_status_fallback_on_validation_error(monkeypatch, tmp_path, caplog):
+    """静态校验抛异常时 health 不能 500：按旧口径计为可调度并告警。"""
+    import logging
+
+    server_module, _agent = _skills_status_fixture(monkeypatch, tmp_path)
+
+    def boom(scripts):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server_module, "skill_loadable_count", boom)
+    with caplog.at_level(logging.WARNING):
+        result = server_module._skills_status()
+    assert result == (True, 1, True, 1)
+    assert any("技能静态校验失败" in record.message for record in caplog.records)
+    server_module._skills_status_cache.clear()
+    print("✓ 技能校验异常时健康检查兜底")
 
 
 def test_session_build_slots_bound_concurrent_connections(monkeypatch):

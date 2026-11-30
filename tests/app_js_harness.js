@@ -2038,6 +2038,7 @@ async function scenarioHealthRefresh(source) {
   });
   await tick();
   results.degraded_text = run("els.healthText.textContent");
+  results.degraded_title = run("els.health.title");
   run("__winHandlers.online();");
   const online = await waitRequest(env);
   online.resolve({
@@ -2050,6 +2051,20 @@ async function scenarioHealthRefresh(source) {
   await tick();
   results.online_text = run("els.healthText.textContent");
   results.status = run("state.health && state.health.status");
+  // 技能不可用（熔断器正常）导致的 degraded：title 要说明真实原因，
+  // 不能一律写「熔断器 closed」
+  run("__winHandlers.online();");
+  const skillsDown = await waitRequest(env);
+  skillsDown.resolve({
+    status: "degraded",
+    circuit_breaker: "closed",
+    model: "m",
+    version: "1",
+    skills: { count: 12, loadable: 0, ok: false },
+  });
+  await tick();
+  results.skills_degraded_text = run("els.healthText.textContent");
+  results.skills_degraded_title = run("els.health.title");
   return results;
 }
 
@@ -7726,12 +7741,25 @@ async function scenarioKnowledgeRefreshRace(source) {
   const chipAfterDim = run(
     "els.knowledgeChip.children.length ? els.knowledgeChip.children[els.knowledgeChip.children.length - 1].textContent : ''"
   );
+  // 集合维度读不到（describe_collection 失败 / 旧客户端）：同样标注未校验
+  run(`
+    __dim2 = [];
+    getJSON = (url) => new Promise((resolve) => { __dim2.push(resolve); });
+  `);
+  const dim2 = run("refreshKnowledge()");
+  await tick();
+  run("__dim2[0]({ available: true, documents: 6, dimension_unreadable: true });");
+  await dim2;
+  const chipAfterUnreadable = run(
+    "els.knowledgeChip.children.length ? els.knowledgeChip.children[els.knowledgeChip.children.length - 1].textContent : ''"
+  );
   return {
     chip_text: chipText,
     chip_count: chipCount,
     chip_after_busy: chipAfterBusy,
     chip_count_after_busy: chipCountAfterBusy,
     chip_after_dim: chipAfterDim,
+    chip_after_unreadable: chipAfterUnreadable,
     category_texts: categoryTexts,
   };
 }

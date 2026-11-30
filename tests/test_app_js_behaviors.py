@@ -1662,8 +1662,13 @@ def test_health_refreshes_on_visibility_and_online():
     assert data["hidden_requested"] == 0, "不可见时不应请求"
     assert data["url"] == "/api/health", data
     assert data["degraded_text"] == "降级", data
+    assert "熔断器 open" in data["degraded_title"], data
     assert data["online_text"] == "在线", data
     assert data["status"] == "ok", data
+    # 技能不可用导致的降级：说明真实原因，不能写成「熔断器 closed」
+    assert data["skills_degraded_text"] == "降级", data
+    assert "技能不可用" in data["skills_degraded_title"], data
+    assert "熔断器 closed" not in data["skills_degraded_title"], data
     print("✓ 健康状态在可见 / 上线时刷新")
 
 
@@ -2335,6 +2340,7 @@ def test_knowledge_refresh_race_and_busy_chip():
     assert results["chip_after_busy"] == "知识库 · 142 片段", results
     assert results["chip_count_after_busy"] == 1, "正在写入不应新增错误 chip"
     assert results["chip_after_dim"] == "知识库 · 5 片段（维度未校验）", results
+    assert results["chip_after_unreadable"] == "知识库 · 6 片段（维度未校验）", results
     assert results["category_texts"][-1] == "A（2）", results["category_texts"]
     print("✓ 知识库 chip / 分类刷新竞态守卫")
 

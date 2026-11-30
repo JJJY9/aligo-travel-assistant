@@ -149,6 +149,42 @@ def knowledge_init_command() -> str:
     return "aligo kb-init --documents <文档目录>"
 
 
+def cli_command_prefix() -> str:
+    """当前安装形态下调用 CLI 的命令前缀。
+
+    源码 checkout 用 ``python cli.py``；wheel 安装后源码入口不存在，
+    用法提示与排障指引必须指向 ``aligo`` 入口（README 以 ``aligo`` 为
+    安装后的入口）。解析失败时按 wheel 形态回退。
+    """
+    try:
+        from utils.paths import is_source_checkout
+
+        if is_source_checkout():
+            return "python cli.py"
+    except Exception:  # noqa: BLE001 - 旧版本无 utils.paths
+        pass
+    return "aligo"
+
+
+def dependency_install_command(force: bool = False) -> str:
+    """当前安装形态下（重新）安装依赖的命令提示。
+
+    源码 checkout 指向仓库的 requirements.txt；wheel 安装没有随包分发
+    requirements.txt，指向从 PyPI 重装发行包（``--force-reinstall`` 才能
+    真正修复已安装但损坏的依赖）。解析失败时按 wheel 形态回退。
+    """
+    try:
+        from utils.paths import is_source_checkout
+
+        if is_source_checkout():
+            if force:
+                return "pip install --force-reinstall -r requirements.txt"
+            return "pip install -r requirements.txt"
+    except Exception:  # noqa: BLE001 - 旧版本无 utils.paths
+        pass
+    return "pip install --force-reinstall aligo-travel-assistant"
+
+
 def skill_scripts(root: Path | None = None) -> dict[str, Path]:
     """返回技能名 → ``script/agent.py`` 路径（目录不存在或没有技能时为空）。"""
     base = root if root is not None else resolve_skills_root()

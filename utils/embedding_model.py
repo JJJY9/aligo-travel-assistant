@@ -74,13 +74,74 @@ def peek_embedding_dim() -> int | None:
     return embedding_dimension(models[0])
 
 
+def _positive_int(value: object) -> int | None:
+    """正整数才算维度（bool 是 int 子类，不能当维度）。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    return None
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _modules_output_dimension(root: Path) -> int | None:
+    """按 modules.json 的模块链推断输出维度（Dense 投影层优先）。
+
+    SentenceTransformer.get_embedding_dimension() 反向遍历模块，取第一个
+    可给出维度的模块：带 ``2_Dense``（维度投影 / 降维）的模型真实输出
+    ``out_features``，只看 Pooling 的原始维度会把这类模型误判成不一致。
+    """
+    try:
+        modules = json.loads((root / "modules.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(modules, list):
+        return None
+    for module in reversed(modules):
+        if not isinstance(module, dict):
+            continue
+        relative = module.get("path")
+        # "" 是模型根容器（SentenceTransformer 本体），没有自己的 config
+        if not isinstance(relative, str) or not relative.strip():
+            continue
+        config = _read_json_object(root / relative / "config.json")
+        if config is None:
+            continue
+        out_features = _positive_int(config.get("out_features"))
+        if out_features is not None:
+            return out_features
+    return None
+
+
+def _pooling_dimension(root: Path) -> int | None:
+    """Pooling 配置里的维度（兼容旧键与新键）。"""
+    config = _read_json_object(root / "1_Pooling" / "config.json")
+    if config is None:
+        return None
+    for key in ("embedding_dimension", "word_embedding_dimension"):
+        dimension = _positive_int(config.get(key))
+        if dimension is not None:
+            return dimension
+    return None
+
+
 def configured_model_dimension(model_path: str | Path) -> int | None:
     """从本地模型目录配置读取输出维度（不加载模型 / 不 import torch）。
 
-    sentence-transformers 导出的模型目录在 ``1_Pooling/config.json`` 记录
-    ``word_embedding_dimension``（BGE 等常用模型都有）：换嵌入模型但未
-    重建知识库时，doctor 在未加载模型的进程里也能发现维度不一致。
-    HuggingFace 模型 ID（未下载到本地）或目录缺配置时返回 None。
+    按 SentenceTransformer 的真实语义推断：先看 ``modules.json`` 模块链
+    （``2_Dense`` 等投影层以 ``out_features`` 决定最终输出维度），再回退
+    ``1_Pooling/config.json`` 的池化维度（兼容旧键 ``word_embedding_dimension``
+    与 6.x 新键 ``embedding_dimension``）；``config_sentence_transformers.json``
+    配置了 ``truncate_dim`` 时取较小值。换嵌入模型但未重建知识库时，
+    doctor 在未加载模型的进程里也能发现维度不一致。HuggingFace 模型 ID
+    （未下载到本地）或目录缺配置时返回 None。
     """
     try:
         root = Path(model_path).expanduser()
@@ -88,15 +149,17 @@ def configured_model_dimension(model_path: str | Path) -> int | None:
         return None
     if not root.is_dir():
         return None
-    path = root / "1_Pooling" / "config.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    dimension = _modules_output_dimension(root)
+    if dimension is None:
+        dimension = _pooling_dimension(root)
+    if dimension is None:
         return None
-    dimension = data.get("word_embedding_dimension") if isinstance(data, dict) else None
-    if isinstance(dimension, int) and dimension > 0:
-        return dimension
-    return None
+    truncate = _read_json_object(root / "config_sentence_transformers.json")
+    if truncate is not None:
+        truncate_dim = _positive_int(truncate.get("truncate_dim"))
+        if truncate_dim is not None:
+            dimension = min(dimension, truncate_dim)
+    return dimension
 
 
 def _strip_data_prefix(candidate: Path) -> Path | None:

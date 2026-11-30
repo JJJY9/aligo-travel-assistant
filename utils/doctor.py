@@ -24,10 +24,13 @@ import ast
 import importlib
 import importlib.util
 import json
+import logging
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 STATUS_OK = "ok"
 STATUS_WARN = "warn"
@@ -36,6 +39,21 @@ STATUS_SKIP = "skip"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "bge-small-zh-v1.5"
+
+
+def _default_local_model_name() -> str:
+    """默认本地模型路径（与 RAG 技能 / 知识库状态同一来源）。"""
+    try:
+        from utils.embedding_model import DEFAULT_LOCAL_MODEL
+
+        return DEFAULT_LOCAL_MODEL
+    except Exception:  # noqa: BLE001 - 旧版本无该常量时回退字面量
+        return "data/models/bge-small-zh-v1.5"
+
+
+def _default_hf_model_name() -> str:
+    """默认本地模型缺失时回退的 HuggingFace 模型 ID（与 RAG 技能同口径）。"""
+    return "BAAI/" + _default_local_model_name().replace("\\", "/").rsplit("/", 1)[-1]
 
 
 @dataclass
@@ -53,6 +71,21 @@ def check_python() -> CheckResult:
     if sys.version_info >= (3, 10):
         return CheckResult("Python 版本", STATUS_OK, version)
     return CheckResult("Python 版本", STATUS_FAIL, f"{version}（需要 >= 3.10）")
+
+
+def _dependency_install_command(force: bool = False) -> str:
+    """依赖修复命令：源码 checkout 与 wheel 安装给出各自可执行的形式。
+
+    wheel 安装不随包分发 requirements.txt，提示它只会让用户照着报错。
+    """
+    try:
+        from utils.skill_paths import dependency_install_command
+
+        return dependency_install_command(force=force)
+    except Exception:  # noqa: BLE001 - 旧版本无该 helper 时沿用源码口径
+        if force:
+            return "pip install --force-reinstall -r requirements.txt"
+        return "pip install -r requirements.txt"
 
 
 def check_dependencies() -> list[CheckResult]:
@@ -85,7 +118,9 @@ def check_dependencies() -> list[CheckResult]:
         core_result = CheckResult(
             "核心依赖",
             STATUS_FAIL,
-            "无法导入: " + "、".join(broken_core) + "（pip install -r requirements.txt）",
+            "无法导入: "
+            + "、".join(broken_core)
+            + f"（{_dependency_install_command()}）",
         )
     else:
         core_result = CheckResult(
@@ -99,38 +134,57 @@ def check_dependencies() -> list[CheckResult]:
         rag_result = CheckResult(
             "RAG 依赖",
             STATUS_WARN,
-            "缺少: " + ", ".join(missing_rag) + "（知识库功能不可用；pip install -r requirements.txt）",
+            "缺少: "
+            + ", ".join(missing_rag)
+            + f"（知识库功能不可用；{_dependency_install_command()}）",
         )
     else:
-        # 包目录存在不代表可用：RAG 包的重型子依赖（torch / transformers /
-        # faiss）装坏时 import 会失败，而 find_spec 仍能找到它们。这里只做
-        # find_spec 级探测，不实际 import（torch 导入要数秒 / 数百 MB，且
-        # /api/doctor 在线程池里会被反复调用）。
+        # pymilvus / milvus-lite 本身导入只要不到 1 秒，实际 import 才能发现
+        # grpc / 原生库版本不匹配这类 find_spec 看不出的损坏；重型子依赖
+        # （torch / transformers / scikit-learn / scipy / faiss）仍只做
+        # find_spec 级探测，不实际 import（torch 导入要数秒 / 数百 MB，
+        # 且 /api/doctor 在线程池里会被反复调用）。
+        broken_rag: list[str] = []
+        for mod, pkg in rag.items():
+            if mod in ("pymilvus", "milvus_lite"):
+                try:
+                    importlib.import_module(mod)
+                except Exception as exc:  # noqa: BLE001 - 断依赖包同样算不可用
+                    broken_rag.append(f"{pkg}（{str(exc)[:60]}）")
         sub_deps = {
-            "sentence-transformers": ("torch", "transformers"),
+            # sentence-transformers 6.x 的硬依赖含 scikit-learn / scipy
+            # （import 链装载）。注意 find_spec 用模块名 sklearn，包名
+            # scikit-learn 即使已安装也找不到。
+            "sentence-transformers": (
+                "torch",
+                "transformers",
+                "sklearn",
+                "scipy",
+            ),
             "milvus-lite": ("numpy", "faiss"),
         }
-        broken_rag = [
+        broken_rag.extend(
             f"{pkg}（缺少 {missing}）"
             for pkg, deps in sub_deps.items()
             for missing in [
                 dep for dep in deps if importlib.util.find_spec(dep) is None
             ]
-        ]
+        )
         if broken_rag:
             rag_result = CheckResult(
                 "RAG 依赖",
                 STATUS_WARN,
                 "已找到但无法加载: "
                 + "、".join(broken_rag)
-                + "（RAG 功能不可用；pip install --force-reinstall -r requirements.txt）",
+                + f"（RAG 功能不可用；{_dependency_install_command(force=True)}）",
             )
         else:
             rag_result = CheckResult(
                 "RAG 依赖",
                 STATUS_OK,
                 "pymilvus / sentence-transformers / milvus-lite 已找到"
-                "（子依赖 torch / transformers / numpy / faiss 探测通过）",
+                "（子依赖 torch / transformers / scikit-learn / scipy / "
+                "numpy / faiss 探测通过）",
             )
 
     return [core_result, rag_result]
@@ -258,19 +312,28 @@ def _skill_md_problem(script_path: Path) -> str | None:
 
     SkillLoader.load_skills 会静默跳过缺文件 / frontmatter 无效的技能，
     意图提示里就看不到它们（模型无法按名调度）；doctor 只数 agent.py
-    会给出「技能目录 ok」的假象，这里按同一解析口径补上校验。
+    会给出「技能目录 ok」的假象，这里按同一解析口径补上校验。读取复用
+    ``read_skill_md_prefix`` 的有界前缀：frontmatter 超过 256KiB 未闭合
+    时 loader 会跳过，doctor 不能把它算作可调度（假绿）。
     """
     skill_md = script_path.parent.parent / "SKILL.md"
     if not skill_md.is_file():
         return "缺少 SKILL.md"
+    from utils.skill_loader import _frontmatter_bounds, read_skill_md_prefix
+
     try:
-        text = skill_md.read_text(encoding="utf-8-sig")
+        text, truncated = read_skill_md_prefix(str(skill_md))
     except (OSError, UnicodeDecodeError) as exc:
         return f"SKILL.md 无法读取（{str(exc)[:60]}）"
-    from utils.skill_loader import _frontmatter_bounds
 
     bounds = _frontmatter_bounds(text)
     if bounds is None:
+        if truncated and text.startswith("---"):
+            # 与 SkillLoader 同口径：前缀窗口内没有闭合围栏 → 跳过该技能
+            return (
+                "SKILL.md frontmatter 未在 256KiB 内闭合"
+                "（SkillLoader 会跳过该技能）"
+            )
         return "SKILL.md 缺少 frontmatter"
     yaml_text = text[bounds[0]:bounds[1]].strip()
     if not yaml_text:
@@ -288,15 +351,24 @@ def _skill_md_problem(script_path: Path) -> str | None:
 
 
 def _skill_md_name(script_path: Path) -> str:
-    """技能在意图提示中的名字：SKILL.md frontmatter name，缺失退回目录名。"""
+    """技能在意图提示中的名字：SKILL.md frontmatter name，缺失退回目录名。
+
+    读取与 SkillLoader 同一有界前缀口径：frontmatter 超窗未闭合时 loader
+    根本不登记该技能，重名 / 遮蔽诊断按目录名处理，不整文件读入内存。
+    """
     skill_dir = script_path.parent.parent
     fallback = skill_dir.name
     skill_md = skill_dir / "SKILL.md"
+    from utils.skill_loader import (
+        _frontmatter_bounds,
+        normalize_skill_name,
+        read_skill_md_prefix,
+    )
+
     try:
-        text = skill_md.read_text(encoding="utf-8-sig")
+        text, _truncated = read_skill_md_prefix(str(skill_md))
     except (OSError, UnicodeDecodeError):
         return fallback
-    from utils.skill_loader import _frontmatter_bounds, normalize_skill_name
 
     bounds = _frontmatter_bounds(text)
     if bounds is None:
@@ -318,23 +390,78 @@ def _skill_md_name(script_path: Path) -> str:
     return fallback
 
 
-def _agent_script_problem(script_path: Path) -> str | None:
-    """静态校验技能脚本：可编译且定义了运行期必需的 Agent 子类。
+_AGENT_BASE_NAMES = ("AgentBase", "SimplePromptSkill")
+_AST_READ_CAP = 262144
+_AST_MAX_DEPTH = 3
 
-    LazyAgentRegistry 会 exec_module 并要求模块内定义 AgentBase 子类；
-    doctor 只数 ``script/agent.py`` 会让语法错误、空文件、缺少子类的技能
-    通过自检，故障推迟到首次调度。这里只做 AST 解析（不执行、不导入重型
-    依赖），并解析 import 别名以识别 ``AgentBase`` / ``SimplePromptSkill``。
+
+def _is_type_checking(test: ast.expr) -> bool:
+    """``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:`` 分支判定。"""
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _module_level_items(
+    tree: ast.Module,
+) -> tuple[list[ast.ClassDef], list[ast.stmt]]:
+    """模块级（运行期会执行）的类定义与其它语句。
+
+    LazyAgentRegistry 只认模块命名空间里的类：函数内嵌套类、``if
+    TYPE_CHECKING`` 分支不会存在，不能算「可调度」；``if`` / ``try`` /
+    ``with`` 等复合语句的执行体会进入模块命名空间，需要递归收集。
     """
-    try:
-        source = script_path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
-        return f"agent.py 无法读取（{str(exc)[:60]}）"
-    try:
-        tree = ast.parse(source, filename=str(script_path))
-    except SyntaxError as exc:
-        return f"agent.py 语法错误（{exc.msg}，第 {exc.lineno} 行）"
-    # 本地名 -> 原始类名：兼容 ``from agentscope.agent import AgentBase as Base``
+    classes: list[ast.ClassDef] = []
+    statements: list[ast.stmt] = []
+
+    def _walk(body: list[ast.stmt]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.ClassDef):
+                classes.append(stmt)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # 函数体里的类不会出现在模块命名空间
+                continue
+            elif isinstance(stmt, ast.If):
+                if _is_type_checking(stmt.test):
+                    # if TYPE_CHECKING 分支运行期不执行；else 分支会执行
+                    _walk(stmt.orelse)
+                else:
+                    _walk(stmt.body)
+                    _walk(stmt.orelse)
+            elif isinstance(stmt, ast.Try):
+                _walk(stmt.body)
+                for handler in stmt.handlers:
+                    _walk(handler.body)
+                _walk(stmt.orelse)
+                _walk(stmt.finalbody)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                _walk(stmt.body)
+            else:
+                statements.append(stmt)
+
+    _walk(tree.body)
+    return classes, statements
+
+
+def _base_name(expr: ast.expr, aliases: dict[str, str]) -> str:
+    if isinstance(expr, ast.Name):
+        return aliases.get(expr.id, expr.id)
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return ""
+
+
+def _collect_aliases(
+    tree: ast.Module, statements: list[ast.stmt]
+) -> dict[str, str]:
+    """本地名 → 原始类名：import 别名 + 模块级赋值别名（迭代到稳定）。
+
+    兼容 ``from agentscope.agent import AgentBase as Base`` 与
+    ``Base = AgentBase`` / ``Sub = Base`` 这类模块级赋值：运行期两者都
+    是同一个类，静态判定必须同口径。
+    """
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -344,23 +471,117 @@ def _agent_script_problem(script_path: Path) -> str | None:
             for alias in node.names:
                 tail = alias.name.rsplit(".", 1)[-1]
                 aliases[alias.asname or tail] = tail
+    assignments: dict[str, str] = {}
+    for stmt in statements:
+        target = value = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, value = stmt.target, stmt.value
+        if isinstance(target, ast.Name) and isinstance(
+            value, (ast.Name, ast.Attribute)
+        ):
+            assignments[target.id] = _base_name(value, aliases)
+    for _ in range(5):
+        changed = False
+        for local, base in assignments.items():
+            resolved = aliases.get(base, base)
+            if aliases.get(local) != resolved:
+                aliases[local] = resolved
+                changed = True
+        if not changed:
+            break
+    return aliases
 
-    def _base_name(expr: ast.expr) -> str:
-        if isinstance(expr, ast.Name):
-            return aliases.get(expr.id, expr.id)
-        if isinstance(expr, ast.Attribute):
-            return expr.attr
-        return ""
 
-    classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
+def _module_agent_subclass(
+    tree: ast.Module,
+    script_path: Path,
+    *,
+    depth: int = 0,
+    visited: set[Path] | None = None,
+) -> bool:
+    """模块（含经同目录辅助模块间接）是否定义了 AgentBase 子类。
+
+    运行期 LazyAgentRegistry 用 ``issubclass`` 判定，接受任意间接继承
+    （如 agent.py ``from base import LocalBase``、base.py 再继承
+    AgentBase）。这里只解析同目录单段模块名的 AST，不 import / 不执行；
+    深度、读取大小与 visited 集合都有界，损坏 / 成环的模块按未解析处理。
+    """
+    if visited is None:
+        visited = set()
+    try:
+        key = script_path.resolve()
+    except OSError:
+        key = script_path
+    if key in visited or depth > _AST_MAX_DEPTH:
+        return False
+    visited.add(key)
+    classes, statements = _module_level_items(tree)
+    if not classes:
+        return False
+    aliases = _collect_aliases(tree, statements)
+    class_bases: dict[str, list[str]] = {}
+    for cls in classes:
+        bases = [_base_name(base, aliases) for base in cls.bases]
+        class_bases[cls.name] = bases
+        if any(name in _AGENT_BASE_NAMES for name in bases):
+            return True
+    # 本地名 → 同目录辅助模块（仅单段模块名，不跟随安装在 site-packages
+    # 的第三方模块）
+    imported_modules: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and "." not in node.module
+        ):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                imported_modules[alias.asname or alias.name] = node.module
+    for bases in class_bases.values():
+        for base in bases:
+            module = imported_modules.get(base)
+            if not module:
+                continue
+            sibling = script_path.parent / f"{module}.py"
+            try:
+                source = sibling.read_bytes()[:_AST_READ_CAP]
+                sibling_tree = ast.parse(source, filename=str(sibling))
+            except (OSError, SyntaxError, ValueError):
+                continue
+            if _module_agent_subclass(
+                sibling_tree, sibling, depth=depth + 1, visited=visited
+            ):
+                return True
+    return False
+
+
+def _agent_script_problem(script_path: Path) -> str | None:
+    """静态校验技能脚本：可编译且定义了运行期必需的 Agent 子类。
+
+    LazyAgentRegistry 会 exec_module 并要求模块命名空间里存在 AgentBase
+    子类（含经同目录辅助模块的间接继承）；doctor 只数 ``script/agent.py``
+    会让语法错误、空文件、缺少子类的技能通过自检，故障推迟到首次调度。
+    这里只做 AST 解析（不执行、不导入重型依赖）。
+    残余静态局限：``Base = make_base()`` 这类运行期工厂无法静态得知，
+    不判失败（避免修复引入新的假失败）。
+    """
+    try:
+        source = script_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"agent.py 无法读取（{str(exc)[:60]}）"
+    try:
+        tree = ast.parse(source, filename=str(script_path))
+    except SyntaxError as exc:
+        return f"agent.py 语法错误（{exc.msg}，第 {exc.lineno} 行）"
+    classes, _statements = _module_level_items(tree)
     if not classes:
         return "agent.py 未定义任何类（缺少 AgentBase 子类）"
-    for cls in classes:
-        if any(
-            _base_name(base) in ("AgentBase", "SimplePromptSkill")
-            for base in cls.bases
-        ):
-            return None
+    if _module_agent_subclass(tree, script_path):
+        return None
     return "agent.py 未找到 AgentBase / SimplePromptSkill 子类"
 
 
@@ -390,6 +611,19 @@ def check_skills() -> CheckResult:
     root = resolve_skills_root()
     scripts = skill_scripts(root)
     if scripts:
+        # PyYAML 等核心依赖缺失时 utils.skill_loader 无法导入：诊断命令
+        # 必须如实报告而不是以 traceback 退出（doctor/skills 是唯一可达的
+        # 诊断入口，Web 进程此时根本起不来）
+        try:
+            from utils.skill_loader import reserved_name_forms, skill_name_forms
+        except Exception as exc:  # noqa: BLE001 - 导入失败本身就是检查结果
+            return CheckResult(
+                "技能目录",
+                STATUS_FAIL,
+                "无法加载技能解析器"
+                f"（{type(exc).__name__}: {_redact_secret(str(exc))[:120]}）；"
+                f"请安装核心依赖：{_dependency_install_command()}",
+            )
         # 两类问题的后果不同：SKILL.md 缺失 / frontmatter 非法会让技能根本
         # 不被登记（意图提示里看不到）；agent.py 有问题时 SKILL.md 仍合
         # 法、技能照常被宣传，只是首次调度必然失败——不能套同一句“不会
@@ -409,35 +643,37 @@ def check_skills() -> CheckResult:
                 loadable += 1
         # frontmatter name 是 SkillLoader 的字典键：两个技能写同名时后
         # 加载者覆盖前者，其中一个永远不会出现在意图提示里，doctor 必须
-        # 报出来（目录名不同名也一样）
+        # 报出来（目录名不同名也一样）。分组按加载器实际宣传的最终名：
+        # frontmatter name 撞上其它目录名 / 旧标准名时 loader 会退回目录
+        # 名宣传，这类技能不应再触发「同名只剩一个」的假重名告警。
+        try:
+            all_dirs = sorted(
+                entry.name for entry in root.iterdir() if entry.is_dir()
+            )
+        except OSError:
+            all_dirs = sorted(scripts)
+        reserved = reserved_name_forms(all_dirs)
         name_owners: dict[str, list[str]] = {}
+        shadowed: list[str] = []
         for directory in sorted(scripts):
             skill_name = _skill_md_name(Path(scripts[directory]))
-            name_owners.setdefault(skill_name, []).append(directory)
+            advertised = skill_name
+            if skill_name != directory:
+                for form in skill_name_forms(skill_name):
+                    owner = reserved.get(form)
+                    if owner is not None and owner != directory:
+                        advertised = directory
+                        shadowed.append(
+                            f"{directory}（frontmatter name {skill_name} 被 "
+                            f"{owner} 遮蔽，按目录名宣传）"
+                        )
+                        break
+            name_owners.setdefault(advertised, []).append(directory)
         duplicates = {
             skill_name: dirs
             for skill_name, dirs in name_owners.items()
             if len(dirs) > 1
         }
-        # frontmatter name 与其它技能目录名 / 旧标准名同形（含大小写与
-        # 连字符变体）时，注册器会先解析到那个目录：清单宣传 A、执行 B。
-        # SkillLoader 已按目录名宣传并告警，这里要让 doctor 也能看到。
-        from utils.skill_loader import reserved_name_forms, skill_name_forms
-
-        reserved = reserved_name_forms(sorted(scripts))
-        shadowed: list[str] = []
-        for directory in sorted(scripts):
-            skill_name = _skill_md_name(Path(scripts[directory]))
-            if skill_name == directory:
-                continue
-            for form in skill_name_forms(skill_name):
-                owner = reserved.get(form)
-                if owner is not None and owner != directory:
-                    shadowed.append(
-                        f"{directory}（frontmatter name {skill_name} 被 "
-                        f"{owner} 遮蔽，按目录名宣传）"
-                    )
-                    break
         details: list[str] = []
         if md_problems:
             details.append(
@@ -689,6 +925,22 @@ def check_model_files(model_dir: Path | str | None = None) -> CheckResult:
     recommended = ["modules.json", "1_Pooling/config.json"]
 
     if not model_path.exists():
+        # 默认模型缺失时 RAGKnowledgeAgent 会回退同名 HuggingFace 模型
+        # （configured_embedding_problem 也显式豁免），断言「RAG 功能不可用」
+        # 与真实行为相反；只有显式配置的其它本地路径缺失才是硬失败
+        default_missing = False
+        if model_dir is None and (
+            not configured or configured == _default_local_model_name()
+        ):
+            default_missing = True
+        if default_missing:
+            return CheckResult(
+                "嵌入模型文件",
+                STATUS_WARN,
+                f"未下载: {model_path}（将回退同名 HuggingFace 模型 "
+                f"{_default_hf_model_name()}，首次使用需联网下载；"
+                "离线部署请按 README 下载到该目录）",
+            )
         return CheckResult(
             "嵌入模型文件",
             STATUS_WARN,
@@ -763,13 +1015,29 @@ def check_knowledge_base(db_path: Path | str | None = None) -> CheckResult:
                 f"未初始化：{knowledge_init_command()}",
             )
         if reason == "集合不存在":
-            return CheckResult("RAG 知识库", STATUS_WARN, "数据库存在，但缺少知识集合（请重新初始化）")
+            return CheckResult(
+                "RAG 知识库",
+                STATUS_WARN,
+                f"数据库存在，但缺少知识集合（请重新初始化）：{knowledge_init_command()}",
+            )
         return CheckResult("RAG 知识库", STATUS_WARN, f"无法读取知识库: {reason[:120]}")
 
     count = int(status.get("documents", 0))
     if count <= 0:
-        return CheckResult("RAG 知识库", STATUS_WARN, "知识集合为空（请运行初始化脚本）")
-    if status.get("dimension_mismatch"):
+        return CheckResult(
+            "RAG 知识库",
+            STATUS_WARN,
+            "知识集合为空（请运行初始化脚本写入内置知识）："
+            f"{knowledge_init_command()}",
+        )
+    if "dimension_mismatch" in status:
+        # 该键「存在」本身就是已校验信号：knowledge_stats 只在进程内已加载
+        # 嵌入模型与集合维度都已知时写入（False 也写）。键存在且为 False
+        # 时直接判 ok，不能再走下面的目录推断——否则暖进程已用实际模型
+        # 校验一致，doctor 仍报「尚未下载 / 无法校验」，与 /api/knowledge
+        # 的口径相反；键缺失（冷进程 / 独立 CLI）才需要目录推断
+        if not status.get("dimension_mismatch"):
+            return CheckResult("RAG 知识库", STATUS_OK, f"已初始化，{count} 个知识片段")
         # 换嵌入模型后集合维度与当前模型不一致：检索会静默返回空，比未初始化更隐蔽
         return CheckResult(
             "RAG 知识库",
@@ -911,26 +1179,60 @@ def check_data_dir() -> CheckResult:
     return CheckResult("数据目录", STATUS_OK, str(target))
 
 
+def _failed_check(name: str, exc: BaseException) -> CheckResult:
+    """单检查异常 → FAIL 结果（异常类型与消息进详情，便于排障）。"""
+    return CheckResult(
+        name,
+        STATUS_FAIL,
+        f"检查执行失败（{type(exc).__name__}: {_redact_secret(str(exc))[:120]}）",
+    )
+
+
+def _run_check(name: str, func) -> CheckResult:
+    """执行单项检查：异常转为 FAIL 结果，其余检查照常输出。
+
+    诊断命令在依赖损坏 / 配置异常时仍要给出可解析的报告（--json 契约），
+    不能以 traceback 结束；异常类型写进详情，回归测试仍可直接调用检查
+    函数看到真实失败。
+    """
+    try:
+        return func()
+    except Exception as exc:  # noqa: BLE001 - 单检查失败本身就是检查结果
+        logger.warning(
+            "doctor 检查「%s」失败：%s", name, type(exc).__name__, exc_info=True
+        )
+        return _failed_check(name, exc)
+
+
 def run_doctor_offline() -> list[CheckResult]:
     """执行同步检查项（供线程池调用，避免阻塞事件循环）。
 
     配置了 Redis / PostgreSQL 时，``check_storage`` 仍会做短超时连通性
     探测——本函数名中的 offline 指「不请求 LLM」，不是完全无网络 I/O；
     ``--offline`` 同样只跳过 LLM 连通性检查。
+
+    每项检查单独隔离：任何一项抛异常（典型如缺 PyYAML 时导入技能解析器
+    失败）都只把该项标为 fail，其余检查与报告照常输出。
     """
-    results: list[CheckResult] = [check_python()]
-    results.extend(check_dependencies())
-    results.append(check_config())
-    results.append(check_version_consistency())
-    results.append(check_skills())
-    results.append(check_data_dir())
-    results.append(check_storage())
-    results.append(check_model_files())
-    results.append(check_knowledge_base())
+    results: list[CheckResult] = [_run_check("Python 版本", check_python)]
+    try:
+        results.extend(check_dependencies())
+    except Exception as exc:  # noqa: BLE001 - 单检查失败本身就是检查结果
+        logger.warning("doctor 检查「核心依赖」失败：%s", type(exc).__name__, exc_info=True)
+        results.append(_failed_check("核心依赖", exc))
+    results.append(_run_check("大模型配置", check_config))
+    results.append(_run_check("版本一致性", check_version_consistency))
+    results.append(_run_check("技能目录", check_skills))
+    results.append(_run_check("数据目录", check_data_dir))
+    results.append(_run_check("记忆存储", check_storage))
+    results.append(_run_check("嵌入模型文件", check_model_files))
+    results.append(_run_check("RAG 知识库", check_knowledge_base))
     return results
 
 
-async def run_doctor(include_network: bool = True) -> list[CheckResult]:
+async def run_doctor(
+    include_network: bool = True, executor=None
+) -> list[CheckResult]:
     """执行全部自检项。
 
     同步检查（含冷启动打开 Milvus）放到线程池，避免在 Web 事件循环上
@@ -938,8 +1240,14 @@ async def run_doctor(include_network: bool = True) -> list[CheckResult]:
 
     Args:
         include_network: 是否包含 LLM 连通性检查（测试中可关闭，避免真实请求）
+        executor: 可选专用执行器；Web 传独立小池，避免并发自检挤占
+            asyncio 默认执行器（对话入口也在用）
     """
-    results = await asyncio.to_thread(run_doctor_offline)
+    if executor is None:
+        results = await asyncio.to_thread(run_doctor_offline)
+    else:
+        loop = asyncio.get_running_loop()
+        results = await loop.run_in_executor(executor, run_doctor_offline)
     if include_network:
         results.append(await check_llm_connectivity())
     else:
@@ -962,8 +1270,10 @@ def build_report_table(results: list[CheckResult]):
     def _safe(value: object) -> str:
         # 详情常含上游错误原文 / base_url / 本机路径：方括号标记会让整张表
         # 渲染时抛 MarkupError，ESC 序列会直接送达终端；双向 / 零宽格式符
-        # 可做视觉欺骗（把一行伪装成另一行），与 CLI 显示层同口径剥除
-        return escape(strip_display_format_controls(value))
+        # 可做视觉欺骗（把一行伪装成另一行），与 CLI 显示层同口径剥除。
+        # 显示路径还要单行化：上游多行错误（反代 502 HTML、psycopg 多行
+        # FATAL）保留换行会在纯文本回退 / 表格里伪造出额外的状态行
+        return escape(" ".join(strip_display_format_controls(value).split()))
 
     icons = {
         STATUS_OK: ("✓", "green"),

@@ -191,6 +191,12 @@ def knowledge_status(
         }
         if dimension is not None:
             payload["dimension"] = dimension
+        else:
+            # 集合维度读不到（describe_collection 失败 / 旧客户端）：doctor
+            # 早已按 WARN 提示，Web / cli kb 此前静默判健康。只追加显式
+            # 标记（available 与退出码不变），三个入口的「维度未校验」
+            # 口径一致；dimension_unverified 仍只表示配置维度推不出
+            payload["dimension_unreadable"] = True
         expected = _loaded_embedding_dim()
         if expected is None and check_configured_dim:
             # 冷进程 / 独立 CLI 没有已加载模型：按模型目录配置推断，

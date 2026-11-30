@@ -157,6 +157,13 @@ def _single_line_safe(value: object) -> str:
     return " ".join(_strip_display_unsafe(value).split())
 
 
+def _cli_prefix() -> str:
+    """当前安装形态下的 CLI 命令前缀（源码 checkout / wheel）。"""
+    from utils.skill_paths import cli_command_prefix
+
+    return cli_command_prefix()
+
+
 def _display_width(value: object) -> int:
     """终端显示宽度：东亚宽字符/全角（W/F）按 2 列，组合符/零宽格式符按 0 列。
 
@@ -448,7 +455,11 @@ class AligoCLI:
         table.add_row("help", "显示此帮助信息")
         table.add_row("status", "查看当前状态和记忆")
         table.add_row("health", "检查 LLM 服务是否可用")
-        table.add_row("doctor", "环境自检（依赖 / 密钥 / 模型 / 知识库 / 连通性）")
+        table.add_row(
+            "doctor",
+            "环境自检（Python / 依赖 / 密钥 / 版本一致性 / 技能目录 / "
+            "数据目录 / 记忆存储 / 嵌入模型 / 知识库 / 连通性）",
+        )
         table.add_row("clear", "清空当前任务（保留长期记忆）")
         table.add_row("history", "查看历史行程")
         table.add_row("preferences", "查看用户偏好")
@@ -1945,7 +1956,11 @@ class AligoCLI:
         self.console.print()
 
     async def run_doctor(self):
-        """在会话内执行环境自检（依赖 / 密钥 / 模型 / 知识库 / 连通性）"""
+        """在会话内执行环境自检。
+
+        检查项：Python 版本 / 依赖 / 密钥 / 版本一致性 / 技能目录 /
+        数据目录 / 记忆存储 / 嵌入模型 / 知识库 / 连通性。
+        """
         from utils.doctor import (
             build_report_table,
             has_failures,
@@ -2242,8 +2257,8 @@ class AligoCLI:
                     f"[red]启动失败：{_terminal_safe(exc)}[/red]"
                 )
                 self.console.print(
-                    "[dim]请检查数据目录（ALIGO_DATA_DIR）是否指向可写目录，"
-                    "或运行 python cli.py doctor 排查[/dim]"
+                    f"[dim]请检查数据目录（ALIGO_DATA_DIR）是否指向可写目录，"
+                    f"或运行 {_cli_prefix()} doctor 排查[/dim]"
                 )
                 raise SystemExit(1) from None
             except MemoryPersistenceError as exc:
@@ -2442,9 +2457,11 @@ def run_health_check_standalone(as_json: bool = False) -> int:
     import io
 
     if init_agentscope is None:
+        from utils.skill_paths import dependency_install_command
+
         message = (
             "缺少运行时依赖，无法执行健康检查"
-            "（pip install -r requirements.txt 或 pip install -e .）"
+            f"（{dependency_install_command()}）"
         )
         if as_json:
             print(
@@ -2480,8 +2497,9 @@ def run_health_check_standalone(as_json: bool = False) -> int:
             print("OK")
         else:
             # 上游非 JSON 错误体（反代 502 HTML）可能含 ESC / OSC 终端
-            # 控制序列：与 doctor 纯文本回退同口径剥离
-            print(f"FAIL: {_plain_safe(msg)}")
+            # 控制序列：与 doctor 纯文本回退同口径剥离。多行错误体还要
+            # 单行化，否则换行后的内容可以伪造出一行「结果」
+            print(f"FAIL: {_single_line_safe(msg)}")
     return 0 if ok else 1
 
 
@@ -2500,11 +2518,24 @@ def run_doctor_standalone(
     """
     import asyncio
 
-    from utils.doctor import build_report_table, has_failures, run_doctor, summarize
+    from utils.doctor import (
+        STATUS_FAIL,
+        CheckResult,
+        build_report_table,
+        has_failures,
+        run_doctor,
+        summarize,
+    )
 
     if include_network is None:
         include_network = bool(LLM_CONFIG["api_key"])
-    results = asyncio.run(run_doctor(include_network=include_network))
+    try:
+        results = asyncio.run(run_doctor(include_network=include_network))
+    except Exception as exc:  # noqa: BLE001 - 诊断命令必须给出可解析的报告
+        # 逐项检查已在 run_doctor_offline 内隔离；这里兜住执行器 / 连通性
+        # 检查等仍可能抛出的异常：--json 不能让监控拿到空 stdout
+        detail = f"自检执行失败（{type(exc).__name__}: {str(exc)[:120]}）"
+        results = [CheckResult("自检执行", STATUS_FAIL, detail)]
     failed = has_failures(results)
     if as_json:
         print(
@@ -2528,11 +2559,11 @@ def run_doctor_standalone(
     else:
         # rich 缺失时退回纯文本：依赖缺失本身也要能被如实看到
         for item in results:
-            # 详情常含上游错误原文：与表格分支同口径剥掉 ANSI/OSC 控制序列，
-            # 不让伪造的终端指令随错误文本回显
+            # 详情常含上游错误原文：与表格分支同口径剥掉 ANSI/OSC 控制序列
+            # 并单行化——换行后的内容会在列 0 伪造出一行「结果」
             print(
-                f"[{item.status}] {_plain_safe(item.name)}: "
-                f"{_plain_safe(item.detail)}"
+                f"[{item.status}] {_single_line_safe(item.name)}: "
+                f"{_single_line_safe(item.detail)}"
             )
         text, _style = summarize(results)
         print(text)
@@ -2733,8 +2764,32 @@ def run_skills_standalone(as_json: bool = False) -> int:
     root = resolve_skills_root()
     scripts = skill_scripts(root)
     # 与 doctor / /api/health 同一口径：只数 agent.py 会把「全部技能损坏」
-    # 误报为可用，退出码必须按真正可调度的技能计算
-    loadable = skill_loadable_count(scripts)
+    # 误报为可用，退出码必须按真正可调度的技能计算。缺 PyYAML 等核心
+    # 依赖时解析器无法导入：诊断命令要如实报告，不能以 traceback 退出
+    try:
+        loadable = skill_loadable_count(scripts)
+    except Exception as exc:  # noqa: BLE001 - 导入失败本身就是检查结果
+        detail = (
+            f"无法加载技能解析器（{type(exc).__name__}: {str(exc)[:120]}）"
+        )
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "root": str(root),
+                        "skills": sorted(scripts),
+                        "loadable": 0,
+                        "ok": False,
+                        "error": detail,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"技能校验失败：{detail}")
+            print("请安装核心依赖（见 README「安装」一节）")
+        return 1
     if as_json:
         print(
             json.dumps(
@@ -2856,6 +2911,10 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
         # 与 Web /api/knowledge 同口径（HF 模型 ID 等无法推断维度的合法配置）：
         # 标记未校验，退出码不因此失败；首次检索维度不一致会失败
         status = {**status, "dimension_unverified": True}
+    # 集合维度读不到（describe_collection 失败 / 旧客户端）：doctor 已按
+    # WARN 提示，CLI 此前静默放行；只提示不改变退出码（与 doctor WARN
+    # 不计失败同口径）
+    dimension_unreadable = bool(status.get("dimension_unreadable"))
     if as_json:
         if model_problem is not None:
             status = {
@@ -2929,6 +2988,13 @@ def run_knowledge_status_standalone(as_json: bool = False) -> int:
             print(
                 "警告：无法从嵌入模型配置推断维度，未校验向量维度"
                 "（首次检索维度不一致会失败）",
+                file=sys.stderr,
+            )
+        if dimension_unreadable:
+            print(
+                "警告：无法读取集合维度，未校验向量维度"
+                "（describe_collection 失败或客户端不支持；"
+                "换模型未重建时检索会失败）",
                 file=sys.stderr,
             )
         return 0
@@ -3139,8 +3205,10 @@ def run_rag_eval_standalone(min_hit5: float = 0.8, as_json: bool = False) -> int
     if not agent.initialized:
         # 未初始化原因可能是缺依赖，也可能是缺库 / 维度不一致：优先用
         # agent 的专用提示（init_error），不能一律报「依赖未安装」
+        from utils.skill_paths import dependency_install_command
+
         init_error = getattr(agent, "init_error", "") or (
-            "RAG 依赖未安装（pip install -r requirements.txt）"
+            f"RAG 依赖未安装（{dependency_install_command()}）"
         )
         if as_json:
             print(
@@ -8886,6 +8954,8 @@ def main():
 
 def _main_impl():
     """原有入口实现（测试直接调用 main，包装层保证 Ctrl-C 语义一致）。"""
+    from utils.skill_paths import cli_command_prefix
+
     # 一次性命令不读 stdin：跳过编码探测，避免已连接但无数据的管道卡住启动
     configure_stdio(probe_stdin=len(sys.argv) == 1)
     if len(sys.argv) > 1:
@@ -8905,7 +8975,9 @@ def _main_impl():
             print(f"Aligo 差旅助手 {APP_VERSION}")
             sys.exit(0)
         if arg == "health":
-            health_json = _parse_json_flag(sys.argv[2:], "python cli.py health [--json]")
+            health_json = _parse_json_flag(
+                sys.argv[2:], f"{cli_command_prefix()} health [--json]"
+            )
             if health_json is None:
                 sys.exit(2)
             sys.exit(run_health_check_standalone(as_json=health_json))
@@ -8913,7 +8985,7 @@ def _main_impl():
             doctor_args = _parse_doctor_args(sys.argv[2:])
             if doctor_args is None:
                 _cli_fail(
-                    "用法：python cli.py doctor [--json] [--offline]",
+                    f"用法：{cli_command_prefix()} doctor [--json] [--offline]",
                     _args_have_json(sys.argv[2:]),
                 )
                 sys.exit(2)
@@ -8924,7 +8996,9 @@ def _main_impl():
                 )
             )
         if arg == "skills":
-            skills_json = _parse_json_flag(sys.argv[2:], "python cli.py skills [--json]")
+            skills_json = _parse_json_flag(
+                sys.argv[2:], f"{cli_command_prefix()} skills [--json]"
+            )
             if skills_json is None:
                 sys.exit(2)
             sys.exit(run_skills_standalone(as_json=skills_json))
@@ -9917,8 +9991,12 @@ def _main_impl():
         sys.exit(2)
     # 交互模式需要完整运行时依赖（agentscope / rich / 模型配置）
     if _RUNTIME_IMPORT_ERROR is not None:
+        from utils.skill_paths import dependency_install_command
+
         print(f"缺少运行时依赖：{_RUNTIME_IMPORT_ERROR}")
-        print("请先安装依赖（pip install -r requirements.txt 或 pip install -e .）后重试")
+        print(
+            f"请先安装依赖（{dependency_install_command()}）后重试"
+        )
         sys.exit(1)
 
     cli = AligoCLI()
