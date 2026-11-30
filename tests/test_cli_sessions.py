@@ -2253,3 +2253,27 @@ def test_session_delete_still_rejects_control_chars(monkeypatch):
     assert code == 1
     assert not fake.deleted_sessions
     print("✓ session-delete 仍拒绝控制字符")
+
+
+def test_sessions_query_matches_visible_markdown_phrase(monkeypatch):
+    """跨 Markdown 记号的可见词组可命中，片段剥离记号（与 Web 同口径）。"""
+    fake = _FakeStore(
+        [
+            _message("user", "帮我规划行程", "s-md"),
+            _message(
+                "assistant",
+                "## ✈️ 北京出差\n**时长**：2 天\n- **09:00** 出发",
+                "s-md",
+                "2026-11-01T00:00:01",
+            ),
+        ]
+    )
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
+    for query in ("时长：2 天", "09:00 出发"):
+        code, out = _run_list("u1", query=query, as_json=True)
+        data = json.loads(out)
+        assert code == 0 and data["sessions"], (query, out)
+        snippet = data["sessions"][0]["snippet"]
+        assert "时长" in snippet or "09:00" in snippet, snippet
+        assert "**" not in snippet and "##" not in snippet, snippet
+    print("✓ sessions --query 命中跨记号可见词组且片段已清洗")

@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from utils.stored_message import render_stored_message
-from utils.session_title import session_title_from_content
+from utils.session_title import DEFAULT_SESSION_TITLE, session_title_from_content
 from utils.console import strip_terminal_controls
 
 _TEMPLATE = """<!doctype html>
@@ -115,7 +115,7 @@ def _bundle_title(
             text = session_title_from_content(message.get("content", ""))
             if text:
                 return text[:40]
-    return "Aligo 对话"
+    return DEFAULT_SESSION_TITLE
 
 
 # 作为 _TEMPLATE.format 的 extra_style **值**插入，不经过二次格式化：

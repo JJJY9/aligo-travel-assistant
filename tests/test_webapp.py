@@ -20948,8 +20948,8 @@ def test_sessions_base_cache_ttl_and_budget_eviction(monkeypatch):
         monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_TTL_SEC", 1800.0)
         monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_BUDGET_BYTES", 1)
         server_module._sessions_base_for_user("u-b", data_b, "exclude")
-        assert "u-b" in server_module._SESSIONS_BASE_CACHE
-        assert "u-a" not in server_module._SESSIONS_BASE_CACHE, (
+        assert ("u-b", "exclude") in server_module._SESSIONS_BASE_CACHE
+        assert ("u-a", "exclude") not in server_module._SESSIONS_BASE_CACHE, (
             "超总预算时应逐出 LRU 头"
         )
     finally:
@@ -21337,7 +21337,7 @@ def test_sessions_cache_discards_writeback_after_invalidate(monkeypatch):
         first, _count = server_module._sessions_base_for_user(
             user, data, "exclude"
         )
-        assert user not in server_module._SESSIONS_BASE_CACHE, (
+        assert (user, "exclude") not in server_module._SESSIONS_BASE_CACHE, (
             "失效后不得写回旧快照聚合"
         )
         monkeypatch.setattr(server_module, "_group_sessions", real_group)
@@ -21345,7 +21345,7 @@ def test_sessions_cache_discards_writeback_after_invalidate(monkeypatch):
             user, data, "exclude"
         )
         assert second is not first
-        assert user in server_module._SESSIONS_BASE_CACHE
+        assert (user, "exclude") in server_module._SESSIONS_BASE_CACHE
     finally:
         server_module._SESSIONS_BASE_CACHE.clear()
         monkeypatch.setattr(server_module, "_group_sessions", real_group)
@@ -21439,3 +21439,153 @@ def test_usage_day_cache_matches_reference_conversion():
                 == expected
             )
     print("✓ 用量按天分桶缓存与内联换算一致")
+
+
+def test_session_search_matches_visible_text_and_fullwidth():
+    """搜索命中判定与面板可见文本同口径；全角 / 半角互相匹配。"""
+    from webapp import server as server_module
+
+    assert server_module._match_snippet("- **09:00** 出发", "09:00 出发")
+    assert server_module._match_snippet("**时长**：2 天", "时长：2 天")
+    assert server_module._match_snippet("会议在2026年3月举行", "２０２６")
+    assert server_module._match_snippet("会议在２０２６年3月举行", "2026")
+    assert server_module._title_matches_query("ＡＢＣ会议", "ABC")
+    assert server_module._title_matches_query("出差计划", "出差")
+    assert server_module._match_snippet("完全无关", "不存在的 词组") == ""
+    print("✓ 会话搜索匹配可见文本并兼容全角 / 半角")
+
+
+def test_session_effective_title_consistent_across_entries():
+    """无用户消息的会话在列表与合集导出统一回退「新对话」。"""
+    from webapp import server as server_module
+    from utils.session_html import render_all_sessions_html
+    from utils.session_markdown import render_all_sessions_markdown
+
+    history = [
+        {
+            "role": "assistant",
+            "content": "只有回答，没有任何用户提问",
+            "session_id": "asst",
+            "timestamp": "2026-01-01T10:00:00",
+        }
+    ]
+    sessions = server_module._group_sessions(history, 10, "", {}, [], [])
+    assert sessions and sessions[0]["title"] == "新对话"
+    markdown, count = render_all_sessions_markdown("u1", history, {})
+    assert count == 1 and "新对话" in markdown, markdown
+    html, count = render_all_sessions_html("u1", history, {})
+    assert count == 1 and "新对话" in html, html
+    print("✓ 会话回退标题跨入口一致")
+
+
+def test_user_data_markdown_normalizes_archived_ids():
+    """Markdown 导出的归档标注与列表同口径（整数 / 首尾空白条目）。"""
+    from webapp import server as server_module
+
+    data = {
+        "preferences": {},
+        "trip_history": [],
+        "statistics": {},
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "integer session",
+                "session_id": 42,
+                "timestamp": "2026-01-01T10:00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "回答",
+                "session_id": 42,
+                "timestamp": "2026-01-01T10:01:00",
+            },
+        ],
+        "archived_sessions": [42, " s1"],
+    }
+    text = server_module._user_data_markdown("u1", data)
+    assert "归档会话：1" in text, text
+    assert "integer session（2 条消息）（已归档）" in text, text
+    print("✓ Markdown 导出归档标记与列表同口径")
+
+
+def test_sessions_base_cache_keeps_both_archived_modes(monkeypatch):
+    """普通 / 归档视图各占一条缓存槽：切换不再互相顶掉并全量重算。"""
+    from webapp import server as server_module
+
+    data = {
+        "chat_history": [
+            {"role": "user", "content": "活跃", "session_id": "s1", "timestamp": "2026-01-01T10:00:00"},
+            {"role": "user", "content": "归档", "session_id": "s2", "timestamp": "2026-01-02T10:00:00"},
+        ],
+        "session_titles": {},
+        "pinned_sessions": [],
+        "archived_sessions": ["s2"],
+    }
+    with server_module._sessions_base_cache_lock:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    exclude, _ = server_module._sessions_base_for_user("u-mode", data, "exclude")
+    only, _ = server_module._sessions_base_for_user("u-mode", data, "only")
+    with server_module._sessions_base_cache_lock:
+        assert ("u-mode", "exclude") in server_module._SESSIONS_BASE_CACHE
+        assert ("u-mode", "only") in server_module._SESSIONS_BASE_CACHE
+    exclude_again, _ = server_module._sessions_base_for_user("u-mode", data, "exclude")
+    assert exclude_again is exclude, "普通视图条目不应被归档视图顶掉"
+    assert {item["session_id"] for item in only} == {"s2"}
+    print("✓ 会话聚合缓存按视图分槽复用")
+
+
+def test_cached_archived_count_respects_ttl(monkeypatch):
+    """归档计数缓存命中同样受空闲 TTL 约束，过期回退全量扫描。"""
+    from webapp import server as server_module
+
+    data = {
+        "chat_history": [
+            {"role": "user", "content": "a", "session_id": "s1", "timestamp": "2026-01-01T10:00:00"}
+        ],
+        "session_titles": {},
+        "pinned_sessions": [],
+        "archived_sessions": ["s1"],
+    }
+    with server_module._sessions_base_cache_lock:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    server_module._sessions_base_for_user("u-ttl", data, "exclude")
+    monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_TTL_SEC", -1.0)
+    calls = []
+    monkeypatch.setattr(
+        server_module, "_archived_count", lambda data, live=None: calls.append(1) or 7
+    )
+    assert server_module._cached_archived_count("u-ttl", data) == 7
+    assert calls, "过期缓存必须回退全量扫描"
+    print("✓ 归档计数缓存受空闲 TTL 约束")
+
+
+def test_sessions_whitespace_query_uses_cached_path(monkeypatch):
+    """纯空白 q 与无查询词同路径：不进入搜索分支、不重复全量聚合。"""
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_ws_query")
+    try:
+        response = client.post(
+            "/api/chat",
+            json={"message": "你好", "user_id": user_id, "session_id": "s-ws"},
+        )
+        assert response.status_code == 200
+        base_calls = []
+        original_base = server_module._sessions_base_for_user
+        monkeypatch.setattr(
+            server_module,
+            "_sessions_base_for_user",
+            lambda *args, **kwargs: base_calls.append(1) or original_base(*args, **kwargs),
+        )
+        with server_module._sessions_base_cache_lock:
+            server_module._SESSIONS_BASE_CACHE.clear()
+        first = client.get("/api/sessions", params={"user_id": user_id, "q": "  "})
+        assert first.status_code == 200 and first.json()["total"] == 1
+        assert base_calls, "空白 q 必须走无查询词的缓存路径"
+        second = client.get("/api/sessions", params={"user_id": user_id, "q": "\t"})
+        assert second.status_code == 200 and second.json()["total"] == 1
+        assert base_calls and base_calls[-1] == 1
+        print("✓ 空白 q 与无查询词走同一缓存路径")
+    finally:
+        _cleanup(user_id)

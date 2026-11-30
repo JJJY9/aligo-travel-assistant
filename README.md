@@ -670,7 +670,7 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 | GET | `/api/weather` | 目的地天气（Open-Meteo，无 API Key；实时 + 未来 3 天，成功结果 10 分钟进程内缓存（配置 `REDIS_URL` 时同时写入共享缓存 `aligo:weather:<城市>`，其它实例直接复用）、失败结果 60 秒；上游故障时沿用最近一次成功数据并标记 `stale`，窗口按最近一次成功计时、1 小时封顶，不会被反复降级刷新；按客户端 IP 限流，默认 30 次 / 分钟，10 分钟缓存命中与 60 秒降级复用（stale）不消耗额度（首次降级返回的 stale 200 若本次未发出上游请求同样归还本次额度；真实上游失败后的 stale 仍按一次上游尝试计费；缓存命中的响应同样附带 `X-RateLimit-*` 额度头，与未命中的 200 形状一致）；全进程上游额度（120 次 / 分钟）用尽时返回 429「天气查询过于频繁」+ `Retry-After` / `X-RateLimit-*`，该拒绝未发上游请求、不消耗 IP 天气额度；本地排队繁忙（单飞等待耗尽 / 并发闸门超时 / 上游 429）返回 503 并归还本次 IP 天气额度，有 1 小时内旧数据时直接降级返回 `stale` |
 | PUT | `/api/preferences/{type}` | 新增或覆盖一条偏好（JSON 值；列表型可带 `append: true` 在存储锁内原子追加；行内编辑可带 `expect` 编辑基线，期间被并发修改返回 409） |
 | DELETE | `/api/preferences/{type}` | 删除一条偏好 |
-| GET | `/api/sessions` | 历史会话列表（`limit` / `offset` 分页并返回 `total`；`q` 可选：按标题与消息内容搜索，返回命中片段；`archived=true` 只返回归档会话，同时返回 `archived_count`。列表、`total` 与 `archived_count` 只计端点可寻址的会话：旧版本导入留下的含空格 / 超长 / 上标类字符的 session_id 打不开也删不掉，不再出现在列表里；CLI `session-delete` 仍可按完整 ID 精确打捞删除） |
+| GET | `/api/sessions` | 历史会话列表（`limit` / `offset` 分页并返回 `total`；`q` 可选：按标题与消息内容搜索，返回命中片段——空白折叠后按「连续短语」匹配，命中判定与面板可见文本同口径（助手 Markdown 的 `**` / 列表 / 标题记号被剥离后仍连续的词组可命中），并兼容全角 / 半角字母数字互搜；纯空白 `q` 等同无查询词；`archived=true` 只返回归档会话，同时返回 `archived_count`。列表、`total` 与 `archived_count` 只计端点可寻址的会话：旧版本导入留下的含空格 / 超长 / 上标类字符的 session_id 打不开也删不掉，不再出现在列表里；CLI `session-delete` 仍可按完整 ID 精确打捞删除） |
 | GET | `/api/sessions/{id}` | 某个会话的消息（助手消息已渲染为 Markdown，并附执行元数据） |
 | PUT | `/api/sessions/{id}/title` | 设置或清除会话自定义标题（空字符串恢复自动标题） |
 | PUT | `/api/sessions/{id}/pin` | 置顶 / 取消置顶会话 |

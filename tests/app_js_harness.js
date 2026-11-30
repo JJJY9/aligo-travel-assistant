@@ -409,6 +409,16 @@ function scenarioRender(source) {
   return {
     escape_html: invoke("escapeHtml", "<b>\"&'"),
     highlight_dotted: invoke("highlightSnippet", "İstanbul 出差", "İstanbul"),
+    highlight_dotted_cross: invoke(
+      "highlightSnippet",
+      "推荐顺路去 İstanbul 看看",
+      "istanbul"
+    ),
+    highlight_fullwidth: invoke(
+      "highlightSnippet",
+      "会议在2026年3月举行",
+      "２０２６"
+    ),
     agent_display_mixed: invoke("agentDisplayName", "Trip-Budget"),
     agent_display_unknown: invoke("agentDisplayName", "custom_agent"),
     highlight_plain: invoke("highlightSnippet", "no match here", "istanbul"),
@@ -7676,6 +7686,138 @@ async function scenarioWebappjsLogicR60(source) {
   return results;
 }
 
+async function scenarioSessionSearchR67(source) {
+  // 补页失败：首页数据必须先收进局部变量，失败时不得把新查询的半截列表
+  // 提交进 state（查询词回滚后列表仍是旧查询快照）
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.userId = "u1";
+    state.searchQuery = "";
+    state.showArchived = false;
+    state.sessions = Array.from({ length: 250 }, (_, i) => ({ session_id: "old-" + i }));
+    state.sessionTotal = 300;
+    state.sessionsOffset = 250;
+    state.sessionsLoadedQuery = "";
+    state.sessionsLoadedArchived = false;
+    renderHistory = () => {};
+    updateArchivedToggle = () => {};
+    renderArchivedHint = () => {};
+  `);
+  const search = run('loadSessions("q2", {})');
+  const first = await waitRequest(env);
+  first.resolve({
+    sessions: [{ session_id: "q2-0" }, { session_id: "q2-1" }],
+    total: 5,
+  });
+  const second = await waitRequest(env);
+  second.reject(new Error("network down"));
+  const returned = await search;
+  return {
+    returned,
+    count: run("state.sessions.length"),
+    first_id: run("state.sessions[0] && state.sessions[0].session_id"),
+    searchQuery: run("state.searchQuery"),
+    loadedQuery: run("state.sessionsLoadedQuery"),
+    second_url: second.args[0],
+  };
+}
+
+async function scenarioSessionRefreshGuard(source) {
+  // 在途搜索期间，回合结束的后台刷新不得抢占 requestId
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    document.querySelector = () => null;
+    state.userId = "u1";
+    state.searchQuery = "q1";
+    state.showArchived = false;
+    state.sessions = [{ session_id: "old-1" }];
+    state.sessionTotal = 1;
+    state.sessionsOffset = 1;
+    state.sessionsLoadedQuery = "q1";
+    state.sessionsLoadedArchived = false;
+  `);
+  const search = run('loadSessions("q2", { reset: true })');
+  const queued_before = run("__requests.length");
+  await run("refreshSessionsAfterTurn()");
+  const queued_after = run("__requests.length");
+  const in_flight = {
+    searchQuery: run("state.searchQuery"),
+    loading: run("state.sessionsLoading"),
+  };
+  env.__requests[0].reject(new Error("boom"));
+  await search;
+  return {
+    queued_before,
+    queued_after,
+    in_flight,
+    after_failure_query: run("state.searchQuery"),
+  };
+}
+
+async function scenarioSessionKeepCleared(source) {
+  // 有意清空过滤视图后的刷新失败：不清回旧列表，显示失败空态
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.userId = "u1";
+    state.searchQuery = "";
+    state.showArchived = false;
+    state.sessions = [{ session_id: "old-1" }];
+    state.sessionTotal = 1;
+    state.sessionsOffset = 1;
+    state.sessionsLoadedQuery = "北京";
+    state.sessionsLoadedArchived = true;
+  `);
+  const promise = run('loadSessions("", { reset: true, keepCleared: true })');
+  const request = await waitRequest(env);
+  request.reject(new Error("down"));
+  const returned = await promise;
+  return {
+    returned,
+    count: run("state.sessions.length"),
+    loaded: run("state.sessionsLoadedQuery"),
+    archived: run("state.showArchived"),
+    html: run("els.history.innerHTML"),
+  };
+}
+
+async function scenarioArchiveRefreshWindow(source) {
+  // 归档收尾刷新与置顶 / 重命名同口径：按已加载数量取整窗，不截回首屏 50
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const page = Array.from({ length: 250 }, (_, i) => ({
+    session_id: "s-" + i,
+    pinned: false,
+    archived: false,
+  }));
+  run(`
+    state.userId = "u1";
+    state.searchQuery = "";
+    state.showArchived = false;
+    state.sessions = Array.from({ length: 250 }, (_, i) => ({ session_id: "s-" + i, pinned: false, archived: false }));
+    state.sessionTotal = 300;
+    state.sessionsOffset = 250;
+    state.sessionsLoadedQuery = "";
+    state.sessionsLoadedArchived = false;
+    refreshStatus = async () => ({});
+    updateArchivedToggle = () => {};
+    renderArchivedHint = () => {};
+  `);
+  const promise = run("toggleArchive(state.sessions[0])");
+  const put = await waitRequest(env);
+  put.resolve({ session_id: "s-0", archived: true });
+  const list = await waitRequest(env);
+  list.resolve({ sessions: page, total: 299, archived_count: 1 });
+  await promise;
+  return {
+    url: list.args[0],
+    count: run("state.sessions.length"),
+    offset: run("state.sessionsOffset"),
+  };
+}
+
 async function main() {
   let source = fs.readFileSync(appPath, "utf8");
   const stripped = source.replace(/\ninit\(\);\s*$/, "\n// init() disabled by harness\n");
@@ -7898,6 +8040,14 @@ async function main() {
     payload = await scenarioKnowledgeRefreshRace(source);
   } else if (scenario === "perfRoundR62") {
     payload = await scenarioPerfRoundR62(source);
+  } else if (scenario === "sessionSearchR67") {
+    payload = await scenarioSessionSearchR67(source);
+  } else if (scenario === "sessionRefreshGuard") {
+    payload = await scenarioSessionRefreshGuard(source);
+  } else if (scenario === "sessionKeepCleared") {
+    payload = await scenarioSessionKeepCleared(source);
+  } else if (scenario === "archiveRefreshWindow") {
+    payload = await scenarioArchiveRefreshWindow(source);
   } else {
     throw new Error(`unknown scenario: ${scenario}`);
   }

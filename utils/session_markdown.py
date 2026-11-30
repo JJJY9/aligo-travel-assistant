@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from utils.console import strip_terminal_controls
-from utils.session_title import session_title_from_content
+from utils.session_title import DEFAULT_SESSION_TITLE, session_title_from_content
 from utils.stored_message import render_stored_message
 from utils.timestamps import chronological_key, display_local_timestamp
 
@@ -273,7 +273,7 @@ def _session_title(
                 # 回退标题同样来自用户输入：与自定义标题一样清洗，
                 # 否则 <script> 之类会原样落进 `## ` 标题行
                 return sanitize_title(text[:40])
-    return "Aligo 对话"
+    return DEFAULT_SESSION_TITLE
 
 
 def _latest_timestamp(messages: list[dict[str, Any]]) -> str:

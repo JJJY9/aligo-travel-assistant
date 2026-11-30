@@ -19,7 +19,6 @@ Aligo Web 界面（FastAPI）
 from __future__ import annotations
 
 import asyncio
-import bisect
 import contextlib
 import functools
 import ipaddress
@@ -132,8 +131,17 @@ from utils.preference_values import (
 )
 from utils.rate_limit import CapacityRetry, create_rate_limiter
 from utils.session_ids import RESERVED_SESSION_IDS
-from utils.session_title import auto_title_from_messages, session_title_from_content
-from utils.text_search import ci_find, collapsed_whitespace
+from utils.session_title import (
+    DEFAULT_SESSION_TITLE,
+    auto_title_from_messages,
+    session_title_from_content,
+)
+from utils.text_search import ci_find
+from utils.text_search import normalize_search_query as _normalize_search_query
+from utils.text_search import strip_markdown_for_snippet as _strip_markdown_for_snippet  # noqa: F401 - 测试与内部调用按本模块名访问
+from utils.text_search import strip_markdown_links as _strip_markdown_links  # noqa: F401 - 测试与内部调用按本模块名访问
+from utils.text_search import title_matches_query as _title_matches_query
+from utils.text_search import visible_match_snippet as _match_snippet
 from utils.redis_lock import DistributedLock
 from utils.stored_message import (
     render_stored_message,
@@ -4667,141 +4675,13 @@ def _message_search_text(message: dict[str, Any]) -> str:
     return str(message.get("content", ""))
 
 
-_MARKDOWN_SNIPPET_PREFIX = re.compile(
-    r"^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)"
-)
-_MARKDOWN_TABLE_SEPARATOR = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
-
-
-def _strip_markdown_links(text: str) -> str:
-    """线性剥离 ``[文本](链接)`` / ``![说明](链接)``。
-
-    等价正则 ``\\[([^\\]]+)\\]\\([^)]*\\)`` 对未闭合的 ``[`` 会在每个起点
-    回溯到串尾（O(n²)），导入一条构造消息就能让会话搜索卡住事件循环数十
-    秒以上。这里改为单遍扫描：``]`` 的位置预排序后二分，``)`` 的失败搜索
-    以「该下标之后没有 ``)``」缓存，总代价与文本长度线性相关。
-    """
-    close_positions = [index for index, char in enumerate(text) if char == "]"]
-    if not close_positions:
-        return text
-    out: list[str] = []
-    index = 0
-    length = len(text)
-    no_paren_from = length  # 该下标之后已确认没有 ")"，避免重复失败扫描
-    while index < length:
-        char = text[index]
-        if char == "!":
-            if index + 1 < length and text[index + 1] == "[":
-                open_index = index + 1
-                is_image = True
-            else:
-                out.append(char)
-                index += 1
-                continue
-        elif char == "[":
-            open_index = index
-            is_image = False
-        else:
-            out.append(char)
-            index += 1
-            continue
-        slot = bisect.bisect_right(close_positions, open_index)
-        if slot >= len(close_positions):
-            out.append(text[index:])
-            break
-        close = close_positions[slot]
-        # 正则要求普通链接的方括号内至少一个字（[]() 不匹配），图片说明可为空
-        if (is_image or close > open_index + 1) and (
-            close + 1 < length and text[close + 1] == "("
-        ):
-            if close + 2 >= no_paren_from:
-                paren = -1
-            else:
-                paren = text.find(")", close + 2)
-                if paren == -1:
-                    no_paren_from = close + 2
-            if paren != -1:
-                if not is_image:
-                    out.append(text[open_index + 1:close])
-                index = paren + 1
-                continue
-        out.append(char)
-        index += 1
-    return "".join(out)
-
-
-def _strip_markdown_for_snippet(text: str) -> str:
-    """去掉常见 Markdown 记号（标题 / 列表 / 表格 / 引用 / 强调），供搜索预览使用。"""
-    lines: list[str] = []
-    for line in str(text).splitlines():
-        line = _MARKDOWN_SNIPPET_PREFIX.sub("", line)
-        if _MARKDOWN_TABLE_SEPARATOR.fullmatch(line):
-            continue
-        if line.lstrip().startswith("|"):
-            line = line.replace("|", " ")
-        lines.append(line)
-    cleaned = " ".join(" ".join(lines).split())
-    cleaned = _strip_markdown_links(cleaned)
-    cleaned = re.sub(r"\*\*|__|~~|`", "", cleaned)
-    return cleaned.strip()
+# Markdown 清洗与片段匹配已下沉到 utils.text_search（CLI sessions --query 共用
+# 同一命中 / 片段口径）；保留模块级别名供既有测试与内部调用访问。
 
 
 def _ci_find(haystack: str, needle: str) -> int:
     """大小写不敏感查找，返回原文下标（实现见 utils.text_search，CLI 共用）。"""
     return ci_find(haystack, needle)
-
-
-def _match_snippet(text: str, needle: str, radius: int = 36) -> str:
-    """截取命中位置附近的片段（用于会话搜索结果的预览）。"""
-    haystack = str(text)
-    if not needle:
-        return ""
-    # 先做廉价的原文包含判断：整条消息做 Markdown 剥离（多条正则）在超长
-    # 行上有回溯开销，没命中的消息根本不需要清理
-    position = _ci_find(haystack, needle)
-    if position < 0:
-        # 查询或原文内部空白不一致（双空格 / Tab）：两侧都折叠空白后再找。
-        # 直接判空会让本已命中的会话被整条过滤，与行程搜索按空白拆词的口径
-        # 也不一致；片段从折叠后的文本截取（与下面的空白归一 fallback 同义）
-        if not any(ch.isspace() for ch in needle):
-            # 无空白查询词折叠后仍是自身，而折叠原文只会把空白「变少」
-            # （成段空白缩成一个空格，非空白字符顺序不变）：原文不含该
-            # 连续子串时折叠后也不可能命中。大消息（单条可达数 MB）不再
-            # 为此整条 split+join
-            return ""
-        needle = " ".join(needle.split())
-        if not needle:
-            return ""
-        # 与 CLI 摘要共用分块折叠：整条 50MB 消息 split+join 会为每个 token
-        # 物化一个 str（峰值数百 MB），多词查询的回退路径此前无长度分支
-        haystack = collapsed_whitespace(haystack)
-        position = _ci_find(haystack, needle)
-        if position < 0:
-            return ""
-    # 只清理命中位置附近的窗口：单条消息可达数 MB（导入上限 64MB），整条
-    # 清理没有意义，超长单行还会放大任何正则的扫描范围
-    span = radius * 4 + len(needle)
-    window_start = max(0, position - span)
-    window_end = min(len(haystack), position + len(needle) + span)
-    window = haystack[window_start:window_end]
-    cleaned = _strip_markdown_for_snippet(window)
-    index = _ci_find(cleaned, needle)
-    if index < 0:
-        # 关键字含被剥离的记号 / 全角空格 / 连续空格时，之前的原文精确
-        # 匹配已证明命中：窗口与关键字都做空白归一后再找，不能直接判空
-        # （空片段会让 _group_sessions 把本已命中的会话整条过滤掉）
-        cleaned = " ".join(window.split())
-        index = _ci_find(cleaned, " ".join(needle.split()))
-    if index < 0:
-        return ""
-    start = max(0, index - radius)
-    end = min(len(cleaned), index + len(needle) + radius)
-    snippet = " ".join(cleaned[start:end].split())
-    if window_start > 0 or start > 0:
-        snippet = "…" + snippet
-    if window_end < len(haystack) or end < len(cleaned):
-        snippet += "…"
-    return snippet
 
 
 def _session_title_from_content(content: object) -> str:
@@ -4975,12 +4855,11 @@ def _group_sessions(
             entry
             for entry in sessions
             if entry.get("snippet")
-            or _ci_find(" ".join(str(entry.get("title", "")).split()), raw_query)
-            >= 0
+            or _title_matches_query(entry.get("title", ""), raw_query)
         ]
     for entry in sessions:
         if not entry["title"]:
-            entry["title"] = "新对话"
+            entry["title"] = DEFAULT_SESSION_TITLE
     return sessions[:limit]
 
 
@@ -5327,11 +5206,13 @@ def _invalidate_usage_summary_cache(user_id: str) -> None:
 # O(1) 的首尾消息与元数据——会话标题 / 置顶 / 归档 / 历史条数或末条变化
 # 都会自然失效（编辑与删除只发生在末轮或改变条数）。缓存值为纯数据，
 # 出参仍经 sanitize_json 深拷贝，不会被下游改写。
-# 条目值：(指纹, 会话列表, 归档计数, 写入时刻 monotonic, 估算字节)。按
-# 总字节预算 + 空闲 TTL + LRU 逐出：只按用户数封顶时，32 个大型账号的
-# 聚合结果可常驻 GB 级内存（单个 4 万会话账号约 16-60MB），长期闲置账号
-# 也永不回收
-_SESSIONS_BASE_CACHE: "OrderedDict[str, tuple[tuple[Any, ...], list[dict[str, Any]], int, float, int]]" = (
+# 条目值：(指纹, 会话列表, 归档计数, 写入时刻 monotonic, 估算字节)。键为
+# (user_id, archived_mode)：普通视图与归档视图各占一条，来回切换不再互相
+# 顶掉（此前 archived_mode 在指纹里、单槽位按键删除，切一次视图就全量重算
+# 两次）。按总字节预算 + 空闲 TTL + LRU 逐出：只按用户数封顶时，32 个大型
+# 账号的聚合结果可常驻 GB 级内存（单个 4 万会话账号约 16-60MB），长期闲置
+# 账号也永不回收
+_SESSIONS_BASE_CACHE: "OrderedDict[tuple[str, str], tuple[tuple[Any, ...], list[dict[str, Any]], int, float, int]]" = (
     OrderedDict()
 )
 _SESSIONS_BASE_CACHE_MAX = 32
@@ -5381,20 +5262,21 @@ def _sessions_base_for_user(
     session_version: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """带缓存的会话聚合（/api/sessions 无查询词路径专用）。"""
+    cache_key = (str(user_id), archived_mode)
     fingerprint = _sessions_base_fingerprint(data, archived_mode, session_version)
     now = time.monotonic()
     with _sessions_base_cache_lock:
-        cached = _SESSIONS_BASE_CACHE.get(user_id)
+        cached = _SESSIONS_BASE_CACHE.get(cache_key)
         if (
             cached is not None
             and cached[0] == fingerprint
             and now - cached[3] <= _SESSIONS_BASE_CACHE_TTL_SEC
         ):
-            _SESSIONS_BASE_CACHE.move_to_end(user_id)
+            _SESSIONS_BASE_CACHE.move_to_end(cache_key)
             return cached[1], cached[2]
         if cached is not None:
             # 指纹不符 / 空闲过期：旧条目随本次重算替换
-            del _SESSIONS_BASE_CACHE[user_id]
+            del _SESSIONS_BASE_CACHE[cache_key]
         generation = _sessions_base_cache_generation
     live_ids: set[str] = set()
     sessions = _group_sessions(
@@ -5414,8 +5296,8 @@ def _sessions_base_for_user(
             # 计算期间发生过显式失效（导入 + 迟到回滚的净零场景）：这份
             # 基于旧快照的聚合不能写回，否则会复活刚被失效的旧列表
             return sessions, archived_count
-        _SESSIONS_BASE_CACHE.pop(user_id, None)
-        _SESSIONS_BASE_CACHE[user_id] = (
+        _SESSIONS_BASE_CACHE.pop(cache_key, None)
+        _SESSIONS_BASE_CACHE[cache_key] = (
             fingerprint,
             sessions,
             archived_count,
@@ -5435,7 +5317,7 @@ def _sessions_base_for_user(
 
 
 def _invalidate_sessions_base_cache(user_id: str) -> None:
-    """丢弃用户的 /api/sessions 无查询词聚合缓存。
+    """丢弃用户的 /api/sessions 无查询词聚合缓存（两种视图槽位一起清）。
 
     导入 + 迟到删除回滚的净条数可能抵消（N==M），指纹首尾 / 条数不变，
     缓存会继续返回导入前的列表；导入路径没有任何自然的失效入口，必须
@@ -5444,7 +5326,9 @@ def _invalidate_sessions_base_cache(user_id: str) -> None:
     with _sessions_base_cache_lock:
         global _sessions_base_cache_generation
         _sessions_base_cache_generation += 1
-        _SESSIONS_BASE_CACHE.pop(str(user_id), None)
+        prefix = str(user_id)
+        for key in [key for key in _SESSIONS_BASE_CACHE if key[0] == prefix]:
+            _SESSIONS_BASE_CACHE.pop(key, None)
 
 
 def _cached_archived_count(
@@ -5452,14 +5336,22 @@ def _cached_archived_count(
 ) -> int:
     """status 的归档会话计数：会话聚合缓存命中时复用其已算结果。
 
-    未命中（或指纹不符）回退原来的全量扫描——只有存在归档标记时才会
-    扫描，输出整数与 ``_archived_count(data)`` 逐项一致。归档视图缓存
-    （``archived_mode="only"``）的指纹不同，只会少命中、不会错值。
+    只读 ``(user_id, "exclude")`` 槽位（归档视图槽位驻留时也能命中）；命中
+    条件与 ``_sessions_base_for_user`` 完全同口径（指纹 + 空闲 TTL + LRU
+    提升）。未命中（或指纹不符 / 过期）回退原来的全量扫描——只有存在归档
+    标记时才会扫描，输出整数与 ``_archived_count(data)`` 逐项一致。
     """
     fingerprint = _sessions_base_fingerprint(data, "exclude", session_version)
+    now = time.monotonic()
     with _sessions_base_cache_lock:
-        cached = _SESSIONS_BASE_CACHE.get(user_id)
-        if cached is not None and cached[0] == fingerprint:
+        cache_key = (str(user_id), "exclude")
+        cached = _SESSIONS_BASE_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == fingerprint
+            and now - cached[3] <= _SESSIONS_BASE_CACHE_TTL_SEC
+        ):
+            _SESSIONS_BASE_CACHE.move_to_end(cache_key)
             return cached[2]
     return _archived_count(data)
 
@@ -5538,11 +5430,9 @@ def _user_data_markdown(user_id: str, data: dict[str, Any]) -> str:
     stats = data.get("statistics") or {}
     usage = _usage_summary(history)
     raw_archived = data.get("archived_sessions")
-    archived_ids = {
-        item
-        for item in (raw_archived if isinstance(raw_archived, list) else [])
-        if isinstance(item, str)
-    }
+    # 与列表 / _archived_count 同口径：整数条目转字符串、首尾空白 strip、
+    # 跳过不可哈希脏条目；容器形状守卫保留（dict 等旧脏数据容错）
+    archived_ids = _id_set(raw_archived if isinstance(raw_archived, list) else None)
     lines.extend(
         [
             "",
@@ -7298,6 +7188,11 @@ def create_app(model: Any = None) -> FastAPI:
         archived: bool = Query(default=False),
     ) -> dict[str, Any]:
         response.headers.update(_enforce_read_rate_limit(state, request))
+        # 先用与 _group_sessions 同口径折叠空白再分支：纯空白 q 此前进入
+        # 搜索分支但内部 raw_query 为空，结果等同无查询却绕过聚合缓存
+        # （每次请求都做 O(消息数) 聚合）。折叠后为空按「无查询词」处理，
+        # 与前端 trim 后不发送 q 的语义一致。
+        q = _normalize_search_query(q)
         # 跨进程版本先于数据读取（同 /api/status）：净零导入后其它 worker
         # 的旧聚合缓存因版本变化立即失效
         session_version = read_session_cache_version(user_id)
@@ -7480,7 +7375,7 @@ def create_app(model: Any = None) -> FastAPI:
         return _json_safe_value(
             {
                 "session_id": session_id,
-                "title": title or "新对话",
+                "title": title or DEFAULT_SESSION_TITLE,
                 "archived": session_id in archived_ids,
                 "messages": rendered_messages,
             }
@@ -7598,7 +7493,7 @@ def create_app(model: Any = None) -> FastAPI:
         raw_title = str(titles.get(session_id) or "")
         if not raw_title:
             # 与列表 / 合集导出同口径：首条用户消息为空白时继续找后续提问
-            raw_title = auto_title_from_messages(messages) or "Aligo 对话"
+            raw_title = auto_title_from_messages(messages) or DEFAULT_SESSION_TITLE
         filename_base = _safe_filename(session_id, "conversation")
         # 文件名带用户维度（与 CLI session-export 的 aligo_<用户>_<会话> 对齐）：
         # 单会话导出不含用户时，同名会话在不同账号间互相覆盖

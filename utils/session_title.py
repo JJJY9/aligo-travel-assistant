@@ -8,6 +8,9 @@
 import re
 
 _TITLE_MAX_CHARS = 40
+# 无任何可用用户消息时的回退标题：列表 / 详情 / 导出 / CLI 必须同值，
+# 否则同一会话在不同入口显示「新对话」与「Aligo 对话」两种标题
+DEFAULT_SESSION_TITLE = "新对话"
 
 
 def session_title_from_content(content: object) -> str:
