@@ -17,7 +17,7 @@ fastapi==0.162.0
 # webapp.server.main() 在解析参数前先 import uvicorn（打包检查执行
 # aligo-web --help 也需要），不能只靠 mcp 的传递依赖
 uvicorn==0.54.0
-httpx==0.28.1
+httpx==0.29.0
 
 # 存储后端集成测试（CI 使用 service 容器）
 redis==8.1.0
