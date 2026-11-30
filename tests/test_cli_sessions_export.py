@@ -180,7 +180,7 @@ def test_export_cleans_placeholder_on_interrupt(monkeypatch):
     target = Path(tempfile.mkdtemp(prefix="chailv_export_")) / "out.md"
     real_writer = cli.write_text_atomic
 
-    def interrupted(path, text):
+    def interrupted(path, text, **kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "write_text_atomic", interrupted)
@@ -206,7 +206,7 @@ def test_export_keeps_concurrent_force_snapshot(monkeypatch):
     )
     target = Path(tempfile.mkdtemp(prefix="chailv_export_")) / "out.md"
 
-    def replace_then_fail(path, text):
+    def replace_then_fail(path, text, **kwargs):
         path.unlink()
         path.write_text("完整快照", encoding="utf-8")
         raise OSError("disk full")
@@ -225,6 +225,65 @@ def test_export_without_sessions(monkeypatch):
     code, out = _run(monkeypatch, _FakeStore([]), "u-export")
     assert code == 1 and "没有可导出的会话" in out
     print("✓ sessions-export 无会话返回 1")
+
+
+def test_export_without_sessions_hints_unassigned(monkeypatch):
+    """全部消息无会话归属：失败提示要指向 user-export 完整备份。"""
+    store = _FakeStore(
+        [
+            _msg("user", "旧消息", "", "2026-11-01T10:00:00"),
+            _msg("assistant", "旧回答", None, "2026-11-01T10:01:00"),
+        ]
+    )
+    code, out = _run(monkeypatch, store, "u-export")
+    assert code == 1
+    assert "没有可导出的会话" in out
+    assert "另有 2 条无会话归属的历史消息未包含" in out
+    assert "user-export" in out, "提示必须给出唯一可行出口"
+    print("✓ 无归属消息的全空导出给出 user-export 指引")
+
+
+def test_export_writes_lf_newlines(monkeypatch):
+    """Windows 落盘固定 LF：与 Web 下载 / 其它导出格式逐字节同口径。"""
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *a, **k: _store()
+    )
+    target = Path(tempfile.mkdtemp(prefix="chailv_export_")) / "out.md"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli.run_sessions_export_standalone("u-export", str(target))
+    assert code == 0
+    raw = target.read_bytes()
+    assert b"\r\n" not in raw, "导出行尾必须固定为 LF"
+    assert raw.decode("utf-8").startswith("# Aligo 会话导出")
+    print("✓ sessions-export 落盘固定 LF")
+
+
+def test_export_cleans_orphan_temp_from_previous_crash(monkeypatch):
+    """一次性目标名的崩溃残留（含完整会话内容）要被后续导出回收。"""
+    import time as _time
+
+    from utils.atomic_write import _temp_prefix
+
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *a, **k: _store()
+    )
+    directory = Path(tempfile.mkdtemp(prefix="chailv_export_"))
+    prefix = _temp_prefix(Path("one-shot-name.md"))
+    stale = directory / f"{prefix}abcdef12.tmp"
+    fresh = directory / f"{prefix}abcdef99.tmp"
+    stale.write_text("完整会话正文", encoding="utf-8")
+    fresh.write_text("并发写者的临时文件", encoding="utf-8")
+    old = _time.time() - 3600
+    os.utime(stale, (old, old))
+    target = directory / "out.md"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli.run_sessions_export_standalone("u-export", str(target))
+    assert code == 0
+    assert not stale.exists(), "超龄孤儿临时文件必须被回收"
+    assert fresh.exists(), "新鲜临时文件属于并发写者，不能误删"
+    print("✓ 会话导出回收崩溃残留的孤儿临时文件")
 
 
 def test_export_failures(monkeypatch):
@@ -407,6 +466,9 @@ if __name__ == "__main__":
         test_export_cleans_placeholder_on_interrupt,
         test_export_keeps_concurrent_force_snapshot,
         test_export_reports_unassigned_messages,
+        test_export_without_sessions_hints_unassigned,
+        test_export_writes_lf_newlines,
+        test_export_cleans_orphan_temp_from_previous_crash,
     ):
         mp = pytest.MonkeyPatch()
         try:

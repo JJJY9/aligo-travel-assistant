@@ -45,6 +45,18 @@ def message_content_key(role: Any, content: Any) -> str:
     return sanitize_message_content(role, content)
 
 
+def message_role_key(role: Any) -> Any:
+    """去重键的角色维度：非字符串角色归一为字符串。
+
+    手写 / 损坏的记忆文件里 ``role`` 可能是 list / dict（合法 JSON，加载端
+    不做隔离）：不可哈希值进入 ``Counter`` 键会抛 TypeError，让整个账号的
+    备份恢复与预览永久失败。归一不影响合法角色的去重语义——待写消息一侧
+    在 :func:`filter_import_messages` 已按 ``str(role)`` 归一，非字符串存量
+    键本就不可能命中合法角色。
+    """
+    return role if isinstance(role, str) else str(role)
+
+
 def session_dedupe_key(value: Any) -> str | None:
     """消息去重用的会话键：旧数据里的整数 id 字符串化，None 保持 None。"""
     return None if value is None else str(value)

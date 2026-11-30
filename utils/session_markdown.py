@@ -14,6 +14,12 @@ _FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 # 递增反引号串）下可退化为超线性。全部转义（围栏内容仍原样保留）是安全
 # 且线性的降级——代价只是代码段样式丢失，不会放过原始 HTML
 _MAX_INLINE_PAIRING_CHARS = 50_000
+# 大消息的行数上限：逐行 split + 引用前缀会为每行物化独立字符串（约
+# 70B/行），50MB 级备份（导入端只限体积与条数、不限单条行数）可放大出
+# ~1.2GB 峰值并 OOM 导出进程。超过行数阈值改为整串转义（C 级 replace，
+# 内存常数倍）：空行前缀由 ">" 变为 "> "（CommonMark 等价），只损失
+# 代码段样式，不会放过原始 HTML
+_MAX_BODY_LINES = 200_000
 
 
 def _fence_open(line: str) -> str:
@@ -78,6 +84,9 @@ def _escape_inline_markdown(text: str) -> str:
     """
     # 反斜杠最先转义，后续插入的转义反斜杠不会被二次转义
     text = text.replace("\\", "\\\\")
+    # & 必须先于尖括号转义：否则原文「&lt;b&gt;」在预览器里被解码成
+    # <b>，与面板显示和 HTML 导出（_escape 先替换 &）不一致
+    text = text.replace("&", "&amp;")
     # 图片语法先于单独的 "[" 处理：两者都会再转义那个 "["
     text = text.replace("![", "\\![")
     for char in "[]()`":
@@ -136,6 +145,8 @@ def _escape_body_line(line: str) -> str:
             continue
         if char in "\\[]()":
             out.append("\\" + char)
+        elif char == "&":
+            out.append("&amp;")
         elif char == "<":
             out.append("&lt;")
         elif char == ">":
@@ -177,9 +188,16 @@ def sanitize_body(text: str) -> str:
       或自动加载远程图片；终端控制序列（ESC / OSC）一并剥离；
     - 超过 :data:`_MAX_INLINE_PAIRING_CHARS` 的消息跳过行内代码配对、
       正文全部转义（围栏内的代码行仍原样保留）：配对扫描在恶意构造下
-      是超线性的，多转义永远安全，只损失代码段样式。
+      是超线性的，多转义永远安全，只损失代码段样式；
+    - 超过 :data:`_MAX_BODY_LINES` 行的消息整体转义（含围栏行）：逐行
+      物化会为每行生成独立字符串，导入端允许的 50MB 级备份可放大出
+      ~1.2GB 峰值；整串转义是常数倍内存，同样不会放过原始 HTML。
     """
     text = strip_terminal_controls(str(text)).strip()
+    if text.count("\n") > _MAX_BODY_LINES:
+        # 行数超限：整串转义后一次加引用前缀（空行 "> " 与 ">" 等价）
+        escaped = _escape_inline_markdown(text)
+        return "> " + escaped.replace("\n", "\n> ")
     lines = text.split("\n")
     rendered: list[str] = []
     fence = ""

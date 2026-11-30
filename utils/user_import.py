@@ -25,6 +25,7 @@ from typing import Any
 from utils.chat_import import (
     filter_import_messages,
     message_content_key,
+    message_role_key,
     prepare_import_messages,
 )
 from utils.errors import (
@@ -973,7 +974,7 @@ def _new_message_rows(
     existing = Counter(
         (
             _message_session_key(message.get("session_id")),
-            message.get("role"),
+            message_role_key(message.get("role")),
             message_content_key(message.get("role"), message.get("content")),
         )
         for message in existing_rows
@@ -1711,6 +1712,12 @@ def parse_user_export(
     warnings_out: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """解析并校验 user-export JSON 文本，返回 ``(可恢复数据, 错误列表)``。"""
+    if isinstance(text, str):
+        # 与 /api/import 的解析前结构预算同口径：CLI 侧不能接受 API 会
+        # 以 413 拒绝的对象炸弹，否则同样的载荷在 CLI 里放大内存
+        problem = backup_structure_problem(text)
+        if problem:
+            return {}, [problem]
     try:
         data = json.loads(text)
     except RecursionError:
@@ -2462,7 +2469,7 @@ def preview_user_import(
         existing = Counter(
             (
                 _message_session_key(message.get("session_id")),
-                message.get("role"),
+                message_role_key(message.get("role")),
                 message_content_key(
                     message.get("role"), message.get("content")
                 ),
@@ -2674,7 +2681,7 @@ def _planned_new_counts(
             existing = Counter(
                 (
                     _message_session_key(message.get("session_id")),
-                    message.get("role"),
+                    message_role_key(message.get("role")),
                     message_content_key(
                         message.get("role"), message.get("content")
                     ),

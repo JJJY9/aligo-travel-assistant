@@ -7264,8 +7264,17 @@ def create_app(model: Any = None) -> FastAPI:
         # strict：PG 故障期不能把回退 JSON 当「没有可导出的会话」/空备份
         store = _open_long_term(user_id, strict=True)
         try:
-            messages = store.get_chat_history()
-            titles = store.get_session_titles()
+            snapshot = getattr(store, "export_snapshot", None)
+            if callable(snapshot):
+                # 消息与标题必须来自同一快照：分两条自动提交查询时，
+                # 导出期间的重命名 / 删除会让标题与消息来自不同版本
+                # （PG 后端），同一文件里的会话清单自相矛盾
+                data = snapshot()
+                messages = data.get("chat_history") or []
+                titles = data.get("session_titles") or {}
+            else:
+                messages = store.get_chat_history()
+                titles = store.get_session_titles()
         except Exception as exc:  # noqa: BLE001 - 读取失败统一提示
             logger.warning("导出全部会话失败: %s", redact_paths(exc))
             raise _storage_failure("读取会话失败", exc) from exc
@@ -7282,6 +7291,20 @@ def create_app(model: Any = None) -> FastAPI:
         from utils.session_markdown import group_sessions
 
         grouped = group_sessions(messages)
+        if not grouped:
+            # 全部历史消息都没有 session_id（旧版本写入 / 手工备份）：
+            # 只报「没有可导出的会话」会让人以为数据不存在，而数据都在、
+            # 唯一完整备份入口是「导出全部数据」（与 CLI 同口径）
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"没有可导出的会话；另有 {len(messages)} 条无会话归属的"
+                    "历史消息未包含，可用「导出全部数据」完整备份"
+                ),
+                headers={
+                    "X-Aligo-Export-Skipped-Unassigned": str(len(messages))
+                },
+            )
         # 无会话归属的历史消息（旧版本写入 / 手工备份）不进会话导出：
         # 用响应头明示被排除的条数（与 CLI 提示同口径），避免调用方把
         # 「全部会话」当成包含所有消息的完整归档
@@ -7486,6 +7509,9 @@ def create_app(model: Any = None) -> FastAPI:
         # strict：同合集导出，PG 故障期不能误报「会话不存在」
         store = _open_long_term(user_id, strict=True)
         try:
+            # 单会话导出不复用 export_snapshot（它会读取全部会话历史，
+            # 单会话成本会回退）：PG 后端这两次读取之间仍有重命名窗口，
+            # 标题与消息可能来自不同版本；合集导出已改走一致快照
             messages = store.get_chat_history(session_id=session_id)
             titles = store.get_session_titles()
         except Exception as exc:  # noqa: BLE001 - 读取失败统一提示
