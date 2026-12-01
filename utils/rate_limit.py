@@ -478,10 +478,11 @@ class RedisRateLimiter:
                 "限流键类型损坏（%s），该键回退为进程内计数", full
             )
             if len(self._corrupt_log_at) > _CORRUPT_KEYS_MAX:
-                oldest = min(
-                    self._corrupt_log_at,
-                    key=lambda name: self._corrupt_log_at[name],
-                )
+                # 并发请求线程也在增删该表：直接对活字典迭代 + 在 lambda
+                # 里回查会抛 RuntimeError / KeyError（并冒泡成 500）。先做
+                # C 层原子快照，再在私有副本上选最早项
+                snapshot = dict(self._corrupt_log_at)
+                oldest = min(snapshot, key=snapshot.__getitem__)
                 self._corrupt_log_at.pop(oldest, None)
 
     def _eval_client(

@@ -556,6 +556,52 @@ def test_wrongtype_key_falls_back_without_degrading_bucket():
     print("✓ WRONGTYPE 单键回退不降级整桶")
 
 
+def test_corrupt_key_log_prune_is_thread_safe():
+    """告警节流的裁剪与并发登记交错时不能抛 dict changed size。"""
+    import logging
+
+    from utils import rate_limit as module
+
+    class _GILReleasingDict(dict):
+        def __getitem__(self, name):
+            value = super().__getitem__(name)
+            time.sleep(0)  # 释放 GIL，给写线程插入新键的机会
+            return value
+
+    limiter = RedisRateLimiter(None, "unit-corrupt", 5, 60)
+    limiter._corrupt_log_at = _GILReleasingDict(
+        {f"seed:{i}": float(i) for i in range(module._CORRUPT_KEYS_MAX + 5)}
+    )
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer():
+        index = 0
+        while not stop.is_set():
+            limiter._corrupt_log_at[f"writer:{index}"] = time.monotonic()
+            index += 1
+            time.sleep(0)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    logging.disable(logging.CRITICAL)
+    try:
+        for index in range(200):
+            try:
+                limiter._note_corrupt_key(f"fresh-{index}")
+            except BaseException as exc:  # noqa: BLE001 - 记录后统一断言
+                errors.append(exc)
+                break
+    finally:
+        stop.set()
+        thread.join(5)
+        logging.disable(logging.NOTSET)
+        limiter._corrupt_keys.clear()
+        limiter._corrupt_log_at.clear()
+    assert not errors, f"并发裁剪不应抛异常：{errors!r}"
+    print("✓ 损坏键告警裁剪在多线程下安全")
+
+
 def test_create_rate_limiter_passes_max_keys():
     """max_keys 透传到进程内实现与 Redis 回退实例。"""
     memory_limiter = create_rate_limiter("x", 5, 60, max_keys=123)
@@ -839,6 +885,7 @@ if __name__ == "__main__":
         finally:
             _mp.undo()
     test_wrongtype_key_falls_back_without_degrading_bucket()
+    test_corrupt_key_log_prune_is_thread_safe()
     test_create_rate_limiter_passes_max_keys()
     test_create_rate_limiter_passes_probe_factory()
     test_refund_returns_one_slot()

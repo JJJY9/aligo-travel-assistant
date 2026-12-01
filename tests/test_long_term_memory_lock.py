@@ -580,6 +580,101 @@ def test_orphan_temp_scan_on_write_path_is_directory_throttled(
     print("✓ 写路径的残留清扫按目录节流")
 
 
+def test_orphan_scan_throttle_is_per_user(tmp_path):
+    """节流键必须带账号：活跃账号不能饿死其它账号的残留清扫。"""
+    import context.long_term_memory as ltm
+
+    ltm._ORPHAN_SCAN_LAST.clear()
+    try:
+        # alice 先占用（她自己的）清扫窗口
+        LongTermMemory("alice", str(tmp_path))
+        stale = tmp_path / ".bob.deadbeef.tmp"
+        stale.write_text("bob snapshot", encoding="utf-8")
+        os.utime(stale, (1_000_000.0, 1_000_000.0))
+        LongTermMemory("bob", str(tmp_path))
+        assert not stale.exists(), (
+            "其它账号的节流窗口不能阻挡 bob 清理自己的残留"
+        )
+    finally:
+        ltm._ORPHAN_SCAN_LAST.clear()
+    print("✓ 孤儿清扫节流按账号隔离")
+
+
+def test_orphan_scan_noop_does_not_extend_window(tmp_path):
+    """已扫过的长寿命实例不做目录 IO，也不续占节流窗口。"""
+    import time
+
+    import context.long_term_memory as ltm
+
+    ltm._ORPHAN_SCAN_LAST.clear()
+    try:
+        memory = LongTermMemory("alice", str(tmp_path))
+        scan_key = (os.path.abspath(str(tmp_path)), "alice")
+        expired = time.time() - ltm._ORPHAN_SCAN_INTERVAL_SEC - 1.0
+        with ltm._ORPHAN_SCAN_LOCK:
+            ltm._ORPHAN_SCAN_LAST[scan_key] = expired
+        memory.save_preference("home_location", "上海")
+        with ltm._ORPHAN_SCAN_LOCK:
+            assert ltm._ORPHAN_SCAN_LAST[scan_key] == expired, (
+                "已扫过的实例不应在窗口到期后无扫描地续占窗口"
+            )
+    finally:
+        ltm._ORPHAN_SCAN_LAST.clear()
+    print("✓ 已扫过的实例不再续占清扫窗口")
+
+
+def test_orphan_scan_claims_before_scanning(tmp_path, monkeypatch):
+    """窗口到期时并发请求只应有一个真正扫描（先占位再扫描）。"""
+    import threading
+    import time
+
+    import context.long_term_memory as ltm
+
+    ltm._ORPHAN_SCAN_LAST.clear()
+    entered = threading.Event()
+    release = threading.Event()
+    counter_lock = threading.Lock()
+    entered_count = 0
+
+    def blocking(self):
+        nonlocal entered_count
+        with counter_lock:
+            entered_count += 1
+        entered.set()
+        release.wait(5)
+        return True
+
+    monkeypatch.setattr(
+        ltm.LongTermMemory, "_cleanup_orphan_temp_files", blocking
+    )
+    barrier = threading.Barrier(8)
+    threads = [
+        threading.Thread(
+            target=lambda: (
+                barrier.wait(),
+                LongTermMemory("u-same", str(tmp_path)),
+            )
+        )
+        for _ in range(8)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        assert entered.wait(5), "至少一个实例应进入扫描"
+        time.sleep(0.2)
+        with counter_lock:
+            assert entered_count == 1, (
+                f"并发窗口到期只应有一个扫描，实际 {entered_count}"
+            )
+        release.set()
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        ltm._ORPHAN_SCAN_LAST.clear()
+    print("✓ 清扫窗口先占位，并发请求只扫描一次")
+
+
 def test_migration_backup_retried_on_write_after_load_lock_timeout(
     tmp_path, monkeypatch
 ):
@@ -815,6 +910,9 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_orphan_temp_cleanup_on_read_path_is_throttled": "需要 tmp_path 夹具",
     "test_orphan_scan_retries_after_transient_oserror": "需要 tmp_path / monkeypatch 夹具",
     "test_orphan_temp_scan_on_write_path_is_directory_throttled": "需要 tmp_path / monkeypatch 夹具",
+    "test_orphan_scan_throttle_is_per_user": "需要 tmp_path 夹具",
+    "test_orphan_scan_noop_does_not_extend_window": "需要 tmp_path 夹具",
+    "test_orphan_scan_claims_before_scanning": "需要 tmp_path / monkeypatch 夹具",
     "test_migration_backup_retried_on_write_after_load_lock_timeout": "需要 tmp_path / monkeypatch 夹具",
     "test_file_lock_empty_lock_file_concurrent_first_open": "需要 tmp_path 夹具",
     "test_load_retries_transient_read_permission_error": "需要 tmp_path / monkeypatch 夹具",

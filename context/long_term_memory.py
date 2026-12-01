@@ -55,10 +55,13 @@ _IN_PROCESS_LOCK_TIMEOUT_SEC = 6.0
 # 崩溃遗留的原子写临时文件最小年龄：活跃写者的临时文件刚创建，靠 mtime
 # 阈值避免误删；600 秒覆盖 dump + fsync + 迁移拷贝的最坏耗时
 _ORPHAN_TEMP_MIN_AGE_SEC = 600.0
-# 只读 / 导出路径的同类清扫按数据目录节流：每次请求都会新建实例，
-# 逐次 scandir 违背热路径成本约束。一小时一次足以覆盖长期只读账号。
+# 只读 / 导出路径的同类清扫按 (数据目录, 账号) 节流：每次请求都会新建
+# 实例，逐次 scandir 违背热路径成本约束。一小时一次足以覆盖长期只读账号。
+# 键必须带账号：清扫只删本账号前缀，若按目录共享节流窗口，活跃账号会
+# 持续抢占窗口，其它账号（乃至已不再登录的账号）的残留快照永远轮不到
+# 清理——而清理它们的完整记忆快照正是该机制的目的
 _ORPHAN_SCAN_INTERVAL_SEC = 3600.0
-_ORPHAN_SCAN_LAST: dict[str, float] = {}
+_ORPHAN_SCAN_LAST: dict[tuple[str, str], float] = {}
 _ORPHAN_SCAN_LAST_MAX = 256
 _ORPHAN_SCAN_LOCK = threading.Lock()
 # 读路径的瞬时占用重试：写路径（_save 的 os.replace）已有 1.5 秒有界
@@ -656,28 +659,45 @@ class LongTermMemory:
         return True
 
     def _cleanup_orphan_temp_files_throttled(self) -> None:
-        """只读 / 导出路径的崩溃残留清扫：同一目录每小时至多一次。
+        """只读 / 导出路径的崩溃残留清扫：同账号同目录每小时至多一次。
 
         长期只读账号（面板 / 导出 / CLI 只读命令）不会走到写路径的清理，
         ``_save`` 在 mkstemp 与 replace 之间被强杀留下的完整记忆快照会
         永久驻留。清理只删超过年龄阈值、前缀精确匹配本账号的 ``.tmp``，
         不触碰活跃写者的新鲜文件（见 :meth:`_cleanup_orphan_temp_files`）。
+
+        节流键为 ``(目录, 账号)``：清扫范围是本账号前缀，若按目录共享
+        窗口，活跃账号会每窗口先到先占，其它账号的残留快照永远不被清理。
+        窗口到期的一拍里并发请求通过「先占位再扫描」去重，避免同一账号
+        的 N 个并发请求各自对目录做一次全量 scandir。
         """
+        if self._orphan_temps_checked:
+            # 已扫过的长寿命实例：既不做目录 IO，也不占用 / 续占节流窗口
+            return
         directory = os.path.abspath(os.path.dirname(self.db_path) or ".")
+        scan_key = (directory, str(self.user_id))
         now = time.time()
         with _ORPHAN_SCAN_LOCK:
-            last = _ORPHAN_SCAN_LAST.get(directory)
+            last = _ORPHAN_SCAN_LAST.get(scan_key)
             if (
                 last is not None
                 and 0.0 <= now - last < _ORPHAN_SCAN_INTERVAL_SEC
             ):
                 return
-        # 扫描在锁外进行（可能涉及目录 IO）：失败时不记账，下一次写 / 读
-        # 可立即重试；成功（或本实例已扫过）才进入下一节流窗口
+            previous = last
+            # 先占位：并发请求在检查处即看到「已有人清扫」而直接返回
+            _ORPHAN_SCAN_LAST[scan_key] = now
+        # 扫描在锁外进行（可能涉及目录 IO）：失败时恢复占位，下一次写 /
+        # 读可立即重试；成功才进入下一节流窗口
         if not self._cleanup_orphan_temp_files():
+            with _ORPHAN_SCAN_LOCK:
+                if previous is None:
+                    _ORPHAN_SCAN_LAST.pop(scan_key, None)
+                else:
+                    _ORPHAN_SCAN_LAST[scan_key] = previous
             return
         with _ORPHAN_SCAN_LOCK:
-            _ORPHAN_SCAN_LAST[directory] = time.time()
+            _ORPHAN_SCAN_LAST[scan_key] = time.time()
             if len(_ORPHAN_SCAN_LAST) > _ORPHAN_SCAN_LAST_MAX:
                 cutoff = time.time() - _ORPHAN_SCAN_INTERVAL_SEC
                 for key in [
