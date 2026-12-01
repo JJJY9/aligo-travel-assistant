@@ -471,6 +471,7 @@ class CheckpointStore:
             return 0
         digest = self._digest(scope)
         removed = 0
+        failed: list[str] = []
         with self._lock:
             for path in self.root.glob("*.json"):
                 data = self._read(path)
@@ -482,8 +483,30 @@ class CheckpointStore:
                     path.unlink()
                     removed += 1
                     self._owner_cache.pop(path.name, None)
+                except FileNotFoundError:
+                    # 另一实例已删：目标已达成，不算失败
+                    self._owner_cache.pop(path.name, None)
                 except OSError:
-                    continue
+                    # 瞬时共享冲突（杀软 / 读者 / 同步盘）：重试一次再记失败
+                    try:
+                        path.unlink()
+                        removed += 1
+                        self._owner_cache.pop(path.name, None)
+                    except FileNotFoundError:
+                        self._owner_cache.pop(path.name, None)
+                    except OSError:
+                        failed.append(path.name)
+        if failed:
+            shown = "、".join(failed[:3])
+            if len(failed) > 3:
+                shown += f" 等 {len(failed)} 个"
+            # 只记文件名的 SHA-256 键，不回显 scope 原文（可能含用户内容）
+            logger.warning(
+                "清理执行检查点失败 %d 个（已删除 %d 个）: %s",
+                len(failed),
+                removed,
+                shown,
+            )
         return removed
 
     def clear(self, key: str) -> None:
@@ -491,8 +514,13 @@ class CheckpointStore:
             path = self._path(key)
             try:
                 path.unlink()
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                # 与 clear_scope 同口径：失败不再静默，残留由 TTL / 上限兜底
+                logger.warning(
+                    "清理执行检查点失败：%s（%s）", path.name, exc
+                )
             self._owner_cache.pop(path.name, None)
 
     def __len__(self) -> int:

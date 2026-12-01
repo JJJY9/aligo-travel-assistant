@@ -478,6 +478,116 @@ def test_clear_scope_transient_read_error_keeps_other_scope(monkeypatch):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_clear_scope_unlink_failure_logs_warning(monkeypatch, caplog):
+    """单文件 unlink 失败不再静默：重试一次后记 WARNING（只回显哈希键），
+    删除成功后再次清理可恢复；其它作用域不受影响。"""
+    import logging
+    from pathlib import Path as _Path
+
+    store, root = _store()
+    try:
+        store.save("u1:s1:t1:d", {"status": "ok"}, scope="u1:s1")
+        store.save("u1:s1:t2:d", {"status": "ok"}, scope="u1:s1")
+        store.save("u1:s2:t1:d", {"status": "ok"}, scope="u1:s2")
+        stuck = store._path("u1:s2:t1:d")
+        real_unlink = _Path.unlink
+
+        def failing_unlink(self, *args, **kwargs):
+            if self == stuck:
+                raise PermissionError(13, "被其它进程占用")
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(_Path, "unlink", failing_unlink)
+        start = len(caplog.records)
+        with caplog.at_level(
+            logging.WARNING, logger="utils.execution_checkpoint"
+        ):
+            removed = store.clear_scope("u1:s2")
+        assert removed == 0
+        assert stuck.exists()
+        warnings = [
+            record
+            for record in caplog.records[start:]
+            if record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1, [r.getMessage() for r in warnings]
+        message = warnings[0].getMessage()
+        assert stuck.name in message
+        assert "u1:s2" not in message, "不能回显作用域明文"
+        monkeypatch.setattr(_Path, "unlink", real_unlink)
+        assert store.clear_scope("u1:s2") == 1
+        assert not stuck.exists()
+        print("✓ 检查点按作用域清理失败记 WARNING 且可恢复")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_clear_key_unlink_failure_logs_warning(monkeypatch, caplog):
+    """单键清理失败不抛出，但必须留下含哈希文件名的 WARNING。"""
+    import logging
+    from pathlib import Path as _Path
+
+    store, root = _store()
+    try:
+        store.save("u1:s1:t1:d", {"status": "ok"})
+        path = store._path("u1:s1:t1:d")
+
+        def failing_unlink(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError(13, "被其它进程占用")
+            raise AssertionError("unexpected unlink")
+
+        monkeypatch.setattr(_Path, "unlink", failing_unlink)
+        start = len(caplog.records)
+        with caplog.at_level(
+            logging.WARNING, logger="utils.execution_checkpoint"
+        ):
+            store.clear("u1:s1:t1:d")
+        assert path.exists()
+        warnings = [
+            record
+            for record in caplog.records[start:]
+            if record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert path.name in warnings[0].getMessage()
+        print("✓ 检查点单键清理失败记 WARNING 且不抛出")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_clear_scope_file_not_found_not_warned(monkeypatch, caplog):
+    """并发删除方已删文件（FileNotFoundError）视为目标达成，不报警。"""
+    import logging
+    from pathlib import Path as _Path
+
+    store, root = _store()
+    try:
+        store.save("u1:s1:t1:d", {"status": "ok"}, scope="u1:s1")
+        path = store._path("u1:s1:t1:d")
+        real_unlink = _Path.unlink
+
+        def missing_unlink(self, *args, **kwargs):
+            if self == path:
+                raise FileNotFoundError(2, "已被其它实例删除")
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(_Path, "unlink", missing_unlink)
+        start = len(caplog.records)
+        with caplog.at_level(
+            logging.WARNING, logger="utils.execution_checkpoint"
+        ):
+            assert store.clear_scope("u1:s1") == 0
+        assert not [
+            record
+            for record in caplog.records[start:]
+            if record.levelno == logging.WARNING
+        ]
+        print("✓ 检查点并发已删不误报失败")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_unlink_if_unchanged_respects_replaced_file():
     """stat 与 unlink 之间被另一实例 os.replace 的新文件不能被删。"""
     store, root = _store()
@@ -677,4 +787,26 @@ if __name__ == "__main__":
         test_prune_does_not_cache_transiently_unreadable_owner(mp)
     finally:
         mp.undo()
+    # caplog 用例用共享替身真实执行：清理失败告警不能跳过（假绿）
+    import _caplog_shim
+
+    _shim = _caplog_shim.CaplogShim()
+    try:
+        mp = _pytest.MonkeyPatch()
+        try:
+            test_clear_scope_unlink_failure_logs_warning(mp, _shim)
+        finally:
+            mp.undo()
+        mp = _pytest.MonkeyPatch()
+        try:
+            test_clear_key_unlink_failure_logs_warning(mp, _shim)
+        finally:
+            mp.undo()
+        mp = _pytest.MonkeyPatch()
+        try:
+            test_clear_scope_file_not_found_not_warned(mp, _shim)
+        finally:
+            mp.undo()
+    finally:
+        _shim.close()
     print("\n全部通过")

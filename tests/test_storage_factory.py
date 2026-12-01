@@ -3152,36 +3152,32 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     # 首尾空白与 Python str.strip() 同口径折叠（含空格 / 制表 / 全角空格）
     assert "btrim(" in sql and "chr(9)" in sql and "chr(32)" in sql
     assert "chr(12288)" in sql
+    # BOM 剥离与行政后缀折叠也必须在 SQL 侧完成：Python 身份层两侧同口径
+    assert "chr(65279)" in sql and "regexp_replace(" in sql
+    assert "特别行政区|自治区|省|市" in sql
     assert "REPLACE(REPLACE(destination" in sql
     assert "REPLACE(REPLACE(COALESCE(origin" in sql
-    # 城市行政后缀由 IN 变体覆盖（Python 身份层折叠「杭州市」→「杭州」，
-    # SQL 投影不折叠，候选查询必须同时覆盖带后缀的存量行）
+    # 候选键与 SQL 投影完全同口径：5 个占位符传同一身份键即可
     assert "IN (%s, %s, %s, %s, %s)" in sql
     # 空键（未提供出发地）也必须凑满 5 个参数，与 SQL 占位符个数一致
     from context.postgres_long_term_memory import _trip_route_key_candidates
 
     assert _trip_route_key_candidates("") == ("",) * 5
-    assert _trip_route_key_candidates("杭州") == (
-        "杭州",
-        "杭州特别行政区",
-        "杭州自治区",
-        "杭州省",
-        "杭州市",
-    )
+    assert _trip_route_key_candidates("杭州") == ("杭州",) * 5
     assert params == (
         "u1",
         _TRIP_ROUTE_CONTROL_CHARS,
         "a\nb\nc",
-        "a\nb\nc特别行政区",
-        "a\nb\nc自治区",
-        "a\nb\nc省",
-        "a\nb\nc市",
+        "a\nb\nc",
+        "a\nb\nc",
+        "a\nb\nc",
+        "a\nb\nc",
         _TRIP_ROUTE_CONTROL_CHARS,
         "北京\n西城",
-        "北京\n西城特别行政区",
-        "北京\n西城自治区",
-        "北京\n西城省",
-        "北京\n西城市",
+        "北京\n西城",
+        "北京\n西城",
+        "北京\n西城",
+        "北京\n西城",
     )
     assert sql.count("%s") == len(params)
     # 未提供出发地（空键）时 IN 仍须凑满 5 个参数，否则 PG 报参数个数不符
@@ -3206,6 +3202,74 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     assert not _TERMINAL_CONTROLS.fullmatch("\t")
     assert trip_id == "trip_1"
     print("✓ PostgreSQL 行程去重按身份口径归一路线")
+
+
+def test_pg_trip_route_sql_projection_parity_with_python():
+    """SQL 路线投影与 normalize_identity_text 对同一语料逐项等价。
+
+    这是不依赖真实 PG 的钉死回归：SQL 模板新增 BOM 剥离 / 行政后缀折叠
+    后，任何一侧口径漂移都会让同一趟行程在候选查询里漏命（重复插入）。
+    """
+    import re
+
+    from context.postgres_long_term_memory import (
+        _TRIP_ROUTE_CONTROL_CHARS,
+        _TRIP_ROUTE_EDGE_SPACES_SQL,
+    )
+    from utils.trip_export import normalize_identity_text
+
+    edge_chars = "".join(
+        chr(int(code))
+        for code in re.findall(r"chr\((\d+)\)", _TRIP_ROUTE_EDGE_SPACES_SQL)
+    )
+    controls = set(_TRIP_ROUTE_CONTROL_CHARS)
+
+    def sql_projection(value):
+        text = str(value or "")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = text.replace(" ", " ").replace(" ", " ")
+        text = "".join(ch for ch in text if ch not in controls)
+        text = text.replace("﻿", "")
+        text = text.strip(edge_chars)
+        match = re.fullmatch(
+            r"(.{2,})(特别行政区|自治区|省|市)", text, re.S
+        )
+        if match:
+            text = match.group(1)
+        return text.strip(edge_chars)
+
+    corpus = [
+        "杭州",
+        "杭州市",
+        "杭州 市",
+        "杭州\t市",
+        "杭州　市",
+        "杭州 市",
+        "﻿杭州",
+        "﻿杭州市",
+        "杭﻿州市",
+        "浙江 省",
+        "广西壮族自治区",
+        "香港特别行政区",
+        "芒市",
+        "津市",
+        "沙市",
+        "市",
+        "自治区",
+        "特别行政区",
+        " 上海 ",
+        "杭州\r\n市",
+        "杭州 市",
+        "杭州\x01市",
+        "杭州市市",
+        "  杭州　",
+        "",
+        "   ",
+        "北京\r\n西城",
+    ]
+    for value in corpus:
+        assert sql_projection(value) == normalize_identity_text(value), value
+    print("✓ PG 路线 SQL 投影与 Python 身份归一逐项等价")
 
 
 def test_json_trip_uid_token_lifecycle():
@@ -5685,6 +5749,69 @@ def test_batch_restore_dedupes_integer_metadata():
     assert memory.set_session_archived("42", archived=False) is True
     assert memory.get_archived_sessions() == []
     print("✓ 批量恢复按字符串口径去重（整数 + 字符串等价）")
+
+
+def test_batch_session_meta_linear_and_idempotent(monkeypatch):
+    """批量置顶/归档一次成集判定：不再逐条扫描列表（大备份 O(k²) 会把
+    全局导入 worker 拖上小时级），且去重 / 幂等语义保持不变。"""
+    import json as json_module
+
+    import context.long_term_memory as ltm_module
+    from context.long_term_memory import LongTermMemory
+
+    path = tempfile.mkdtemp()
+    count = 2000
+    ids = [f"s{index}" for index in range(count)]
+    (Path(path) / "u-linear-batch.json").write_text(
+        json_module.dumps(
+            {
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "Q",
+                        "session_id": session_id,
+                        "timestamp": "2000-01-01T00:00:00",
+                    }
+                    for session_id in ids
+                ]
+                + [
+                    {
+                        "role": "user",
+                        "content": "Q",
+                        "session_id": 42,
+                        "timestamp": "2000-01-01T00:00:00",
+                    }
+                ],
+                "pinned_sessions": [42],
+                "archived_sessions": [42],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    memory = LongTermMemory("u-linear-batch", path)
+    calls = {"n": 0}
+    original = ltm_module._session_ref_matches
+
+    def counting(value, session_id):
+        calls["n"] += 1
+        return original(value, session_id)
+
+    monkeypatch.setattr(ltm_module, "_session_ref_matches", counting)
+    assert memory.set_sessions_pinned(ids, pinned=True) == count
+    assert memory.set_sessions_archived(ids, archived=True) == count
+    assert calls["n"] == 0, "批量恢复不应逐条扫描列表"
+    assert memory.get_pinned_sessions()[1:] == ids
+    assert memory.get_archived_sessions()[1:] == ids
+    # 幂等：重复恢复计数仍为输入条数，列表不重复追加
+    assert memory.set_sessions_pinned(ids, pinned=True) == count
+    assert memory.get_pinned_sessions()[1:] == ids
+    # 整数 + 字符串等价条目：一次取消清空全部等价引用
+    assert memory.set_sessions_pinned(["42"], pinned=False) == 1
+    remaining = memory.get_pinned_sessions()
+    assert 42 not in remaining and "42" not in remaining
+    assert remaining == ids
+    print("✓ 批量置顶/归档线性且幂等")
 
 
 def test_pg_batch_session_meta_single_roundtrip():
@@ -8609,13 +8736,69 @@ def test_json_preference_cap_allows_editing_shadow_key(monkeypatch):
     # 写入规范键后调用方会清理影子键：本次等于替换而非新增，不能 409
     memory.save_preference("home_location", "上海")
     assert memory.get_preference("home_location") == "上海"
-    # 存储层不负责清理影子行（Web / CLI / 导入调用方 best-effort 清理）：
-    # 清掉后总数回到上限，真正的新增仍被拒绝
-    assert memory.delete_preference(" home_location") is True
+    # 名额回收与写入同一次落盘完成：调用方 best-effort 清理变为 no-op，
+    # 即便删除失败也不会停在 cap+1
+    assert " home_location" not in memory.get_preference()
+    assert memory.delete_preference(" home_location") is False
     with pytest.raises(ValueError) as info:
         memory.save_preference("seat", "靠窗")
     assert "偏好条目已达上限" in str(info.value)
-    print("✓ 影子偏好键满额时仍可编辑")
+    print("✓ 影子偏好键满额时仍可编辑且名额同批回收")
+
+
+def test_json_append_preference_reclaims_shadow_atomically(monkeypatch):
+    """恰好满额时 append 新建规范键：影子行与追加在同一次落盘回收，
+    不再依赖调用方 best-effort 删除（删除失败会留下 cap+1）。"""
+    import utils.user_import as ui_module
+    from context.long_term_memory import LongTermMemory
+
+    memory = LongTermMemory("u-pref-shadow-append", tempfile.mkdtemp())
+    memory.save_preference(" hotel_brands", "汉庭")
+    memory.save_preference("airlines", ["国航"])
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 2)
+    memory.append_preference("hotel_brands", "如家")
+    prefs = memory.get_preference()
+    assert prefs == {"airlines": ["国航"], "hotel_brands": ["如家"]}
+    assert " hotel_brands" not in prefs
+    assert memory.delete_preference(" hotel_brands") is False
+    with pytest.raises(ValueError):
+        memory.save_preference("seat", "靠窗")
+    print("✓ append 影子偏好名额同批回收")
+
+
+def test_pg_save_preference_reclaims_shadow_in_same_lock(monkeypatch):
+    """恰好满额时保存规范键：影子行删除与 UPSERT 在同一锁块内、
+    且在代次校验之后执行（重连中止不会先丢影子行）。"""
+    import contextlib
+
+    import utils.user_import as ui_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-pg-shadow-atomic"
+    store._conn = object()
+    store._conn_generation = 0
+    executed: list[tuple[str, tuple | None]] = []
+    store._execute = lambda sql, params=None, replay_safe=True: executed.append(
+        (" ".join(sql.split()), params)
+    )
+    store._fetchone = lambda sql, params=None: None
+    rows = [("airlines", ["国航"]), (" home_location", "旧值")]
+    store._fetchall = lambda sql, params=None: list(rows)
+    store._preference_lock = lambda pref_type: contextlib.nullcontext()
+    store._preference_cap_lock = lambda: contextlib.nullcontext()
+    store._bump_shared_preference_version = lambda: None
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 2)
+    store.save_preference("home_location", "上海")
+    deletes = [item for item in executed if item[0].startswith("DELETE")]
+    inserts = [item for item in executed if item[0].startswith("INSERT")]
+    assert deletes and deletes[0][1] == (
+        "u-pg-shadow-atomic",
+        [" home_location"],
+    ), executed
+    assert inserts, executed
+    assert executed.index(deletes[0]) < executed.index(inserts[0])
+    print("✓ PG 影子偏好名额与 UPSERT 同锁块回收")
 
 
 def test_pg_save_preference_expected_value_guards_lost_update():
@@ -8724,6 +8907,79 @@ def test_pg_preference_cap_counts_expanded_wrapper(monkeypatch):
     assert "偏好条目已达上限" in str(info.value)
     assert not executed, "可见行不需要清理"
     print("✓ PG 偏好上限按展开后的类型计数")
+
+
+def test_pg_preference_cap_hidden_shadow_is_not_replacement(monkeypatch):
+    """hidden 行（空值 / 不可管理键）不占名额，不能当「将被替换的影子行」
+    豁免新增：恰好满额时仍必须拒绝，否则可见类型会变成 201。"""
+    import utils.user_import as ui_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-pg-hidden-shadow"
+    memory._fetchone = lambda sql, params=None: None
+    executed: list[str] = []
+    memory._execute = lambda sql, params=None, replay_safe=True: executed.append(
+        " ".join(sql.split())
+    )
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 200)
+    rows = [(f"p{index}", "x") for index in range(200)]
+    rows.append((" hotel_brands", ""))
+    memory._fetchall = lambda sql, params=None: list(rows)
+    with pytest.raises(ValueError) as info:
+        memory._enforce_preference_cap("hotel_brands")
+    assert "偏好条目已达上限" in str(info.value)
+    assert not any("INSERT INTO aligo_preferences" in sql for sql in executed)
+    print("✓ PG hidden 影子行不算替换名额")
+
+
+def test_pg_preference_cap_empty_wrapper_not_double_counted(monkeypatch):
+    """空 preferences 包裹行会被展开逻辑整个丢弃，不能在 current 里重复
+    扣减（否则恰好 200 个可见类型时少算 1、多放行一个类型）。"""
+    import utils.user_import as ui_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-pg-empty-wrapper"
+    memory._fetchone = lambda sql, params=None: None
+    executed: list[str] = []
+    memory._execute = lambda sql, params=None, replay_safe=True: executed.append(
+        " ".join(sql.split())
+    )
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 200)
+    rows = [(f"p{index}", "x") for index in range(200)]
+    rows.append(("preferences", []))
+    memory._fetchall = lambda sql, params=None: list(rows)
+    with pytest.raises(ValueError) as info:
+        memory._enforce_preference_cap("seat")
+    assert "偏好条目已达上限" in str(info.value)
+    assert any("DELETE FROM aligo_preferences" in sql for sql in executed), (
+        "空包裹行仍应被清理"
+    )
+
+    rows = [(f"p{index}", "x") for index in range(199)]
+    rows.append(("preferences", []))
+    memory._fetchall = lambda sql, params=None: list(rows)
+    memory._enforce_preference_cap("seat")  # 199 个可见：允许新增
+    print("✓ PG 空包裹行不重复扣减名额")
+
+
+def test_pg_preference_cap_visible_shadow_still_replacement(monkeypatch):
+    """有值的可见影子行仍按「替换」放行，并返回其原始键供同锁块回收。"""
+    import utils.user_import as ui_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-pg-visible-shadow"
+    memory._fetchone = lambda sql, params=None: None
+    memory._execute = lambda *args, **kwargs: None
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 2)
+    rows = [("airlines", ["国航"]), (" home_location", "旧值")]
+    memory._fetchall = lambda sql, params=None: list(rows)
+    assert memory._enforce_preference_cap("home_location") == [
+        " home_location"
+    ]
+    print("✓ PG 可见影子行仍按替换放行")
 
 
 def test_json_preference_enumeration_sorted_like_pg():
@@ -9248,6 +9504,87 @@ def test_pg_legacy_preference_migration_replaces_empty_explicit_row():
         pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
         pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
     print("✓ PG 包裹行迁移用嵌套值替换显式空值行")
+
+
+def test_pg_legacy_preference_migration_state_is_bounded():
+    """懒迁移登记表以客户端可控 user_id 为键：READY / SKIP 都必须有界，
+    且过期退避在下次读取时被清掉（进程内存不随轮换 user_id 无界增长）。"""
+    import time
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    def make_store(user_id):
+        store = object.__new__(PostgresLongTermMemory)
+        store.dsn = "postgresql://bounded"
+        store.user_id = user_id
+        store._fetchone = lambda *args, **kwargs: None
+        store._execute = lambda *args, **kwargs: None
+        store._bump_shared_preference_version = lambda: None
+        return store
+
+    store = make_store("u-bounded-ready")
+    key = (store.dsn, store.user_id)
+    with pg_module._LEGACY_PREF_WRAPPER_LOCK:
+        pg_module._LEGACY_PREF_WRAPPER_READY.clear()
+        for index in range(pg_module._LEGACY_PREF_WRAPPER_READY_MAX):
+            pg_module._LEGACY_PREF_WRAPPER_READY.add(
+                (store.dsn, f"old-{index}")
+            )
+    try:
+        store._migrate_legacy_preference_wrapper()
+        assert key in pg_module._LEGACY_PREF_WRAPPER_READY
+        assert (
+            len(pg_module._LEGACY_PREF_WRAPPER_READY)
+            <= pg_module._LEGACY_PREF_WRAPPER_READY_MAX
+        )
+    finally:
+        with pg_module._LEGACY_PREF_WRAPPER_LOCK:
+            pg_module._LEGACY_PREF_WRAPPER_READY.clear()
+
+    # 过期 SKIP 在成功迁移时顺手清掉；未过期仍按退避跳过
+    store = make_store("u-bounded-skip")
+    key = (store.dsn, store.user_id)
+    with pg_module._LEGACY_PREF_WRAPPER_LOCK:
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL[key] = (
+            time.monotonic() - 1
+        )
+    try:
+        store._migrate_legacy_preference_wrapper()
+        assert key not in pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL
+        assert key in pg_module._LEGACY_PREF_WRAPPER_READY
+    finally:
+        with pg_module._LEGACY_PREF_WRAPPER_LOCK:
+            pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+            pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+
+    # 失败分支：SKIP 满额时先清过期项，仍满则整体清空，长度不超过上限
+    store = make_store("u-bounded-fail")
+    key = (store.dsn, store.user_id)
+
+    def boom(*args, **kwargs):
+        raise OSError("boom")
+
+    store._fetchone = boom
+    with pg_module._LEGACY_PREF_WRAPPER_LOCK:
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.clear()
+        for index in range(pg_module._LEGACY_PREF_WRAPPER_SKIP_MAX):
+            pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL[
+                (store.dsn, f"stale-{index}")
+            ] = time.monotonic() - 1
+    try:
+        store._migrate_legacy_preference_wrapper()
+        assert key in pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL
+        assert (
+            len(pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL)
+            <= pg_module._LEGACY_PREF_WRAPPER_SKIP_MAX
+        )
+    finally:
+        with pg_module._LEGACY_PREF_WRAPPER_LOCK:
+            pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.clear()
+            pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+    print("✓ PG 懒迁移登记表有界且过期退避可清理")
 
 
 def test_pg_legacy_preference_migration_lock_order_is_deadlock_free():

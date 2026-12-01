@@ -253,6 +253,41 @@ def body_limit_for(path: str, default: int = MAX_REQUEST_BODY_BYTES) -> int:
     return _BODY_LIMIT_OVERRIDES.get(str(path or ""), default)
 
 
+# /api/import 支持 UTF-16/UTF-32 备份（BOM 识别），而请求体上限按原始字节
+# 计：CLI 对同一上限按编码折算（UTF-16 2x / UTF-32 4x）。Web 不能把上限
+# 抬到 100/200MB（内存 DoS 取舍），但 413 必须说明是编码折算导致的差异，
+# 并给出可行路径，否则用户只看到通用的「请求体过大」。
+_IMPORT_BOMS = (
+    (b"\xff\xfe\x00\x00", "UTF-32"),
+    (b"\x00\x00\xfe\xff", "UTF-32"),
+    (b"\xff\xfe", "UTF-16"),
+    (b"\xfe\xff", "UTF-16"),
+)
+
+
+def _import_body_too_large_detail(prefix: bytes, limit: int) -> str:
+    """413 文案：UTF-16/32 备份给出编码折算提示，其余保持通用文案。
+
+    按 Content-Length 预检时还没有读取请求体（拿不到 BOM），只能给条件式
+    提示；读了请求体的分块路径按 BOM 精确说明编码。
+    """
+    for bom, label in _IMPORT_BOMS:
+        if prefix.startswith(bom):
+            return (
+                f"请求体过大：{label} 备份超出 Web 请求体上限"
+                f"（{max(1, limit // (1024 * 1024))} MB），请改用 CLI "
+                "`python cli.py user-import` 恢复"
+                "（CLI 按编码折算允许 2x/4x）"
+            )
+    if prefix:
+        return f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
+    return (
+        f"请求体过大（上限 {limit // (1024 * 1024)} MB）："
+        "若这是 UTF-16/UTF-32 编码的备份，请改用 CLI "
+        "`python cli.py user-import` 恢复（CLI 按编码折算允许 2x/4x）"
+    )
+
+
 def _route_path(scope: dict[str, Any]) -> str:
     """路由视角的请求路径：剥离 root_path（子路径部署）并归一尾斜杠。
 
@@ -854,7 +889,13 @@ class RequestContextMiddleware:
                     body_size = 0
                 limit = body_limit_for(route_path)
                 if body_size > limit:
-                    detail = f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
+                    # 预检发生在读体之前，拿不到 BOM：/api/import 给条件式
+                    # 编码提示（UTF-16/32 备份在 CLI 侧可按 2x/4x 恢复）
+                    detail = (
+                        _import_body_too_large_detail(b"", limit)
+                        if route_path == "/api/import"
+                        else f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
+                    )
                     await send_wrapper(
                         {
                             "type": "http.response.start",
@@ -1032,6 +1073,7 @@ class BodySizeLimitMiddleware:
             return
 
         received = 0
+        body_prefix = b""
         exceeded = False
         timed_out = False
         sent_rejection = False
@@ -1081,7 +1123,7 @@ class BodySizeLimitMiddleware:
             await send({"type": "http.response.body", "body": body})
 
         async def limited_receive() -> dict[str, Any]:
-            nonlocal received, exceeded, timed_out, body_complete
+            nonlocal received, exceeded, timed_out, body_complete, body_prefix
             if body_complete:
                 return await receive()
             if response_started:
@@ -1110,7 +1152,11 @@ class BodySizeLimitMiddleware:
                     timed_out = True
                     raise _BodyReadTimeout() from None
             if message.get("type") == "http.request":
-                received += len(message.get("body") or b"")
+                chunk = message.get("body") or b""
+                if len(body_prefix) < 4:
+                    # 只保留前 4 字节用于识别 UTF-16/32 BOM（413 文案）
+                    body_prefix = (body_prefix + chunk)[:4]
+                received += len(chunk)
                 if received > limit:
                     exceeded = True
                     raise _BodyTooLarge()
@@ -1128,10 +1174,12 @@ class BodySizeLimitMiddleware:
                 # 改写（补发第二个 response.start 会触发 ASGI 协议错误）
                 if message.get("type") == "http.response.start":
                     if not response_started:
-                        await send_rejection(
-                            413,
-                            f"请求体过大（上限 {limit // (1024 * 1024)} MB）",
+                        detail = (
+                            _import_body_too_large_detail(body_prefix, limit)
+                            if route_path == "/api/import"
+                            else f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
                         )
+                        await send_rejection(413, detail)
                 elif message.get("type") not in (
                     "http.response.body",
                     "http.response.trailers",
@@ -1173,9 +1221,12 @@ class BodySizeLimitMiddleware:
         # 应用吞掉异常且没有发出任何响应时，在这里补发拒绝响应；响应头
         # 已发出时无法补发（第二个 response.start 是 ASGI 协议错误）
         if exceeded and not response_started:
-            await send_rejection(
-                413, f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
+            detail = (
+                _import_body_too_large_detail(body_prefix, limit)
+                if route_path == "/api/import"
+                else f"请求体过大（上限 {limit // (1024 * 1024)} MB）"
             )
+            await send_rejection(413, detail)
         elif timed_out and not response_started:
             await send_rejection(408, "请求体读取超时，请重试")
 
@@ -2210,6 +2261,10 @@ class AligoWebApp:
         # 与导出槽分开，面板刷新（同拍分类 + 列表）不会互相踩踏，导出
         # 下载在途时也不会让知识库面板得到「导出任务过多」这种无关 503
         self.kb_read_slots = threading.BoundedSemaphore(4)
+        # 会话详情是全量物化（整段历史渲染 + 安全树复制 + JSON 序列化，
+        # 实测峰值约为逻辑内容的 2 倍）：大会话并发打开可把进程推过 GB 级。
+        # 与导出槽分开，导出下载在途时打开会话不会收到「导出任务过多」
+        self.session_read_slots = threading.BoundedSemaphore(4)
         # 同一时间只允许一个检索评测：配置 Redis 时跨实例共享，故障回退进程内；
         # 工厂让启动时 Redis 不可用的实例在恢复后重新参与共享锁
         self.eval_lock = DistributedLock(
@@ -6021,6 +6076,34 @@ def create_app(model: Any = None) -> FastAPI:
 
         return wrapper
 
+    def _session_read_guard(func):
+        """会话详情读取的并发上限（与导出槽分离）。
+
+        详情端点没有 limit / 游标，整段历史一次物化；备份导入允许单会话
+        接近 50MB，默认线程池可同时跑几十个这样的 GET。只按次数限流挡
+        不住瞬时并发（与导出槽同一个论证），这里限制同时物化的请求数。
+        独立的槽位语义：导出下载在途时打开会话不应收到「导出任务过多」。
+        """
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            # 已超限的请求不占物化槽位：先回 429（限流）而不是 503
+            _precheck_rate_limit(
+                state, kwargs.get("request"), state.read_limiter, "数据读取"
+            )
+            if not state.session_read_slots.acquire(blocking=False):
+                raise HTTPException(
+                    status_code=503,
+                    detail="会话读取任务过多，请稍后再试",
+                    headers={"Retry-After": "5"},
+                )
+            try:
+                return func(*args, **kwargs)
+            finally:
+                state.session_read_slots.release()
+
+        return wrapper
+
     @app.get("/")
     def index(request: Request) -> Response:
         # 入口页必须每次重新验证：缓存的旧 index.html 搭配新 app.js（新增
@@ -7461,6 +7544,7 @@ def create_app(model: Any = None) -> FastAPI:
         )
 
     @app.get("/api/sessions/{session_id}", dependencies=[Depends(_cross_site_side_effect)])
+    @_session_read_guard
     def get_session_messages(
         request: Request,
         response: Response,
@@ -8272,6 +8356,7 @@ def create_app(model: Any = None) -> FastAPI:
                 raise HTTPException(
                     status_code=503,
                     detail=f"{exc}（请求 ID：{_request_id(request)}）",
+                    headers={"Retry-After": "5"},
                 ) from exc
             # v2.0 幂等缓存写入在下方成功路径统一完成（键与回放口径见上）
             disconnected = False
@@ -8638,6 +8723,7 @@ def create_app(model: Any = None) -> FastAPI:
                 raise HTTPException(
                     status_code=503,
                     detail=f"{exc}（请求 ID：{rid}）",
+                    headers={"Retry-After": "5"},
                 ) from exc
             lease = _SessionTurnLease(lock, session)
             # 构造会话（PG 连接 / 建表、Redis ping、隔离扫描，可达数秒）

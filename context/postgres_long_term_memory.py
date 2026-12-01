@@ -119,9 +119,13 @@ _TRIP_ROUTE_EDGE_SPACES_SQL = "||".join(
     )
 )
 _TRIP_ROUTE_KEY_SQL_TEMPLATE = (
+    "btrim(regexp_replace("
     "btrim(translate("
-    "replace(replace(REPLACE(REPLACE({column}, E'\\r\\n', E'\\n'), "
-    "E'\\r', E'\\n'), chr(8232), ' '), chr(8233), ' '), %s, ''), "
+    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({column}, "
+    "E'\\r\\n', E'\\n'), E'\\r', E'\\n'), chr(8232), ' '), chr(8233), "
+    "' '), chr(65279), ''), %s, ''), "
+    + _TRIP_ROUTE_EDGE_SPACES_SQL
+    + "), '^(.{{2,}})(特别行政区|自治区|省|市)$', '\\1'), "
     + _TRIP_ROUTE_EDGE_SPACES_SQL
     + ")"
 )
@@ -131,23 +135,20 @@ def _trip_route_key_sql(column: str) -> str:
     return _TRIP_ROUTE_KEY_SQL_TEMPLATE.format(column=column)
 
 
-# SQL 投影不折叠城市行政后缀，而 Python 身份层（normalize_identity_text）
-# 会（「杭州市」→「杭州」）：候选查询按身份键等价形态 IN 覆盖带后缀的
-# 存量行，否则面板 / 对话交叉写入的同一趟行程永远命中不了（重复建档）
+# SQL 投影与 Python 身份层（normalize_identity_text）完全同口径：BOM 剥离、
+# 首尾空白折叠、城市行政后缀只剥一次且保留至少两字。两边不一致会让
+# 「杭州 市」「﻿杭州」这类存量行在候选查询里永远命中不了，每次保存都
+# 重复插入（JSON 后端两侧都走 Python 归一，不受影响）。
+# 后缀剥离用 regexp_replace 的「至少两字 + 后缀锚定」形式表达 Python 的
+# ``len(text) - len(suffix) >= 2`` 守卫，避免在 SQL 里重复投影表达式
+# （重复会让 ``%s`` 占位符个数翻倍、破坏调用方参数契约）。
 _TRIP_CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
 
 
 def _trip_route_key_candidates(key: str) -> tuple[str, ...]:
-    # SQL 固定 5 个占位符：空键（未提供出发地）也必须凑满 5 个同值参数，
-    # 否则候选查询的占位符与参数个数不符（PG 直接报参数不足）
-    if not key:
-        return (key,) * (len(_TRIP_CITY_SUFFIXES) + 1)
-    variants = [key]
-    for suffix in _TRIP_CITY_SUFFIXES:
-        candidate = f"{key}{suffix}"
-        if candidate not in variants:
-            variants.append(candidate)
-    return tuple(variants)
+    # SQL 固定 5 个占位符：候选查询形状与参数个数保持不变。SQL 投影已与
+    # Python 身份归一完全同口径（含 BOM / 后缀前空白），5 个参数同值即可。
+    return (key,) * (len(_TRIP_CITY_SUFFIXES) + 1)
 
 
 _TRIP_DESTINATION_KEY = "destination"
@@ -183,6 +184,41 @@ _LEGACY_PREF_WRAPPER_LOCK = threading.Lock()
 # 兜底，但不能每个请求都重试迁移并刷一条 WARNING
 _LEGACY_PREF_WRAPPER_SKIP_UNTIL: dict[tuple[str, str], float] = {}
 _LEGACY_PREF_WRAPPER_SKIP_SEC = 60.0
+# 两个进程内登记表的硬上限：user_id 由请求方提供、可以轮换，无界集合会让
+# Web 进程内存随「曾读过偏好的不同 user_id 数」单调增长（慢速 DoS）。
+# 被淘汰的账号下次读偏好会重跑一次幂等迁移（最多多一次 SELECT），行为安全。
+_LEGACY_PREF_WRAPPER_READY_MAX = 4096
+_LEGACY_PREF_WRAPPER_SKIP_MAX = 4096
+
+
+def _remember_legacy_pref_ready(key: tuple[str, str]) -> None:
+    """登记已完成懒迁移的账号；调用方必须已持有 ``_LEGACY_PREF_WRAPPER_LOCK``。"""
+    if (
+        key not in _LEGACY_PREF_WRAPPER_READY
+        and len(_LEGACY_PREF_WRAPPER_READY) >= _LEGACY_PREF_WRAPPER_READY_MAX
+    ):
+        # 满额整体清空（与 JSON 后端 _BACKUP_VALID_CACHE 同风格）：
+        # 逐条 LRU 需要额外记账，而重跑迁移只是幂等只读 + 无包裹行时不写
+        _LEGACY_PREF_WRAPPER_READY.clear()
+    _LEGACY_PREF_WRAPPER_READY.add(key)
+
+
+def _bounded_legacy_pref_skip() -> None:
+    """失败退避表满额时先清过期项、仍满则整体清空；调用方须持全局锁。
+
+    退避只为降噪：清空最多让后续几个失败请求多刷一条 WARNING 并重试一次。
+    """
+    if len(_LEGACY_PREF_WRAPPER_SKIP_UNTIL) < _LEGACY_PREF_WRAPPER_SKIP_MAX:
+        return
+    now = time.monotonic()
+    for expired_key in [
+        item
+        for item, until in _LEGACY_PREF_WRAPPER_SKIP_UNTIL.items()
+        if until <= now
+    ]:
+        _LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(expired_key, None)
+    if len(_LEGACY_PREF_WRAPPER_SKIP_UNTIL) >= _LEGACY_PREF_WRAPPER_SKIP_MAX:
+        _LEGACY_PREF_WRAPPER_SKIP_UNTIL.clear()
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS aligo_preferences (
@@ -959,7 +995,7 @@ class PostgresLongTermMemory:
                 if current != expected_value:
                     raise ValueError("偏好已在其它会话被修改，请刷新后重试")
             with self._preference_cap_lock():
-                self._enforce_preference_cap(pref_type)
+                shadow_keys = self._enforce_preference_cap(pref_type)
                 if expected_generation is not None:
                     self._abort_if_generation_changed(expected_generation)
                 elif expected_value is not None:
@@ -968,6 +1004,16 @@ class PostgresLongTermMemory:
                     # 静默覆盖并发修改并返回 200，违背 expect 的 409 契约
                     # （append_preference 的读-合并-写同为此模式）
                     self._abort_if_generation_changed(snapshot_generation)
+                if isinstance(shadow_keys, list) and shadow_keys:
+                    # 名额回收与 UPSERT 同一锁块、且在代次校验之后：重连
+                    # 中止不会先删掉影子行留下数据丢失。调用方随后的
+                    # best-effort 删除变为 no-op，失败也不再留下 cap+1
+                    self._execute(
+                        "DELETE FROM aligo_preferences"
+                        " WHERE user_id = %s AND pref_type = ANY(%s)",
+                        (self.user_id, shadow_keys),
+                        replay_safe=False,
+                    )
                 self._execute(
                     """
                     INSERT INTO aligo_preferences (user_id, pref_type, value)
@@ -983,22 +1029,23 @@ class PostgresLongTermMemory:
         # 提交成功后再推进版本：其它实例的快照缓存据此立即失效
         self._bump_shared_preference_version()
 
-    def _enforce_preference_cap(self, pref_type: str) -> None:
+    def _enforce_preference_cap(self, pref_type: str) -> list[str]:
         """新建偏好类型前复核类型数上限（用户级写锁内，跨类型并发安全）。
 
-        调用方的 INSERT 一律禁止重放：既有类型也可能在重连空档被删除，
-        重放会成为未经过上限复核的新增行，所以这里没有「可安全重试」
-        的返回值。"""
+        返回恰好满额时被本次写入「替换」的影子原始键（调用方在同一锁块
+        内删除它们，名额回收不依赖 best-effort 调用方清理）。调用方的
+        INSERT 一律禁止重放：既有类型也可能在重连空档被删除，重放会成为
+        未经过上限复核的新增行，所以这里没有「可安全重试」的返回值。"""
         try:
             from utils.user_import import _MAX_PREFERENCES
         except Exception:  # noqa: BLE001 - 依赖缺失时按无上限
-            return
+            return []
         row = self._fetchone(
             "SELECT 1 FROM aligo_preferences WHERE user_id = %s AND pref_type = %s",
             (self.user_id, pref_type),
         )
         if row is not None:
-            return
+            return []
         rows = self._fetchall(
             "SELECT pref_type, value FROM aligo_preferences WHERE user_id = %s",
             (self.user_id,),
@@ -1029,20 +1076,28 @@ class PostgresLongTermMemory:
         expanded = expand_legacy_preference_wrapper(
             {str(item[0]): item[1] for item in rows}
         )
-        current = len(expanded) - len(hidden)
+        # hidden 行已在上面按原始行收集；空包裹行会被 expand 整个丢弃，
+        # 不能再从 current 重复扣减一次（否则恰好满额时少算 1）
+        hidden_set = set(hidden)
+        current = len(expanded) - sum(1 for key in expanded if key in hidden_set)
         # 与 Web PUT / CLI pref-set 的「编辑影子行 = 替换」预检同口径：与
-        # 规范键仅差首尾空白的存量行会在本次写入后被调用方清理并释放
-        # 名额，恰好满额时不能让该行永远无法编辑
-        shadowed = any(
-            str(row[0]) != pref_type and str(row[0]).strip() == pref_type
+        # 规范键仅差首尾空白的存量行会在本次写入后释放名额，恰好满额时
+        # 不能让该行永远无法编辑。hidden 行本就不占名额、删除它不会释放
+        # 可见名额，不能当作替换（否则可多写一个类型）
+        shadow_keys = [
+            str(row[0])
             for row in rows
-        )
+            if str(row[0]) != pref_type
+            and str(row[0]).strip() == pref_type
+            and str(row[0]) not in hidden_set
+        ]
         # 只拦「导入前未越限、本次新增会推过上限」：已越限的历史账号
         # 不再被永久拒绝，与导入侧按轴基线豁免一致
-        if current == _MAX_PREFERENCES and not shadowed:
+        if current == _MAX_PREFERENCES and not shadow_keys:
             raise ValueError(
                 f"偏好条目已达上限（{_MAX_PREFERENCES}），请先删除不用的偏好"
             )
+        return shadow_keys
 
     def _migrate_legacy_preference_wrapper(self) -> None:
         """懒迁移：把旧版 ``preferences`` 包裹行展开为独立偏好类型。
@@ -1065,8 +1120,12 @@ class PostgresLongTermMemory:
         key = (dsn, self.user_id)
         if key in _LEGACY_PREF_WRAPPER_READY:
             return
-        if _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
-            return
+        skip_until = _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key)
+        if skip_until is not None:
+            if skip_until > time.monotonic():
+                return
+            # 过期退避顺手清掉：SKIP 表同样以客户端可控 user_id 为键
+            _LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
         conn_lock = getattr(self, "_conn_lock", None)
         if conn_lock is None:
             # 部分构造的实例（测试替身）没有初始化锁：惰性补齐
@@ -1079,8 +1138,11 @@ class PostgresLongTermMemory:
         with conn_lock, _LEGACY_PREF_WRAPPER_LOCK:
             if key in _LEGACY_PREF_WRAPPER_READY:
                 return
-            if _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
-                return
+            skip_until = _LEGACY_PREF_WRAPPER_SKIP_UNTIL.get(key)
+            if skip_until is not None:
+                if skip_until > time.monotonic():
+                    return
+                _LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
             if self._connection_in_explicit_transaction():
                 return
             try:
@@ -1090,7 +1152,7 @@ class PostgresLongTermMemory:
                     (self.user_id,),
                 )
                 if wrapper is None or not isinstance(wrapper[0], list):
-                    _LEGACY_PREF_WRAPPER_READY.add(key)
+                    _remember_legacy_pref_ready(key)
                     return
                 rows = self._fetchall(
                     "SELECT pref_type, value FROM aligo_preferences"
@@ -1145,11 +1207,12 @@ class PostgresLongTermMemory:
                     self.user_id,
                     exc,
                 )
+                _bounded_legacy_pref_skip()
                 _LEGACY_PREF_WRAPPER_SKIP_UNTIL[key] = (
                     time.monotonic() + _LEGACY_PREF_WRAPPER_SKIP_SEC
                 )
                 return
-            _LEGACY_PREF_WRAPPER_READY.add(key)
+            _remember_legacy_pref_ready(key)
         # 其它实例的快照缓存需要立刻看到展开后的类型
         self._bump_shared_preference_version()
 

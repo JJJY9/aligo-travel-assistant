@@ -14329,6 +14329,58 @@ def test_chunked_import_body_too_large(monkeypatch):
     print("✓ /api/import 的分块请求体同样按实际读取量截断")
 
 
+def test_import_413_utf16_bom_gives_cli_hint(monkeypatch):
+    """UTF-16/UTF-32 备份超过 Web 原始字节上限时，413 文案须说明编码
+    折算差异并指向 CLI（同一逻辑备份 CLI 按 2x/4x 预算可恢复）。"""
+    from webapp import server as server_module
+
+    monkeypatch.setitem(
+        server_module._BODY_LIMIT_OVERRIDES, "/api/import", 512
+    )
+    client = _client()
+    user = _unique_user("web_import_utf16_hint")
+    try:
+        utf16_body = b"\xff\xfe" + ("x" * 800).encode("utf-16-le")
+        response = client.post(
+            "/api/import",
+            params={"user_id": user},
+            content=utf16_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 413, response.text[:300]
+        detail = response.json()["detail"]
+        # 带 Content-Length 的预检发生在读体前：给条件式编码提示
+        assert "UTF-16/UTF-32" in detail and "cli.py user-import" in detail, detail
+
+        # 分块传输读了请求体：按 BOM 精确说明编码与可用的 CLI 路径
+        chunked = client.post(
+            "/api/import",
+            params={"user_id": user},
+            content=[utf16_body],
+            headers={"Content-Type": "application/json"},
+        )
+        assert chunked.status_code == 413
+        assert "content-length" not in chunked.request.headers
+        chunked_detail = chunked.json()["detail"]
+        assert "UTF-16 备份" in chunked_detail, chunked_detail
+        assert "cli.py user-import" in chunked_detail
+
+        # 无 BOM 的超限请求保持通用文案（不误导 UTF-8 用户）
+        generic = client.post(
+            "/api/import",
+            params={"user_id": user},
+            content=[b"z" * 2048],
+            headers={"Content-Type": "application/json"},
+        )
+        assert generic.status_code == 413
+        generic_detail = generic.json()["detail"]
+        assert "请求体过大" in generic_detail
+        assert "cli.py" not in generic_detail
+    finally:
+        _cleanup(user)
+    print("✓ UTF-16/32 备份 413 给出 CLI 编码折算提示（预检 / 分块）")
+
+
 def test_gzip_compression_excludes_sse():
     """静态资源与 JSON 启用 gzip；SSE 流保持原样（压缩会破坏实时进度）。"""
     from context.storage import create_long_term_memory
@@ -16041,6 +16093,60 @@ def test_kb_group_lookup_uses_read_slots(monkeypatch):
     ok = client.get("/api/knowledge/documents/1/group")
     assert ok.status_code == 200 and calls == [1]
     print("✓ 整组回填受知识库读并发槽约束")
+
+
+def test_session_detail_uses_read_slots(monkeypatch):
+    """会话详情全量物化受独立读槽约束：槽满 503、导出槽互不影响、
+    限流预检优先（429 不占槽）。"""
+    client = _client()
+    state = client.app.state.aligo
+    user = _unique_user("web_session_read_slots")
+    try:
+        held = [
+            state.session_read_slots.acquire(blocking=False) for _ in range(4)
+        ]
+        assert all(held)
+        response = client.get("/api/sessions/s1", params={"user_id": user})
+        assert response.status_code == 503
+        assert "会话读取任务过多" in response.json()["detail"]
+        assert response.headers.get("Retry-After") == "5"
+    finally:
+        for _ in held:
+            state.session_read_slots.release()
+    ok = client.get("/api/sessions/s1", params={"user_id": user})
+    assert ok.status_code == 200
+
+    # 导出槽占满不影响打开会话（独立槽位语义）
+    export_held = [state.export_slots.acquire(blocking=False) for _ in range(2)]
+    try:
+        assert all(export_held)
+        still_ok = client.get("/api/sessions/s1", params={"user_id": user})
+        assert still_ok.status_code == 200
+    finally:
+        for _ in export_held:
+            state.export_slots.release()
+
+    # 限流预检优先：已超限请求回 429 且不消耗会话读槽
+    from utils.rate_limit import create_rate_limiter
+
+    original_limiter = state.read_limiter
+    state.read_limiter = create_rate_limiter("read", 1, 60, None)
+    try:
+        assert client.get(
+            "/api/sessions/s1", params={"user_id": user}
+        ).status_code == 200
+        limited = client.get("/api/sessions/s1", params={"user_id": user})
+        assert limited.status_code == 429
+        probes = [
+            state.session_read_slots.acquire(blocking=False) for _ in range(4)
+        ]
+        assert all(probes), "429 请求不能占用会话读槽"
+        for _ in probes:
+            state.session_read_slots.release()
+    finally:
+        state.read_limiter = original_limiter
+    _cleanup(user)
+    print("✓ 会话详情受独立读并发槽约束（预检 / 导出槽隔离）")
 
 
 def test_kb_delete_grouped_fragment_maps_400(monkeypatch):
@@ -18140,14 +18246,16 @@ def test_chat_maps_session_capacity_to_503(monkeypatch):
     )
     assert response.status_code == 503
     assert "并发会话过多" in response.json()["detail"]
+    assert response.headers.get("Retry-After") == "5"
     stream = client.post(
         "/api/chat/stream",
         json={"message": "你好", "user_id": user, "session_id": "s1"},
     )
     assert stream.status_code == 503
     assert "并发会话过多" in stream.json()["detail"]
+    assert stream.headers.get("Retry-After") == "5"
     _cleanup(user)
-    print("✓ 会话容量拒绝映射 503（普通与流式）")
+    print("✓ 会话容量拒绝映射 503 且带 Retry-After（普通与流式）")
 
 
 def test_write_endpoints_reject_unwritable_text():

@@ -434,11 +434,11 @@ class _FlakyRedis:
         args = list(keys_and_args[numkeys:]) or [""]
         if "local tomb = KEYS[1]" in script:
             # 墓碑原子写入：SADD 指纹 + EXPIRE + SREM seen + 按原文 LREM
-            # 间隙复活副本（ARGV: TTL, 条数, 指纹…, 删除明细原文…）
+            # 间隙复活副本（ARGV: TTL, 条数, tombq 上限, 指纹…, 删除明细…）
             tomb = self.tomb.setdefault(keys[0], set())
             count = int(args[1]) if len(args) > 1 and args[1] else 0
-            ids = list(args[2 : 2 + count])
-            raws = list(args[2 + count :])
+            ids = list(args[3 : 3 + count])
+            raws = list(args[3 + count :])
             tomb.update(ids)
             self.tomb_ttls.append(int(args[0]) if args and args[0] else 0)
             seen = self.seen.get(keys[1])
