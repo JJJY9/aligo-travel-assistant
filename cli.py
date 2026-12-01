@@ -3761,7 +3761,9 @@ def run_knowledge_export_standalone(
         path,
         force,
         lambda target: write_text_atomic(
-            target, json.dumps(payload, ensure_ascii=False, indent=2)
+            target,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            newline="\n",
         ),
     )
     if rc:
@@ -4694,7 +4696,7 @@ def run_user_import_standalone(
     from utils.session_ids import RESERVED_SESSION_IDS
     from utils.tombstones import is_sessions_deleted, tombstone_checks_available
     from utils.user_import import (
-        _store_export_snapshot,
+        _require_import_baseline,
         drop_sessions,
         knowledge_only_limit_hint,
     )
@@ -4764,8 +4766,9 @@ def run_user_import_standalone(
             knowledge_skip_reason = ""
             if dry_run:
                 # 预览需要账号现有数据做基线豁免与合并复核；快照只全量
-                # 读取一次
-                snapshot = _store_export_snapshot(store)
+                # 读取一次。读取失败按可重试错误展示：预览与真实执行的
+                # 结论必须一致（退化为只查备份自身会低估合并体积）
+                snapshot = _require_import_baseline(store)
                 knowledge_unverified: dict[str, str] = {}
                 merged_problem = merged_backup_limit_problem(
                     store,

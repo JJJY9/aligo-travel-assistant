@@ -149,9 +149,15 @@ class CheckpointStore:
                     exc,
                 )
             return _UNREADABLE
+        except ValueError:  # UnicodeDecodeError：内容确实不是 UTF-8 文本
+            # 解码在 read_text 阶段失败，到不了下方的 json.loads 分支；
+            # 与非法 JSON 同一口径按损坏处理（模块契约：移出、不阻断）
+            self._unlink_if_unchanged(path, stat_result)
+            return None
         try:
             data = json.loads(raw)
-        except ValueError:  # JSONDecodeError / UnicodeDecodeError：确实损坏
+        except (ValueError, RecursionError):
+            # JSONDecodeError / 超深嵌套（RecursionError）：确实损坏。
             # 损坏：移出，避免每次重试都撞同一个坏文件。按 stat 身份复核，
             # 并发实例刚提交的新文件不能被误删
             self._unlink_if_unchanged(path, stat_result)
@@ -341,7 +347,7 @@ class CheckpointStore:
             return False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return False
         return isinstance(data, dict) and (
             isinstance(data.get("key"), str)

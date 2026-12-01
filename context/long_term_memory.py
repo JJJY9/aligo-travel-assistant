@@ -9,7 +9,6 @@ import functools
 import json
 import logging
 import os
-import re
 import secrets
 import shutil
 import tempfile
@@ -44,7 +43,7 @@ from utils.preference_values import (
     is_manageable_pref_type,
 )
 from utils.timestamps import chronological_key, to_aware
-from utils.trip_dedupe import trip_id_text
+from utils.trip_dedupe import trip_id_number, trip_id_text
 from utils.turn_meta import extract_turn_meta
 
 logger = logging.getLogger(__name__)
@@ -56,6 +55,12 @@ _IN_PROCESS_LOCK_TIMEOUT_SEC = 6.0
 # 崩溃遗留的原子写临时文件最小年龄：活跃写者的临时文件刚创建，靠 mtime
 # 阈值避免误删；600 秒覆盖 dump + fsync + 迁移拷贝的最坏耗时
 _ORPHAN_TEMP_MIN_AGE_SEC = 600.0
+# 只读 / 导出路径的同类清扫按数据目录节流：每次请求都会新建实例，
+# 逐次 scandir 违背热路径成本约束。一小时一次足以覆盖长期只读账号。
+_ORPHAN_SCAN_INTERVAL_SEC = 3600.0
+_ORPHAN_SCAN_LAST: dict[str, float] = {}
+_ORPHAN_SCAN_LAST_MAX = 256
+_ORPHAN_SCAN_LOCK = threading.Lock()
 # 读路径的瞬时占用重试：写路径（_save 的 os.replace）已有 1.5 秒有界
 # 重试，读路径此前单次 open——Windows 上同步盘 / 杀软短暂以受限共享打开
 # 文件时，所有接口成片 503。只重试共享冲突 / 权限抖动类 errno：
@@ -76,20 +81,37 @@ def _file_lock_held_paths() -> set[str]:
     return held
 
 
+def _decode_memory_text(raw: bytes) -> str:
+    """按 BOM 识别解码记忆 JSON 文本（与 /api/import、CLI user-import 同口径）。
+
+    Windows 记事本「另存为 Unicode」或第三方工具会把存档重存为带 BOM 的
+    UTF-16 / UTF-8；严格 ``utf-8`` 解码会抛 UnicodeDecodeError（UTF-16）
+    或让 json.loads 报 "Unexpected UTF-8 BOM"，把原本合法的数据判成损坏
+    并隔离。无 BOM 的常规 UTF-8 输入与 ``utf-8`` 解码逐字节等价
+    （``utf-8-sig`` 仅在存在 BOM 时剥离）。
+    """
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
 def _read_text_with_retry(path: str) -> tuple[os.stat_result, str]:
     """读取文本并返回 (读取前指纹, 内容)；瞬时权限冲突有界重试。
 
     指纹在 read 之前 fstat：若存在原地写者，得到的是不晚于所读字节的
     指纹，只会多一次重载、不会假命中。读句柄尽早关闭：Windows 上任何
     打开中的句柄都会让其它进程的 os.replace 失败（WinError 5）。
+    解码按 BOM 识别 UTF-8 / UTF-16 / UTF-32（见 :func:`_decode_memory_text`）。
     """
     deadline = time.monotonic() + _READ_RETRY_WINDOW_SEC
     while True:
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            with open(path, "rb") as handle:
                 stat_info = os.fstat(handle.fileno())
-                raw = handle.read()
-            return stat_info, raw
+                payload = handle.read()
+            return stat_info, _decode_memory_text(payload)
         except OSError as exc:
             if (
                 exc.errno not in _READ_RETRY_ERRNOS
@@ -281,9 +303,11 @@ def _backup_parsed_valid(backup: str) -> bool:
     if key is not None and key in _BACKUP_VALID_CACHE:
         return True
     try:
-        with open(backup, encoding="utf-8") as existing:
-            valid = isinstance(json.load(existing), dict)
-    except (OSError, ValueError):
+        with open(backup, "rb") as existing:
+            valid = isinstance(
+                json.loads(_decode_memory_text(existing.read())), dict
+            )
+    except (OSError, ValueError, RecursionError):
         return False
     if valid and key is not None:
         if len(_BACKUP_VALID_CACHE) >= _BACKUP_VALID_CACHE_MAX:
@@ -391,8 +415,11 @@ def _locked_mutation(func):
                     # 磁盘自上次加载 / 保存后未变（本进程刚写过且无外部写者）
                     # 时跳过整份重读解析；脏快照 / 损坏待复核 / 文件已被其它
                     # 进程原子替换时 reload_if_changed 返回 False，回退完整
-                    # 重载，语义与无条件重载一致
-                    if not self.reload_if_changed():
+                    # 重载，语义与无条件重载一致。未变时补做加载期被跨进程
+                    # 锁超时跳过的破坏性迁移备份（此时已持有同一把锁）
+                    if self.reload_if_changed():
+                        self._retry_pending_migration_backup()
+                    else:
                         self._reload_latest()
                     # 修改开始：成功写盘由 _save 复位；中途异常 / 未落盘的
                     # 修改保持 dirty，下一次重载会把它们丢弃（现行语义）
@@ -532,7 +559,14 @@ class LongTermMemory:
         self._batch_depth = 0
         self._batch_dirty = False
         self._orphan_temps_checked = False
+        # 加载期破坏性迁移的备份因跨进程锁超时 / 写失败被跳过：下一次
+        # 持锁写盘（磁盘指纹仍与加载时一致）时必须补做，否则内存里已
+        # 清理的快照直接落盘，被丢弃的原始内容再无副本
+        self._migration_backup_pending = False
         self.data = self._load()
+        # 账号可能长期只读（面板 / 导出 / CLI 只读命令）：构造后按目录
+        # 节流清理崩溃残留的整份记忆快照临时文件
+        self._cleanup_orphan_temp_files_throttled()
         logger.info(f"Long-term memory initialized for user: {user_id}")
 
     @contextlib.contextmanager
@@ -609,7 +643,38 @@ class LongTermMemory:
                     except OSError:
                         continue
         except OSError:
+            # 瞬时扫描失败（目录被占用 / 句柄耗尽）：复位标志，下一次写 /
+            # 读路径可重试；不清除会让本实例永久放弃清理
+            self._orphan_temps_checked = False
             return
+
+    def _cleanup_orphan_temp_files_throttled(self) -> None:
+        """只读 / 导出路径的崩溃残留清扫：同一目录每小时至多一次。
+
+        长期只读账号（面板 / 导出 / CLI 只读命令）不会走到写路径的清理，
+        ``_save`` 在 mkstemp 与 replace 之间被强杀留下的完整记忆快照会
+        永久驻留。清理只删超过年龄阈值、前缀精确匹配本账号的 ``.tmp``，
+        不触碰活跃写者的新鲜文件（见 :meth:`_cleanup_orphan_temp_files`）。
+        """
+        directory = os.path.abspath(os.path.dirname(self.db_path) or ".")
+        now = time.time()
+        with _ORPHAN_SCAN_LOCK:
+            last = _ORPHAN_SCAN_LAST.get(directory)
+            if (
+                last is not None
+                and 0.0 <= now - last < _ORPHAN_SCAN_INTERVAL_SEC
+            ):
+                return
+            _ORPHAN_SCAN_LAST[directory] = now
+            if len(_ORPHAN_SCAN_LAST) > _ORPHAN_SCAN_LAST_MAX:
+                cutoff = now - _ORPHAN_SCAN_INTERVAL_SEC
+                for key in [
+                    item
+                    for item, stamp in _ORPHAN_SCAN_LAST.items()
+                    if stamp < cutoff
+                ]:
+                    del _ORPHAN_SCAN_LAST[key]
+        self._cleanup_orphan_temp_files()
 
     def _load(self) -> dict[str, Any]:
         """从文件加载数据。
@@ -645,9 +710,9 @@ class LongTermMemory:
                     try:
                         with self._cross_process_lock():
                             try:
-                                with open(self.db_path, "r", encoding="utf-8") as f:
-                                    recheck_stat = os.fstat(f.fileno())
-                                    latest_raw = f.read()
+                                recheck_stat, latest_raw = _read_text_with_retry(
+                                    self.db_path
+                                )
                                 latest = json.loads(latest_raw)
                                 # 与首次读取一致：合法 JSON 但不是对象 /
                                 # 字段结构异常同样视为损坏，不能逃逸
@@ -1061,8 +1126,8 @@ class LongTermMemory:
         """运维动作（delete_all）前的归属复核：主文件可解析时校验
         user_id；解析失败（损坏）按现有路径继续删除。"""
         try:
-            with open(self.db_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(self.db_path, "rb") as f:
+                data = json.loads(_decode_memory_text(f.read()))
         except FileNotFoundError:
             return
         except Exception:  # noqa: BLE001 - 损坏文件仍可删除
@@ -1083,8 +1148,8 @@ class LongTermMemory:
             return
         corrupted = False
         try:
-            with open(self.db_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(self.db_path, "rb") as f:
+                data = json.loads(_decode_memory_text(f.read()))
             # 合法 JSON 但顶层不是对象（[] / null / 字符串）与解析失败同一
             # 口径：_load / _reload_latest 都按损坏处理。只验证「能解析」
             # 会清掉标记，随后每次写入都在 _reload_latest 抛错且永不备份
@@ -1245,6 +1310,9 @@ class LongTermMemory:
             raise MemoryPersistenceError(
                 f"长期记忆重载失败（{self.db_path}）：内容不是 JSON 对象"
             )
+        # 重载以新的磁盘内容为迁移源：旧的「待补做备份」不再适用，
+        # 本次迁移若仍是破坏性的，_backup_before_migration 会按结果重设
+        self._migration_backup_pending = False
         migrated = self._migrate_data(data, raw)
         self._check_owner_case(migrated)
         self.data = migrated
@@ -1273,10 +1341,14 @@ class LongTermMemory:
         with self._hold_write_lock():
             try:
                 with self._cross_process_lock():
+                    self._cleanup_orphan_temp_files()
                     self._ensure_corrupt_backed_up()
                     # 与 _locked_mutation 同口径：磁盘未变时跳过整份重载，
-                    # 空批次 / 本实例刚写完的连续批量写不再白付一次解析
-                    if not self.reload_if_changed():
+                    # 空批次 / 本实例刚写完的连续批量写不再白付一次解析；
+                    # 同一分支补做加载期被跳过 / 失败的破坏性迁移备份
+                    if self.reload_if_changed():
+                        self._retry_pending_migration_backup()
+                    else:
                         self._reload_latest()
                     self._batch_owner = tid
                     self._batch_depth = 1
@@ -1347,11 +1419,13 @@ class LongTermMemory:
             return False
         return _stat_fingerprint(stat_info) == fingerprint
 
-    def _backup_before_migration(self, source: str | None = None) -> None:
+    def _backup_before_migration(self, source: str | None = None) -> bool:
         """迁移会丢弃 / 重置坏数据前把原始内容另存一份（每个文件只留首份）。
 
-        这些修正是破坏性的（非对象消息被丢弃、非数字计数器归零），直接把
-        清理后的快照写回磁盘会让原始内容不可恢复；保留原始副本便于排查。
+        返回是否已有可用备份。失败（跨进程锁超时 / 写盘失败）时记下
+        ``_migration_backup_pending``，由下一次持锁写盘补做——破坏性迁移
+        后的快照一旦落盘，被丢弃的原始内容就再无副本。
+
         ``source`` 是触发迁移的原始文本（构造 / 只读路径只有进程内锁，
         备份必须在跨进程文件锁内完成，且内容取触发迁移的那份快照——备份
         时刻回读磁盘可能拿到其它进程刚写回的已迁移内容）。
@@ -1366,20 +1440,55 @@ class LongTermMemory:
             with self._cross_process_lock():
                 if os.path.exists(backup):
                     if _backup_parsed_valid(backup):
-                        return
+                        self._migration_backup_pending = False
+                        return True
                     logger.warning("迁移备份不完整，重新生成：%s", backup)
-                self._write_migration_backup(backup, source)
+                written = self._write_migration_backup(backup, source)
+                self._migration_backup_pending = not written
+                return written
         except TimeoutError as lock_error:
-            # 备份是 best-effort：拿不到跨进程锁时按现有 OSError 口径告警
+            # 备份是 best-effort：拿不到跨进程锁时告警并登记待补做
+            self._migration_backup_pending = True
             logger.warning(
                 "无法获取迁移备份文件锁：%s（%s）", self.db_path, lock_error
             )
+            return False
+
+    def _retry_pending_migration_backup(self) -> None:
+        """补做加载期被跳过的破坏性迁移备份（调用方必须已持跨进程锁）。
+
+        只在磁盘内容仍与加载时一致（``reload_if_changed`` 为真、不会
+        重载）时执行：内容变了说明本次迁移源已不存在，重载路径会以新
+        内容重新迁移并决定是否备份。补备份仍失败只告警，不改变写入结果。
+        """
+        if not self._migration_backup_pending:
             return
+        backup = f"{self.db_path}.migrate-backup"
+        if os.path.exists(backup) and _backup_parsed_valid(backup):
+            self._migration_backup_pending = False
+            return
+        if self._loaded_stat is None or not self._disk_unchanged():
+            return
+        try:
+            stat_info, raw = _read_text_with_retry(self.db_path)
+        except (OSError, ValueError, RecursionError) as exc:
+            logger.warning(
+                "补做迁移备份前读取记忆文件失败：%s（%s）", self.db_path, exc
+            )
+            return
+        # 读取与判断之间可能已被其它进程原子替换：指纹变了就不再补做，
+        # 交给重载路径以新内容重新判定
+        if _stat_fingerprint(stat_info) != self._loaded_stat:
+            return
+        self._backup_before_migration(raw)
 
     def _write_migration_backup(
         self, backup: str, source: str | None
-    ) -> None:
-        """在持有跨进程文件锁时写出迁移备份（见 :meth:`_backup_before_migration`）。"""
+    ) -> bool:
+        """在持有跨进程文件锁时写出迁移备份（见 :meth:`_backup_before_migration`）。
+
+        返回是否写出成功；失败由调用方登记 ``_migration_backup_pending``。
+        """
         tmp_path: str | None = None
         try:
             fd, tmp_path = tempfile.mkstemp(
@@ -1403,7 +1512,7 @@ class LongTermMemory:
             tmp_path = None
         except OSError:
             logger.warning("无法备份迁移前的记忆文件：%s", self.db_path)
-            return
+            return False
         finally:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
@@ -1423,6 +1532,7 @@ class LongTermMemory:
                 _BACKUP_VALID_CACHE.clear()
             _BACKUP_VALID_CACHE[(backup, fingerprint)] = None
         logger.warning("迁移修复前已备份原始记忆文件到 %s", backup)
+        return True
 
     def _migrate_data(
         self, data: dict[str, Any], source: str | None = None
@@ -1623,9 +1733,9 @@ class LongTermMemory:
             for trip in trips_list:
                 if not isinstance(trip, dict):
                     continue
-                match = re.fullmatch(r"trip_(\d+)", str(trip.get("trip_id", "")))
-                if match:
-                    max_number = max(max_number, int(match.group(1)))
+                number = trip_id_number(trip.get("trip_id"))
+                if number is not None:
+                    max_number = max(max_number, number)
             backfilled = 0
             for trip in trips_list:
                 if not isinstance(trip, dict) or trip_id_text(trip.get("trip_id")):
@@ -1875,6 +1985,7 @@ class LongTermMemory:
         with self._hold_write_lock():
             try:
                 with self._cross_process_lock():
+                    self._cleanup_orphan_temp_files()
                     # 与 _locked_mutation 同口径的写前损坏复核：_corrupt_pending
                     # 状态下补隔离备份，恢复入口不再因重载失败无法自愈
                     self._ensure_corrupt_backed_up()
@@ -3042,9 +3153,9 @@ class LongTermMemory:
                 used_trip_ids.add(existing_id)
             if key is not None:
                 index.setdefault(key, trip)
-            match = re.fullmatch(r"trip_(\d+)", str(trip.get("trip_id", "")))
-            if match:
-                max_number = max(max_number, int(match.group(1)))
+            number = trip_id_number(trip.get("trip_id"))
+            if number is not None:
+                max_number = max(max_number, number)
 
         from utils.trip_import import MAX_TOTAL_TRIPS
 
@@ -3133,9 +3244,9 @@ class LongTermMemory:
             # 并抬高编号水位（否则同批后续记录可能与旧编号冲突）；与既有
             # 行程冲突 / 非法时退回本次生成的新编号，保持 id 全局唯一
             backup_id = str(record.get("trip_id") or "")
-            match = re.fullmatch(r"trip_(\d+)", backup_id)
-            if match and backup_id not in used_trip_ids:
-                max_number = max(max_number, int(match.group(1)))
+            number = trip_id_number(backup_id)
+            if number is not None and backup_id not in used_trip_ids:
+                max_number = max(max_number, number)
             else:
                 record["trip_id"] = f"trip_{max_number}"
             used_trip_ids.add(str(record["trip_id"]))
@@ -3208,9 +3319,9 @@ class LongTermMemory:
         stats = self.data.setdefault("statistics", {})
         max_number = int(stats.get("last_trip_number") or 0)
         for trip in self.data.get("trip_history", []):
-            match = re.fullmatch(r"trip_(\d+)", str(trip.get("trip_id", "")))
-            if match:
-                max_number = max(max_number, int(match.group(1)))
+            number = trip_id_number(trip.get("trip_id"))
+            if number is not None:
+                max_number = max(max_number, number)
         number = max_number + 1
         stats["last_trip_number"] = number
         return f"trip_{number}"
@@ -3472,6 +3583,7 @@ class LongTermMemory:
         解析两遍），变了仍走 _reload_latest 的完整复核路径。
         """
         with self._hold_write_lock():
+            self._cleanup_orphan_temp_files_throttled()
             if not self._disk_unchanged():
                 self._reload_latest()
             return {

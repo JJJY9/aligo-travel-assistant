@@ -11,6 +11,7 @@
 - 同 id 副本（旧版本给两条行程生成过同一个 trip_id）用
   ``delete_duplicate_trip`` 删除最后插入的一条。
 """
+import re
 from typing import Any
 
 import logging
@@ -25,6 +26,12 @@ from utils.trip_import import (
 
 logger = logging.getLogger(__name__)
 
+# 与 utils/user_import._MAX_TRIP_ID_DIGITS 同口径：导入端只接受 ≤18 位的
+# trip_<n> 编号，存储层的水位扫描也必须设同一上限。Python 3.11+ 对超过
+# 4300 位的整数字符串转换抛 ValueError——直接 int(match.group(1)) 会让
+# 一份合法存档在加载 / 写入时被当成损坏，或把行程写路径永久卡住。
+MAX_TRIP_ID_DIGITS = 18
+
 
 def trip_id_text(value: object) -> str:
     """trip_id 文本归一：None（缺键 / null）视为空串，0 等合法 falsy 值保留。
@@ -33,6 +40,24 @@ def trip_id_text(value: object) -> str:
     或被 ``trip-delete ... None`` 当成可定位行删除。
     """
     return "" if value is None else str(value)
+
+
+def trip_id_number(value: object) -> int | None:
+    """解析 ``trip_<n>`` 编号；非法或超过 18 位返回 None。
+
+    超长编号不参与编号水位（与导入端的位数上限一致），也绝不让
+    ``int()`` 的位数异常升级成整份存档的加载失败。
+    """
+    match = re.fullmatch(r"trip_(\d+)", trip_id_text(value))
+    if match is None:
+        return None
+    digits = match.group(1)
+    if len(digits) > MAX_TRIP_ID_DIGITS:
+        return None
+    try:
+        return int(digits)
+    except ValueError:  # 防御性：正常位数远低于解释器的 4300 位上限
+        return None
 
 
 def _identity(trip: dict[str, Any]) -> tuple[str, str, str, str] | None:

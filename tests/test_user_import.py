@@ -4470,6 +4470,43 @@ def test_import_and_preview_skip_unverified_knowledge(monkeypatch):
     print("✓ 不可核对的知识段在导入与预览中一致跳过并上报")
 
 
+def test_import_aborts_when_baseline_snapshot_unreadable():
+    """存量快照读取失败时中止恢复（可重试 503），不能按备份自身放行体积轴。"""
+    from utils import user_import as module
+    from utils.errors import MemoryPersistenceError
+
+    writes: list[str] = []
+
+    class _Store:
+        user_id = "u1"
+
+        def export_snapshot(self):
+            raise OSError("file busy")
+
+        def get_statistics(self):
+            return {}
+
+        def get_preference(self):
+            return {}
+
+        def save_preference(self, *args, **kwargs):
+            writes.append("preference")
+
+        def write_batch(self):
+            writes.append("batch")
+            raise AssertionError("快照不可读时不得进入写入")
+
+    sections = {"preferences": {"home_location": "北京"}}
+    try:
+        module.import_user_data(_Store(), sections)
+    except MemoryPersistenceError as exc:
+        assert "无法读取账号现有数据" in str(exc), str(exc)
+    else:
+        raise AssertionError("存量快照不可读时必须在写入前中止")
+    assert not writes, writes
+    print("✓ 存量快照不可读时导入中止（可重试）")
+
+
 def test_merged_and_sections_payload_use_real_user_id(monkeypatch):
     """账号 ID 已知时合并 / 预检 payload 都用真实 ID：256 字节最坏占位
     会把逼近 50MB 的合法账号重导自身备份误拒 413。"""

@@ -93,6 +93,81 @@ def test_corrupted_file_is_cleaned():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_undecodable_file_is_cleaned():
+    """非法 UTF-8 在 read_text 阶段抛 UnicodeDecodeError：按损坏移出，不逃逸。"""
+    store, root = _store()
+    try:
+        store.save("k", {"status": "ok"})
+        path = store._path("k")
+        path.write_bytes(b"\xff\xfe\x00bad")
+        assert store.load("k") is None
+        assert not path.exists(), "不可解码的检查点应移出"
+        store.update_step("k", "step", {"ok": True})
+        assert store.load("k")["steps"]["step"] == {"ok": True}
+        print("✓ 非法 UTF-8 检查点按损坏移出并可重新写入")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_deeply_nested_file_is_cleaned():
+    """超深嵌套 JSON 的 RecursionError 同样按损坏移出，不阻断调用方。"""
+    store, root = _store()
+    try:
+        store.save("k", {"status": "ok"})
+        path = store._path("k")
+        path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+        assert store.load("k") is None
+        assert not path.exists(), "深嵌套检查点应移出"
+        print("✓ 超深嵌套检查点按损坏移出")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_prune_survives_undecodable_file():
+    """超限裁剪遇到坏文件不打断构造，坏文件被移出且容量恢复有界。"""
+    store, root = _store(max_entries=300)
+    try:
+        for index in range(300):
+            store.save(f"u:idx{index}", {"status": "ok", "index": index})
+        bad = Path(root) / ("a" * 64 + ".json")
+        bad.write_bytes(b"\xff\xfe\x00bad")
+        hydrated = CheckpointStore(root=root, max_entries=256)
+        assert len(hydrated) <= 256, len(hydrated)
+        assert not bad.exists(), "坏文件应被移出"
+        print("✓ 超限裁剪不被坏文件打断")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_clear_scope_survives_undecodable_file():
+    """会话删除清理遇到坏文件继续：匹配项照常删除，不因坏文件中止。"""
+    store, root = _store()
+    try:
+        store.save("u1:s1:t1:d", {"status": "ok"}, scope="u1:s1")
+        store.save("u1:s1:t2:d", {"status": "ok"}, scope="u1:s1")
+        store.save("u1:s2:t1:d", {"status": "ok"}, scope="u1:s2")
+        bad = store._path("u1:s1:t1:d")
+        bad.write_bytes(b"\xff\xfe\x00bad")
+        assert store.clear_scope("u1:s1") == 1
+        assert store.load("u1:s1:t2:d") is None
+        assert store.load("u1:s2:t1:d") is not None
+        print("✓ 坏文件不打断作用域清理")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_is_checkpoint_payload_rejects_deep_nesting():
+    """旧根扫描对深嵌套文件返回 False，不抛 RecursionError。"""
+    store, root = _store()
+    try:
+        deep = Path(root) / ("b" * 64 + ".json")
+        deep.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+        assert store._is_checkpoint_payload(deep) is False
+        print("✓ 深嵌套文件不被旧根扫描误判")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_max_entries_prunes_oldest():
     store, root = _store(max_entries=2)
     try:
@@ -774,6 +849,11 @@ if __name__ == "__main__":
     test_ttl_expiry_removes_file()
     test_future_mtime_ttl_still_expires()
     test_corrupted_file_is_cleaned()
+    test_undecodable_file_is_cleaned()
+    test_deeply_nested_file_is_cleaned()
+    test_prune_survives_undecodable_file()
+    test_clear_scope_survives_undecodable_file()
+    test_is_checkpoint_payload_rejects_deep_nesting()
     test_max_entries_prunes_oldest()
     test_max_entries_prunes_per_owner()
     test_max_entries_tie_evicts_global_oldest()

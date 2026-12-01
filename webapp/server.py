@@ -10283,7 +10283,7 @@ def create_app(model: Any = None) -> FastAPI:
 
         from utils.user_import import (
             _enforce_import_limits,
-            _store_export_snapshot,
+            _require_import_baseline,
             drop_sessions,
             import_user_data,
             knowledge_only_limit_hint,
@@ -10604,8 +10604,9 @@ def create_app(model: Any = None) -> FastAPI:
                             # sections 已被截断到各条数上限、知识轴与体积轴
                             # 在该函数里本来就被跳过，预检恒为空操作，真正
                             # 的权威复核在导入互斥锁内（import_user_data）
-                            # 用更新快照执行
-                            snapshot = _store_export_snapshot(store)
+                            # 用更新快照执行。读取失败按可重试 503 处理，
+                            # 预览与真实执行同口径
+                            snapshot = _require_import_baseline(store)
                             # 条数轴与真实执行同一预检：import_user_data 会
                             # 在写锁内调用它并映射 409；预览若只走下面的
                             # merged 体积复核会把同一超限报成 413，预览与
