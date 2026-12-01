@@ -128,6 +128,7 @@ from utils.log_redact import redact_local_paths, redact_paths, redact_secret
 from utils.metrics import REQUEST_METRICS
 from utils.paths import default_data_root
 from utils.preference_values import (
+    canonical_preference_value,
     has_preference_value,
     is_manageable_pref_type,
     shadow_preference_types,
@@ -7283,6 +7284,18 @@ def create_app(model: Any = None) -> FastAPI:
                 save_kwargs: dict[str, Any] = {}
                 if payload.expect is not None:
                     save_kwargs["expected_value"] = payload.expect
+                # 只存在影子行（首尾空白的存量键）而规范键缺失、且编辑基线
+                # 正是影子行的值：先把影子值种入规范键再带 expect 整值替换。
+                # 否则存储层按规范键查不到当前值，把合法的影子行编辑判成
+                # 永久 409（append 分支已有同样的基线种子）
+                if (
+                    pref_type not in existing
+                    and shadow_type is not None
+                    and payload.expect is not None
+                    and canonical_preference_value(existing.get(shadow_type))
+                    == canonical_preference_value(payload.expect)
+                ):
+                    store.save_preference(pref_type, existing[shadow_type])
                 store.save_preference(pref_type, payload.value, **save_kwargs)
             # 写入已提交：立即失效本进程各会话的偏好快照，读回失败也不能
             # 让旧偏好继续服务（此前失效在异常路径被整体跳过）
@@ -7346,15 +7359,10 @@ def create_app(model: Any = None) -> FastAPI:
                 existing = None
             removed = store.delete_preference(pref_type)
             target_type = pref_type
-            if not removed:
-                # PUT 会把带首尾空白的类型规范化后写入：同一 URL 的 DELETE
-                # 精确键未命中时回退删除规范键，避免返回 2xx 却什么也没删。
-                # 精确命中优先（删除面板行对应的影子键时不能误删规范键）
-                normalized = pref_type.strip()
-                if normalized and normalized != pref_type:
-                    if store.delete_preference(normalized):
-                        removed = True
-                        target_type = normalized
+            # 精确键未命中时不再隐式删除 strip 后的规范键：PUT 会清理影子行，
+            # 另一标签页编辑规范键后，陈旧的影子行 URL 仍会打到这里——跨键
+            # 回退会把刚写入的规范偏好静默删掉。返回 deleted=false，由面板
+            # 按最新状态提示「已不存在」（与 CLI pref-delete 的精确删除同口径）
             # 删除规范键后同时清理首尾空白的影子行：否则被删偏好仍以
             # 「 home_location」形态回显并占用类型名额（best-effort）
             if removed and isinstance(existing, dict):

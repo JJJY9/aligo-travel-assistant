@@ -35,6 +35,36 @@ pytestmark = pytest.mark.skipif(
     not TEST_POSTGRES_DSN, reason="未设置 TEST_POSTGRES_DSN"
 )
 
+
+def test_postgres_preference_expect_ignores_blank_list_items(monkeypatch):
+    """PG 后端 expect 比对与面板可见投影同口径：列表空项不触发 409。"""
+    user_id = f"webpg-pref-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setitem(storage.STORAGE_CONFIG, "postgres_dsn", TEST_POSTGRES_DSN)
+    storage.reset_failure_cache()
+    try:
+        store = PostgresLongTermMemory(user_id, TEST_POSTGRES_DSN)
+    except Exception as exc:  # noqa: BLE001 - 测试环境无 PG 时跳过
+        pytest.skip(f"PostgreSQL 不可用: {exc}")
+    try:
+        store.save_preference("hotel_brands", ["东航", None])
+        store.save_preference(
+            "hotel_brands",
+            ["东航", "国航"],
+            expected_value=["东航"],
+        )
+        assert store.get_preference("hotel_brands") == ["东航", "国航"]
+        with pytest.raises(ValueError):
+            store.save_preference(
+                "hotel_brands",
+                ["南航"],
+                expected_value=["别的航司"],
+            )
+    finally:
+        try:
+            store.delete_preference("hotel_brands")
+        finally:
+            store.close()
+
 _INTENT = {
     "reasoning": "测试",
     "intents": ["greeting"],
@@ -855,6 +885,7 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_add_chat_messages_dedupe_normalizes_integer_session_id": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
     "test_advisory_lock_serializes_threads_on_same_instance": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
     "test_export_snapshot_retries_after_connection_rebuild": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
+    "test_postgres_preference_expect_ignores_blank_list_items": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
 }
 
 if __name__ == "__main__":

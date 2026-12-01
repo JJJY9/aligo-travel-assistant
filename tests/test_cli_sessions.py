@@ -922,7 +922,7 @@ def test_session_show_text_and_json(monkeypatch):
         code = cli.run_session_show_standalone("u1", "s-pinned")
     text = out.getvalue()
     assert code == 0 and store.closed
-    assert "会话 s-pinned：（自动标题）（置顶） · 2 条消息" in text
+    assert "会话 s-pinned：行程规划问题（置顶） · 2 条消息" in text
     assert "[2026-11-04 11:00:00] assistant: 回答 B" in text
 
     store.titles["s-active"] = "住宿咨询"

@@ -6044,7 +6044,11 @@ def run_sessions_list_standalone(
                         {
                             "session_id": item["session_id"],
                             "title": item["title"],
+                            # ``messages`` 是历史字段；Web /api/sessions 用
+                            # ``message_count``。同一账号两入口的机器契约
+                            # 不能只有键名不同：并存别名，旧脚本不受影响
                             "messages": item["messages"],
+                            "message_count": item["messages"],
                             "updated_at": _json_timestamp_text(
                                 item["updated_at"]
                             ),
@@ -6569,7 +6573,7 @@ def run_session_show_standalone(
         try:
             # 标题 / 置顶 / 归档同样是存储读取：异常不能以裸 traceback 逃出
             # （--json 模式下 stdout 会没有任何 JSON）
-            title = str(
+            stored_title = str(
                 (store.get_session_titles() or {}).get(session_id) or ""
             )
             pinned = session_id in [
@@ -6584,6 +6588,14 @@ def run_session_show_standalone(
         close = getattr(store, "close", None)
         if callable(close):
             close()
+
+    # 与 sessions 列表 / session-export / Web 详情同一口径：没有自定义标题
+    # 时用首条用户提问派生，否则同一会话在单会话视图里显示为空 /
+    # 「（自动标题）」，而列表与面板显示首条提问
+    title = stored_title
+    title_source = "custom" if stored_title else "auto"
+    if not title:
+        title = " ".join(auto_title_from_messages(messages).split())
 
     if as_json:
         from utils.json_safe import sanitize_json
@@ -6609,6 +6621,7 @@ def run_session_show_standalone(
                         "user_id": user_id,
                         "session_id": session_id,
                         "title": title,
+                        "title_source": title_source,
                         "pinned": pinned,
                         "archived": archived,
                         "messages": normalized_messages,
@@ -8420,7 +8433,9 @@ def run_preferences_list_standalone(user_id: str, as_json: bool = False) -> int:
         return 0
 
     print(f"用户 {user_id}：{len(visible)} 条偏好")
-    for pref_type in sorted(visible, key=preference_label):
+    # 与 --json / /api/status 面板 / REPL 同口径按类型键排序：文本模式此前
+    # 按中文标签排序，同一账号在 CLI 文本与面板里的行序对不上
+    for pref_type in sorted(visible):
         value = visible[pref_type]
         text = _preference_value_text(value)
         print(
@@ -8713,7 +8728,12 @@ def run_preference_delete_standalone(
         if callable(close):
             close()
     if not removed:
-        return _fail(f"偏好 {pref_type} 未设置或已删除")
+        hint = ""
+        if pref_type.strip() and pref_type.strip() != pref_type:
+            # 与 Web DELETE 同口径只删精确键；首尾空白类型无法命中规范键，
+            # 给出可操作提示而不是笼统「未设置」（pref-set 写入时会 strip）
+            hint = "（类型含首尾空白；请去掉首尾空白后重试）"
+        return _fail(f"偏好 {pref_type} 未设置或已删除{hint}")
     if as_json:
         print(
             json.dumps(

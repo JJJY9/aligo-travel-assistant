@@ -295,6 +295,41 @@ def test_orchestration_invalidates_after_preference_write():
     print("✓ 偏好写入后立即失效快照缓存")
 
 
+def test_orchestration_invalidates_sibling_session_caches():
+    """编排层写入偏好后按 user_id 失效同进程其它会话实例的快照缓存。"""
+    from agents.orchestration_agent import OrchestrationAgent
+
+    calls = []
+
+    class _LongTerm:
+        def save_preference(self, pref_type, value):
+            pass
+
+        def append_preference(self, pref_type, value):
+            pass
+
+    class _Memory:
+        user_id = "u-pref-sibling"
+
+        def __init__(self):
+            self.long_term = _LongTerm()
+            self.invalidated = 0
+
+        def invalidate_preference_cache(self):
+            self.invalidated += 1
+
+        @classmethod
+        def invalidate_all_preference_caches(cls, user_id=None):
+            calls.append(user_id)
+
+    memory = _Memory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    orchestrator._apply_single_preference("home_location", "上海", "replace")
+    assert memory.invalidated == 1
+    assert calls == ["u-pref-sibling"], calls
+    print("✓ 编排偏好写入按用户失效兄弟会话快照")
+
+
 def test_shared_version_invalidates_cross_process_cache(monkeypatch):
     """其它进程写入偏好（版本 INCR）后本进程立即重读，不等满 TTL。"""
     from utils.metrics import REQUEST_METRICS
@@ -588,4 +623,5 @@ if __name__ == "__main__":
         finally:
             _mp.undo()
     test_orchestration_invalidates_after_preference_write()
+    test_orchestration_invalidates_sibling_session_caches()
     print("\n全部通过")

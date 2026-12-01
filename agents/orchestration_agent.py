@@ -2088,12 +2088,27 @@ class OrchestrationAgent(AgentBase):
         return merged
 
     def _invalidate_preference_cache(self) -> None:
-        """偏好写入后失效 MemoryManager 的快照缓存（自定义记忆实现可无此方法）。"""
+        """偏好写入后失效 MemoryManager 的快照缓存（自定义记忆实现可无此方法）。
+
+        本实例失效之外再按 user_id 做一次类级失效：同一用户的其它会话实例
+        各自持有偏好快照（PG 后端 TTL 5 秒），面板 / 导入写入已走类级失效，
+        对话侧写入不能只清自己——未配置 Redis 时兄弟实例只能等 TTL 过期，
+        紧接着的规划会按旧偏好生成。
+        """
         invalidate = getattr(
             self.memory_manager, "invalidate_preference_cache", None
         )
         if callable(invalidate):
             invalidate()
+        user_id = getattr(self.memory_manager, "user_id", None)
+        invalidate_all = getattr(
+            type(self.memory_manager), "invalidate_all_preference_caches", None
+        )
+        if user_id and callable(invalidate_all):
+            try:
+                invalidate_all(user_id)
+            except Exception:  # noqa: BLE001 - 失效失败不影响本轮写入结果
+                logger.warning("偏好缓存全局失效失败（用户 %s）", user_id)
 
     def _cleanup_shadow_preferences(self, written_types: list[str]) -> None:
         """清理与刚写入类型仅差首尾空白的存量偏好键（best-effort）。

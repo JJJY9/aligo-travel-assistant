@@ -11,7 +11,13 @@ from datetime import date
 
 from utils.timestamps import chronological_key
 
-_DATE_TEXT_RE = re.compile(r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})")
+# 与 utils.trip_export 的身份日期形态完全同口径：分隔符兼容 /、点号与中文，
+# 允许结尾「日 / 号」。此前用前缀匹配会把 "2026-03-12T10:00:00" 截成日期，
+# 而状态筛选 / 统计 / 日历走 normalize_identity_date 的 fullmatch 视其为
+# 无日期——同一批行程在「最近 5 条」与状态徽标里互相矛盾。
+_DATE_TEXT_RE = re.compile(
+    r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$"
+)
 
 
 def _tz_epoch() -> tuple[int, int, int, tuple[str, str]]:

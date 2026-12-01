@@ -22455,9 +22455,12 @@ def test_session_metadata_readback_failure_returns_success(monkeypatch):
     print("✓ 会话元数据写后读回失败降级为 200 + warning")
 
 
-def test_preference_delete_normalizes_padded_type(monkeypatch):
-    """PUT 会规范化首尾空白类型：DELETE 同一 URL 未精确命中时回退规范键；
-    精确命中（影子行）优先，不误删规范键。"""
+def test_preference_delete_does_not_fall_back_to_canonical_type(monkeypatch):
+    """DELETE 只删精确键：带首尾空白的 URL 未命中时返回 deleted=false。
+
+    旧实现会隐式回退删除 strip 后的规范键：编辑器清理影子行后，陈旧影子
+    行 URL 再删除会把另一标签页刚写入的规范偏好静默删掉。
+    """
     from webapp import server as server_module
 
     class _Store:
@@ -22489,8 +22492,8 @@ def test_preference_delete_normalizes_padded_type(monkeypatch):
         "/api/preferences/%20home_location", params={"user_id": "u-pref-pad"}
     )
     assert response.status_code == 200, response.text
-    assert response.json() == {"type": "home_location", "deleted": True}
-    assert canonical.prefs == {}
+    assert response.json() == {"type": " home_location", "deleted": False}
+    assert canonical.prefs == {"home_location": "上海"}
 
     shadow = _Store({" home_location": "北京", "home_location": "上海"})
     monkeypatch.setattr(
@@ -22504,7 +22507,107 @@ def test_preference_delete_normalizes_padded_type(monkeypatch):
     assert exact.status_code == 200, exact.text
     assert exact.json() == {"type": " home_location", "deleted": True}
     assert shadow.prefs == {"home_location": "上海"}
-    print("✓ 偏好 DELETE 回退规范化类型（精确影子键优先）")
+    print("✓ 偏好 DELETE 只删精确键（不回退规范键）")
+
+
+def test_preference_expect_ignores_blank_list_items(monkeypatch, tmp_path):
+    """expect 比对与 /api/status 可见投影同口径：列表里的 null / 空白项
+    不参与比对，导入的 ["东航", null] 不能被面板行内编辑判成永久 409。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    memory_root = tmp_path / "memory"
+    monkeypatch.setattr(server_module, "MEMORY_DIR", memory_root)
+    user = _unique_user("pref_blank_expect")
+    store = create_long_term_memory(user, str(memory_root))
+    store.save_preference("hotel_brands", ["东航", None])
+
+    client = _client()
+    response = client.put(
+        "/api/preferences/hotel_brands",
+        json={
+            "user_id": user,
+            "value": ["东航", "国航"],
+            "expect": ["东航"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["value"] == ["东航", "国航"]
+
+    # 真正的过期 expect 仍然 409（投影只忽略空项，不放宽并发冲突）
+    stale = client.put(
+        "/api/preferences/hotel_brands",
+        json={
+            "user_id": user,
+            "value": ["南航"],
+            "expect": ["别的航司"],
+        },
+    )
+    assert stale.status_code == 409, stale.text
+    print("✓ 偏好 expect 比对忽略列表空项（真实冲突仍 409）")
+
+
+def test_preference_shadow_row_edit_with_expect_seeds_baseline(
+    monkeypatch, tmp_path
+):
+    """只存在「 home_location」影子行时，面板带可见值作 expect 编辑不能
+    永久 409：非 append 分支先按影子值种入规范键再整值替换。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    memory_root = tmp_path / "memory"
+    monkeypatch.setattr(server_module, "MEMORY_DIR", memory_root)
+    user = _unique_user("pref_shadow_expect")
+    store = create_long_term_memory(user, str(memory_root))
+    store.save_preference(" home_location", "旧影子值")
+
+    client = _client()
+    response = client.put(
+        "/api/preferences/%20home_location",
+        json={
+            "user_id": user,
+            "value": "上海",
+            "expect": "旧影子值",
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    check = create_long_term_memory(user, str(memory_root))
+    assert check.get_preference() == {"home_location": "上海"}
+    print("✓ 影子偏好行带 expect 编辑种入规范键基线")
+
+
+def test_preference_delete_stale_shadow_keeps_canonical(
+    monkeypatch, tmp_path
+):
+    """陈旧影子行删除只返回 deleted=false：编辑规范键清掉影子行后，
+    同一 URL 的 DELETE 不能把另一标签页刚写入的规范偏好静默删掉。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    memory_root = tmp_path / "memory"
+    monkeypatch.setattr(server_module, "MEMORY_DIR", memory_root)
+    user = _unique_user("pref_stale_shadow")
+    store = create_long_term_memory(user, str(memory_root))
+    store.save_preference(" home_location", "旧影子值")
+    store.save_preference("home_location", "北京")
+
+    client = _client()
+    saved = client.put(
+        "/api/preferences/home_location",
+        json={"user_id": user, "value": "上海"},
+    )
+    assert saved.status_code == 200, saved.text
+
+    response = client.delete(
+        "/api/preferences/%20home_location", params={"user_id": user}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"type": " home_location", "deleted": False}
+
+    check = create_long_term_memory(user, str(memory_root))
+    assert check.get_preference() == {"home_location": "上海"}
+    print("✓ 陈旧影子行删除不误删规范偏好")
 
 
 def test_import_busy_maps_actionable_reason_and_retry(monkeypatch):

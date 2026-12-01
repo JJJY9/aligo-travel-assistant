@@ -30,6 +30,7 @@ from utils.chat_import import (
 from utils.errors import MemoryPersistenceError, PartialImportError
 from utils.log_redact import redact_secret
 from utils.preference_values import (
+    canonical_preference_value,
     expand_legacy_preference_wrapper,
     has_preference_value,
     is_manageable_pref_type,
@@ -992,7 +993,9 @@ class PostgresLongTermMemory:
                     (self.user_id, pref_type),
                 )
                 current = row[0] if row is not None else None
-                if current != expected_value:
+                if canonical_preference_value(current) != canonical_preference_value(
+                    expected_value
+                ):
                     raise ValueError("偏好已在其它会话被修改，请刷新后重试")
             with self._preference_cap_lock():
                 shadow_keys = self._enforce_preference_cap(pref_type)
