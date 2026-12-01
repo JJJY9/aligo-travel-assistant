@@ -981,6 +981,43 @@ def test_import_documents_sanitizes(monkeypatch):
     print("✓ 导入知识片段（空项 / 非字符串跳过，超长按无效项，长内容拆分）")
 
 
+def test_import_documents_flushes_once_after_batches(monkeypatch):
+    """导入结束后 best-effort flush 一次，且失败不影响导入结果。"""
+    from pathlib import Path
+
+    monkeypatch.setattr(knowledge_admin, "_existing_group_layout", lambda: {})
+    monkeypatch.setattr(knowledge_admin, "knowledge_db_path", lambda: Path(__file__))
+    monkeypatch.setattr(knowledge_admin, "_existing_contents", lambda: set())
+
+    class _Client:
+        def __init__(self):
+            self.flushed: list[str] = []
+            self.fail = False
+
+        def flush(self, collection_name):
+            if self.fail:
+                raise RuntimeError("flush failed")
+            self.flushed.append(collection_name)
+
+    agent = _FakeAgent({"status": "success", "ids": [1], "total_count": 1})
+    agent.milvus_client = _Client()
+    monkeypatch.setattr(knowledge_admin, "_get_agent", lambda: agent)
+
+    result = knowledge_admin.import_documents([{"content": "甲", "metadata": {}}])
+    assert result["imported"] == 1
+    assert agent.milvus_client.flushed == [knowledge_admin.COLLECTION_NAME], (
+        "一次导入只 flush 一次（落盘加速，索引离开 MemTable）"
+    )
+
+    # flush 抛错只记 debug：导入已成功，不能把结果改成失败
+    agent.milvus_client.fail = True
+    result = knowledge_admin.import_documents(
+        [{"content": "乙", "metadata": {}}]
+    )
+    assert result["imported"] == 1
+    print("✓ 知识导入结束后 best-effort flush 一次")
+
+
 def test_import_documents_enforces_export_row_limit(monkeypatch):
     """全局知识库不得越过导出上限：真实导入在写入前拒绝，预览回填原因。"""
     from pathlib import Path
@@ -4828,6 +4865,7 @@ if __name__ == "__main__":
         test_export_documents_sorted_and_stripped,
         test_export_not_truncated_by_default_page,
         test_import_documents_sanitizes,
+        test_import_documents_flushes_once_after_batches,
         test_import_skips_existing_and_duplicate_content,
         test_import_chunks_large_documents,
         test_import_failure_reports_partial_count,

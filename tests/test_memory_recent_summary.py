@@ -84,6 +84,33 @@ def test_summary_cached_until_window_changes():
         shutil.rmtree(storage, ignore_errors=True)
 
 
+def test_staged_question_does_not_invalidate_recent_summary():
+    """回合内暂存的未回答提问不触发摘要重算。
+
+    memory-query 技能在 stage_message 之后同一回合再次读取滚动摘要：窗口
+    尾部多一条未回答的 user 提问，但已完成前缀未变，必须复用缓存。
+    """
+    model = _CountingModel()
+    manager, storage = _manager(model)
+    try:
+        _add_turn(manager, "我下周去杭州", "好的，预算多少？")
+        _add_turn(manager, "预算 1000 元", "已记录")
+        first = asyncio.run(manager.get_recent_summary_async())
+        assert model.calls == 1
+        manager.stage_message("user", "我上次去北京是什么时候？")
+        again = asyncio.run(manager.get_recent_summary_async())
+        assert again == first
+        assert model.calls == 1, "暂存提问不应触发第二次摘要 LLM 调用"
+        # 真实回答落地后窗口完成：必须重算
+        _add_turn(manager, "我上次去北京是什么时候？", "2025 年 3 月")
+        third = asyncio.run(manager.get_recent_summary_async())
+        assert third == first
+        assert model.calls == 2, "已回答的轮次必须重算摘要"
+        print("✓ 暂存提问不使滚动摘要失效")
+    finally:
+        shutil.rmtree(storage, ignore_errors=True)
+
+
 def test_summary_truncated_to_200_chars():
     """模型输出超过 200 字时截断。"""
     model = _CountingModel(response="摘" * 300)
@@ -725,6 +752,7 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     test_insufficient_messages_skip_llm()
     test_summary_cached_until_window_changes()
+    test_staged_question_does_not_invalidate_recent_summary()
     test_summary_truncated_to_200_chars()
     test_summary_failure_cooldown()
     test_summary_failure_logs_are_redacted()

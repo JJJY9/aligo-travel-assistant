@@ -1216,27 +1216,44 @@ class MemoryManager:
             # 窗口本来就不足：这不是「不可用」，不能被记忆查询答成故障
             self.last_recent_summary_unavailable = False
             return ""
-        fingerprint = tuple(
-            (
-                str(item.get("role") or ""),
-                # 指纹覆盖完整正文：只取前 500 字符会让同长度尾部变化的
-                # 窗口命中旧摘要（编辑 / 重新生成后的回答常共享结构化前缀）
-                hashlib.sha256(
-                    str(item.get("content") or "").encode(
-                        "utf-8", "surrogatepass"
-                    )
-                ).hexdigest(),
+        def _window_fingerprint(
+            entries: list[Any],
+        ) -> tuple[tuple[str, str], ...]:
+            return tuple(
+                (
+                    str(item.get("role") or ""),
+                    # 指纹覆盖完整正文：只取前 500 字符会让同长度尾部变化的
+                    # 窗口命中旧摘要（编辑 / 重新生成后的回答常共享结构化前缀）
+                    hashlib.sha256(
+                        str(item.get("content") or "").encode(
+                            "utf-8", "surrogatepass"
+                        )
+                    ).hexdigest(),
+                )
+                for item in entries
             )
-            for item in items
-        )
+
+        fingerprint = _window_fingerprint(items)
+        # 本轮暂存的未回答提问会追加在窗口尾部（memory-query 技能在暂存
+        # 之后的同一回合里会再次调用本方法）：它尚未产生任何对话内容，
+        # 不应让摘要重算。用已完成前缀与旧指纹做相等 / 后缀比较——窗口
+        # 满时暂存会把最老一对挤出，完成前缀恰是旧指纹的真后缀。
+        completed_fingerprint: tuple[tuple[str, str], ...] | None = None
+        if len(items) > 1 and str(items[-1].get("role") or "") == "user":
+            completed_fingerprint = _window_fingerprint(items[:-1])
         cache = self._recent_summary_cache
-        if (
-            cache is not None
-            and cache[0] == fingerprint
-            and cache[1] == shared_version
-        ):
-            self.last_recent_summary_unavailable = False
-            return cache[2]
+        if cache is not None and cache[1] == shared_version:
+            if cache[0] == fingerprint:
+                self.last_recent_summary_unavailable = False
+                return cache[2]
+            if (
+                completed_fingerprint is not None
+                and len(cache[0]) >= len(completed_fingerprint)
+                and cache[0][-len(completed_fingerprint):]
+                == completed_fingerprint
+            ):
+                self.last_recent_summary_unavailable = False
+                return cache[2]
         if time.monotonic() < self._recent_summary_failure_until:
             self.last_recent_summary_unavailable = True
             return ""

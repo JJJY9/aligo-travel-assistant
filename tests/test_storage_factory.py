@@ -6186,6 +6186,38 @@ def test_trip_save_deduplicates_same_trip():
     print("✓ 行程重复保存去重（同日期更新、不同日期新增）")
 
 
+def test_trip_save_scans_history_once(monkeypatch):
+    """保存行程只做一次同行程查找：上限预检结果传给写入分支复用。"""
+    from context.long_term_memory import LongTermMemory
+
+    memory = LongTermMemory("u-scan-once", tempfile.mkdtemp())
+    base = {
+        "origin": "北京",
+        "destination": "杭州",
+        "start_date": "2026-11-09",
+        "end_date": "2026-11-11",
+        "purpose": "出差",
+    }
+    memory.save_trip_history(base)
+    calls: list[str] = []
+    original = LongTermMemory._find_same_trip
+
+    def counting(self, trip_info):
+        calls.append(str(trip_info.get("destination") or ""))
+        return original(self, trip_info)
+
+    monkeypatch.setattr(LongTermMemory, "_find_same_trip", counting)
+    # 更新既有行程：一次查找（此前上限预检 + 写入分支各扫一遍）
+    memory.save_trip_history({**base, "purpose": "旅游"})
+    assert len(calls) == 1, calls
+    # 新建行程同样只查一次
+    memory.save_trip_history(
+        {**base, "start_date": "2026-12-01", "end_date": "2026-12-02"}
+    )
+    assert len(calls) == 2, calls
+    print("✓ 保存行程只做一次同行程查找")
+
+
 def test_trip_update_and_conflict():
     from context.long_term_memory import LongTermMemory
 

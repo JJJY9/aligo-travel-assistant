@@ -2512,6 +2512,77 @@ def test_bm25_over_limit_uses_long_backoff(monkeypatch):
     print("✓ BM25 超限退避拉长且写操作后立即重试")
 
 
+def test_bm25_ttl_expiry_reuses_index_when_row_count_unchanged(monkeypatch):
+    """TTL 到期但片段数未变：刷新时间戳复用索引，不重扫全库。"""
+    from config import RAG_CONFIG
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent.knowledge_base_path = "kb"
+    agent._milvus_db_path = "kb"
+    agent.collection_name = "c"
+    scans: list[int] = []
+
+    def _fetch(max_docs, should_abort=None):
+        scans.append(max_docs)
+        return [
+            {"id": index, "content": f"住宿标准 {index}", "metadata": {}}
+            for index in range(1, 4)
+        ]
+
+    agent._fetch_all_documents = _fetch
+    stats = {"row_count": 3}
+
+    class _Client:
+        def get_collection_stats(self, name):
+            return dict(stats)
+
+        def load_collection(self, name):
+            pass
+
+    client = _Client()
+    monkeypatch.setattr(module, "get_milvus_client", lambda path: client)
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setitem(RAG_CONFIG, "bm25_ttl_sec", 60)
+    monkeypatch.setitem(RAG_CONFIG, "bm25_max_docs", 20000)
+    module._BM25_CACHE.clear()
+    module._BM25_FAILED_AT.clear()
+    try:
+        first = agent._get_bm25_index()
+        assert first is not None and len(scans) == 1
+        clock[0] += 120
+        again = agent._get_bm25_index()
+        assert again is first, "行数未变必须复用同一索引"
+        assert len(scans) == 1, "TTL 到期但无变化不应重扫全库"
+
+        # 行数变化 → 按原逻辑重建
+        stats["row_count"] = 4
+        clock[0] += 120
+        replaced = agent._get_bm25_index()
+        assert replaced is not first, "行数变化必须重建"
+        assert len(scans) == 2
+
+        # 统计失败 → 回退重建（不能把「查不到」当「没变化」）
+        class _BoomClient:
+            def get_collection_stats(self, name):
+                raise RuntimeError("stats down")
+
+            def load_collection(self, name):
+                pass
+
+        boom_client = _BoomClient()
+        monkeypatch.setattr(module, "get_milvus_client", lambda path: boom_client)
+        clock[0] += 120
+        rebuilt = agent._get_bm25_index()
+        assert rebuilt is not None
+        assert len(scans) == 3, "统计失败必须回退重建"
+    finally:
+        module._BM25_CACHE.clear()
+        module._BM25_FAILED_AT.clear()
+    print("✓ BM25 TTL 到期按片段数决定是否重建")
+
+
 def test_rag_dimension_mismatch_fails_init():
     """集合维度与嵌入模型不一致时初始化直接失败（否则每问都抛底层 matmul 异常）。"""
     agent_class = _load_skill("ask-question", "RAGKnowledgeAgent")

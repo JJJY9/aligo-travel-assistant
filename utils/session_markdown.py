@@ -1,5 +1,7 @@
 """会话 Markdown 渲染（全部会话导出使用）。"""
+import functools
 import re
+import time
 from datetime import datetime
 from typing import Any
 
@@ -298,6 +300,20 @@ def _session_title(
     return DEFAULT_SESSION_TITLE
 
 
+def _tz_epoch() -> tuple[int, int, int, tuple[str, str]]:
+    return (time.timezone, time.altzone, time.daylight, time.tzname)
+
+
+# 合集导出对同一条时间戳串至少解析两遍（group_sessions 排序键一次、
+# 渲染「最近更新」一次）：120k 消息实测第二遍占导出耗时约 27%。与
+# /api/sessions 同型按 (时区世代, 时间戳) 记忆化，时区切换后旧值不命中。
+@functools.lru_cache(maxsize=1 << 17)
+def _cached_chronological_key(
+    tz_epoch: tuple[int, int, int, tuple[str, str]], timestamp: str
+) -> str:
+    return chronological_key(timestamp)
+
+
 def _latest_timestamp(messages: list[dict[str, Any]]) -> str:
     """会话内最大消息时间戳（与 /api/sessions、cli sessions 同一口径）。
 
@@ -309,11 +325,12 @@ def _latest_timestamp(messages: list[dict[str, Any]]) -> str:
     latest_key = ""
     seen = False
     cutoff = future_cutoff_key()
+    tz_epoch = _tz_epoch()
     for message in messages:
         timestamp = str(message.get("timestamp") or "")
         if not timestamp:
             continue
-        key = chronological_key(timestamp)
+        key = _cached_chronological_key(tz_epoch, timestamp)
         if key and key > cutoff:
             continue
         # 严格 >：并列时刻保留先出现者；用 seen 判断首条而不是「key 为空」，
@@ -344,9 +361,12 @@ def group_sessions(
         ):
             continue
         grouped.setdefault(str(session_id), []).append(message)
+    tz_epoch = _tz_epoch()
     ordered = sorted(
         grouped.items(),
-        key=lambda item: chronological_key(_latest_timestamp(item[1])),
+        key=lambda item: _cached_chronological_key(
+            tz_epoch, _latest_timestamp(item[1])
+        ),
         reverse=True,
     )
     return ordered

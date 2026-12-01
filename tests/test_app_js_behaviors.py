@@ -2260,6 +2260,18 @@ def test_history_action_labels_include_session_title():
     print("✓ 会话操作按钮的可访问名包含目标会话标题")
 
 
+def test_history_rows_use_event_delegation():
+    """会话行不再逐行注册监听器；点击与操作经容器委托分派。"""
+    data = _run_harness("historyDelegation")
+    assert data["listeners"] == 0, (
+        f"renderHistoryItem 不应再注册行级监听器：{data['listeners']}"
+    )
+    assert data["actions"] == ["pin", "rename", "archive", "remove"], data
+    assert data["opened"] == [{"id": "s1"}], data
+    assert data["pinned"] == ["s1"], data
+    print("✓ 会话列表使用事件委托渲染")
+
+
 def test_window_batch_button_keeps_keyboard_focus():
     """补批按钮移除时焦点交给新批次首节点，按钮保留时不移动焦点。"""
     data = _run_harness("windowBatchFocus")
@@ -2616,6 +2628,7 @@ if __name__ == "__main__":
     test_kb_content_limits_and_legacy_draft()
     test_ime_confirm_enter_guards()
     test_history_action_labels_include_session_title()
+    test_history_rows_use_event_delegation()
     test_window_batch_button_keeps_keyboard_focus()
     test_delete_row_focus_fallback()
     test_preference_delete_blocked_while_saving()

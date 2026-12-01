@@ -490,13 +490,16 @@ def test_orphan_atomic_temp_files_cleaned_on_write(tmp_path):
 
 def test_orphan_atomic_temp_files_cleaned_in_write_batch(tmp_path):
     """批量写（聊天主路径）同样触发崩溃残留清理。"""
+    import context.long_term_memory as ltm
+
     user = "orphan-batch"
     memory = LongTermMemory(user, str(tmp_path))
     stale = tmp_path / f".{user}.deadbeef.tmp"
     stale.write_text("old snapshot", encoding="utf-8")
     os.utime(stale, (1_000_000.0, 1_000_000.0))
-    # 构造期已扫过一次；这里模拟扫描失败后的重试窗口
+    # 构造期已扫过一次；这里模拟扫描失败后的重试窗口 + 目录节流到期
     memory._orphan_temps_checked = False
+    ltm._ORPHAN_SCAN_LAST.clear()
 
     with memory.write_batch():
         memory.save_preference("home_location", "上海")
@@ -546,6 +549,35 @@ def test_orphan_scan_retries_after_transient_oserror(tmp_path, monkeypatch):
     os.utime(stale, (1_000_000.0, 1_000_000.0))
     memory.save_preference("home_location", "深圳")
     assert not stale.exists()
+
+
+def test_orphan_temp_scan_on_write_path_is_directory_throttled(
+    tmp_path, monkeypatch
+):
+    """Web 每个写请求新建实例：写路径清扫按目录节流，不再逐请求 scandir。"""
+    import context.long_term_memory as ltm
+
+    user = "orphan-write-throttle"
+    ltm._ORPHAN_SCAN_LAST.clear()
+    scans: list[str] = []
+    real_cleanup = ltm.LongTermMemory._cleanup_orphan_temp_files
+
+    def counting_cleanup(self) -> bool:
+        scans.append(self.user_id)
+        return real_cleanup(self)
+
+    monkeypatch.setattr(
+        ltm.LongTermMemory, "_cleanup_orphan_temp_files", counting_cleanup
+    )
+    # 构造第一个实例时完成目录清扫；随后新建实例（模拟每个 Web 写请求）
+    # 在节流窗口内写入，不应再触碰目录
+    LongTermMemory(user, str(tmp_path))
+    first = LongTermMemory(user, str(tmp_path))
+    first.save_preference("home_location", "北京")
+    second = LongTermMemory(user, str(tmp_path))
+    second.save_preference("seat_preference", "靠窗")
+    assert len(scans) == 1, scans
+    print("✓ 写路径的残留清扫按目录节流")
 
 
 def test_migration_backup_retried_on_write_after_load_lock_timeout(
@@ -782,6 +814,7 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_orphan_atomic_temp_files_cleaned_in_write_batch": "需要 tmp_path 夹具",
     "test_orphan_temp_cleanup_on_read_path_is_throttled": "需要 tmp_path 夹具",
     "test_orphan_scan_retries_after_transient_oserror": "需要 tmp_path / monkeypatch 夹具",
+    "test_orphan_temp_scan_on_write_path_is_directory_throttled": "需要 tmp_path / monkeypatch 夹具",
     "test_migration_backup_retried_on_write_after_load_lock_timeout": "需要 tmp_path / monkeypatch 夹具",
     "test_file_lock_empty_lock_file_concurrent_first_open": "需要 tmp_path 夹具",
     "test_load_retries_transient_read_permission_error": "需要 tmp_path / monkeypatch 夹具",

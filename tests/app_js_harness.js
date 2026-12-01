@@ -40,6 +40,18 @@ function makeNode() {
     dataset: {},
     children: [],
     appendChild(child) {
+      // 真实 DOM：appendChild(fragment) 把片段的子节点搬入父节点。桩里
+      // 保持同样语义，测试按 children 检查分组 / 行时不会被片段吞一层
+      // Proxy 对未知属性返回函数，必须严格比较 __fragment === true
+      if (
+        child
+        && child.__fragment === true
+        && Array.isArray(child.children)
+      ) {
+        for (const grandchild of child.children) this.children.push(grandchild);
+        child.children = [];
+        return child;
+      }
       this.children.push(child);
       return child;
     },
@@ -181,6 +193,11 @@ function buildEnv(source) {
     },
     createTextNode() {
       return makeNode();
+    },
+    createDocumentFragment() {
+      const node = makeNode();
+      node.__fragment = true;
+      return node;
     },
     addEventListener() {},
     removeEventListener() {},
@@ -7250,6 +7267,81 @@ async function scenarioHistoryActionLabels(source) {
   };
 }
 
+async function scenarioHistoryDelegation(source) {
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    state.userId = "u1";
+    state.sessions = [
+      { session_id: "s1", title: "会话一", updated_at: "", pinned: false, archived: false },
+    ];
+    state.sessionId = "s1";
+    state.searchQuery = "";
+    state.showArchived = false;
+    state.sessionsLoadedQuery = "";
+    state.sessionsLoadedArchived = false;
+    state.sessionTotal = 1;
+    globalThis.__opened = [];
+    globalThis.__pinned = [];
+    openSession = (id, options) => {
+      globalThis.__opened.push({ id, match: options && options.matchIndex });
+      return true;
+    };
+    togglePin = (session) => { globalThis.__pinned.push(session.session_id); };
+  `);
+  run("bindEvents()");
+  const rendered = run(`(() => {
+    let count = 0;
+    const origCreate = document.createElement.bind(document);
+    document.createElement = (tag) => {
+      const node = origCreate(tag);
+      const original = node.addEventListener.bind(node);
+      node.addEventListener = (type, fn) => {
+        count += 1;
+        original(type, fn);
+      };
+      return node;
+    };
+    const item = renderHistoryItem(state.sessions[0]);
+    document.createElement = origCreate;
+    return {
+      count,
+      actions: item.children
+        .find((child) => child.className === "hi-actions")
+        .children.map((button) => button.dataset.action),
+    };
+  })()`);
+  // 委托点击：标题行打开会话
+  run(`(() => {
+    const item = { dataset: { id: "s1" } };
+    const title = {
+      closest(selector) {
+        return selector === ".history-item" ? item : null;
+      },
+    };
+    els.history.dispatchEvent({ type: "click", target: title });
+  })()`);
+  // 委托点击：置顶按钮
+  run(`(() => {
+    const item = { dataset: { id: "s1" } };
+    const pin = {
+      dataset: { action: "pin" },
+      closest(selector) {
+        if (selector === "[data-action]") return this;
+        if (selector === ".history-item") return item;
+        return null;
+      },
+    };
+    els.history.dispatchEvent({ type: "click", target: pin });
+  })()`);
+  return {
+    listeners: rendered.count,
+    actions: rendered.actions,
+    opened: run("globalThis.__opened.slice()"),
+    pinned: run("globalThis.__pinned.slice()"),
+  };
+}
+
 async function scenarioWindowBatchFocus(source) {
   const makeMessages = (count) => {
     const messages = [];
@@ -8820,6 +8912,8 @@ async function main() {
     payload = await scenarioImeConfirmEnter(source);
   } else if (scenario === "historyActionLabels") {
     payload = await scenarioHistoryActionLabels(source);
+  } else if (scenario === "historyDelegation") {
+    payload = await scenarioHistoryDelegation(source);
   } else if (scenario === "windowBatchFocus") {
     payload = await scenarioWindowBatchFocus(source);
   } else if (scenario === "windowBatchFocusLater") {

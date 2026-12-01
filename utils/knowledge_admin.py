@@ -3002,6 +3002,19 @@ def import_documents(
                     result.get("message") or "导入知识片段失败",
                 )
             imported.extend(int(doc_id) for doc_id in (result.get("ids") or []))
+        # 导入后 best-effort flush：Milvus Lite 只在 MemTable 128MB / WAL
+        # 256MB 阈值自动落盘，2 万片段（约 41MB 向量）整轮导入都停留在
+        # MemTable 态，长驻 Web 进程后续每次检索 / 统计 / 取号都走全量
+        # 拼接慢路径（实测 20k 行检索约 1s vs flush 后约 0.06s）。flush
+        # 放在写锁外，失败只记 debug，不影响已导入结果。
+        if imported:
+            flush_client = getattr(agent, "milvus_client", None)
+            flush = getattr(flush_client, "flush", None)
+            if callable(flush):
+                try:
+                    flush(COLLECTION_NAME)
+                except Exception as exc:  # noqa: BLE001 - 落盘加速是增强项
+                    logger.debug("导入后 flush 失败（%s）", type(exc).__name__)
     result = {
         "imported": len(imported),
         "skipped": invalid + duplicate + conflict,

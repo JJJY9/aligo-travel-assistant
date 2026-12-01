@@ -5566,8 +5566,30 @@ _sessions_base_cache_generation = 0
 
 
 def _sessions_base_entry_bytes(sessions: list[dict[str, Any]]) -> int:
-    """缓存条目内存粗估：每会话 dict 约 400B（无需精确 sys.getsizeof）。"""
-    return 256 + len(sessions) * 400
+    """缓存条目内存粗估：每会话 dict 约 400B（无需精确 sys.getsizeof）。
+
+    查询词结果还带命中片段（snippet），按 4 字节/字符保守计入——否则
+    大量长片段命中时 128MB 预算会被显著低估。
+    """
+    total = 256 + len(sessions) * 400
+    for session in sessions:
+        snippet = session.get("snippet")
+        if snippet:
+            total += len(str(snippet)) * 4
+    return total
+
+
+def _sessions_cache_key(
+    user_id: str, archived_mode: str, query: str
+) -> tuple[str, str]:
+    """会话聚合缓存键：无查询词用 ``archived_mode``；有查询词附加 NUL
+    分隔的 q（q 不可能含 NUL，不会与两种视图的基础槽位相撞）。
+
+    失效按 ``key[0]``（用户）前缀清理，因此搜索槽位与基础槽位一起失效。
+    """
+    if not query:
+        return (str(user_id), archived_mode)
+    return (str(user_id), f"{archived_mode}\x00{query}")
 
 
 def _sessions_base_fingerprint(
@@ -5600,9 +5622,16 @@ def _sessions_base_for_user(
     data: dict[str, Any],
     archived_mode: str,
     session_version: str | None = None,
+    query: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
-    """带缓存的会话聚合（/api/sessions 无查询词路径专用）。"""
-    cache_key = (str(user_id), archived_mode)
+    """带缓存的会话聚合（/api/sessions 列表专用）。
+
+    ``query`` 为空时按键 ``(user_id, archived_mode)`` 缓存；带查询词时
+    按键 ``(user_id, archived_mode + NUL + q)`` 另存一槽——前端每次键入
+    停顿 / 翻页 / 归档探针都以同一 q 重发，此前每次都全量重扫历史并逐条
+    做可见文本匹配（60k 消息实测命中约 0.6s、未命中约 1.8s）。
+    """
+    cache_key = _sessions_cache_key(user_id, archived_mode, query)
     fingerprint = _sessions_base_fingerprint(data, archived_mode, session_version)
     now = time.monotonic()
     with _sessions_base_cache_lock:
@@ -5622,7 +5651,7 @@ def _sessions_base_for_user(
     sessions = _group_sessions(
         data["chat_history"],
         1_000_000,
-        "",
+        query,
         data.get("session_titles") or {},
         data.get("pinned_sessions") or [],
         data.get("archived_sessions") or [],
@@ -7712,25 +7741,11 @@ def create_app(model: Any = None) -> FastAPI:
         # 的会话列表当「当前数据」展示（列表可点开的会话在详情却 503）
         data = _load_user_data(user_id, strict=True)
         archived_mode = "only" if archived else "exclude"
-        if q:
-            live_ids: set[str] = set()
-            sessions = _group_sessions(
-                data["chat_history"],
-                1_000_000,
-                q,
-                data.get("session_titles") or {},
-                data.get("pinned_sessions") or [],
-                data.get("archived_sessions") or [],
-                archived_mode,
-                live_session_ids=live_ids,
-            )
-            archived_count = _archived_count(data, live_ids)
-        else:
-            # 无查询词：聚合结果只取决于历史与元数据，重复刷新 / 翻页
-            # 直接复用上次的聚合，不必每页重扫全量历史
-            sessions, archived_count = _sessions_base_for_user(
-                user_id, data, archived_mode, session_version
-            )
+        # 查询词与无查询词走同一条带缓存路径：同一 q 的键入停顿 / 翻页 /
+        # 归档探针直接复用上次聚合，不再每次全量重扫并逐条匹配
+        sessions, archived_count = _sessions_base_for_user(
+            user_id, data, archived_mode, session_version, query=q
+        )
         total = len(sessions)
         # 旧记忆 / 手写文件里的标题与首条消息可能含孤立代理项：列表响应
         # 序列化失败会让侧栏整个打不开，出口统一转义
@@ -7919,25 +7934,29 @@ def create_app(model: Any = None) -> FastAPI:
                     meta = {**meta, "elapsed": _display_elapsed(meta["elapsed"])}
             rendered_messages.append(
                 {
-                    "role": message.get("role", "assistant"),
+                    "role": _json_safe_value(
+                        message.get("role", "assistant")
+                    ),
                     "content": rendered,
                     # 旧数据 / 手写记忆文件里的 _meta 可能含 NaN：原样放进
                     # 响应会让 JSON 序列化（allow_nan=False）失败、该会话
                     # 每次打开都 500，这里统一归一为 None
                     "meta": _json_safe_value(meta),
-                    "timestamp": _aware_timestamp_text(
-                        message.get("timestamp", "")
+                    "timestamp": _json_safe_value(
+                        _aware_timestamp_text(message.get("timestamp", ""))
                     ),
                 }
             )
-        payload = _json_safe_value(
-            {
-                "session_id": session_id,
-                "title": title or DEFAULT_SESSION_TITLE,
-                "archived": session_id in archived_ids,
-                "messages": rendered_messages,
-            }
-        )
+        # content 在渲染时已清洗（缓存的也是清洗后文本）、meta 逐条清洗、
+        # title / role / timestamp 也已清洗：不再对包含全部消息的 payload
+        # 整包 _json_safe_value——那是 O(整段历史) 的递归重建（60k 消息
+        # 实测约 0.34s 与一份约 34MB 的容器副本），而对已清洗内容零增益
+        payload = {
+            "session_id": session_id,
+            "title": _json_safe_value(title or DEFAULT_SESSION_TITLE),
+            "archived": session_id in archived_ids,
+            "messages": rendered_messages,
+        }
         # 显式返回 Response：FastAPI 对 Response 分支不会再合并注入 Response
         # 上的限流头，必须在这里复制（槽位持有到发送结束由装饰器包装）
         return JSONResponse(
@@ -10270,6 +10289,37 @@ def create_app(model: Any = None) -> FastAPI:
         # 读完再确认：读取期间才开始（或已结束）的恢复同样让本次导出作废
         _reject_export_during_restore(request, user_id, entry_epoch)
         safe_user = _safe_filename(user_id)
+        if format == "md":
+            # md 摘要只读偏好 / 行程 / 统计 / 标题等小字段，不输出任何消息
+            # 正文：对着整份历史跑 sanitize_backup_data（深拷贝 + 逐条助手
+            # JSON 重编码）对输出来说几乎全是无用功（60k 消息实测约 0.7s
+            # 与一份约 30MB 的清洗副本）。只清洗实际读取的字段，最后对
+            # 生成的 Markdown 兜底一次 NUL / 孤立代理项。
+            from utils.json_safe import sanitize_json
+
+            md_data = dict(data)
+            for key in (
+                "preferences",
+                "trip_history",
+                "session_titles",
+                "archived_sessions",
+                "statistics",
+            ):
+                if key in data:
+                    md_data[key] = sanitize_json(
+                        data.get(key), strip_nuls=True
+                    )
+            markdown = sanitize_json(
+                _user_data_markdown(user_id, md_data), strip_nuls=True
+            )
+            return Response(
+                content=markdown,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="aligo_{safe_user}.md"',
+                    **rate_headers,
+                },
+            )
         from utils.exporter import sanitize_backup_data
 
         # 与 CLI user-export 同一清洗：助手 JSON 文本里的 NaN / 消息里的
@@ -10283,15 +10333,6 @@ def create_app(model: Any = None) -> FastAPI:
             visible_preferences = _visible_preferences(raw_preferences)
             if visible_preferences != raw_preferences:
                 data = {**data, "preferences": visible_preferences}
-        if format == "md":
-            return Response(
-                content=_user_data_markdown(user_id, data),
-                media_type="text/markdown; charset=utf-8",
-                headers={
-                    "Content-Disposition": f'attachment; filename="aligo_{safe_user}.md"',
-                    **rate_headers,
-                },
-            )
 
         backup: dict[str, Any] = {
             "user_id": user_id,
