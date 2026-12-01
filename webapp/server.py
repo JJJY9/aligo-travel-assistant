@@ -1822,6 +1822,11 @@ class _WebSession:
                 and time.monotonic() - self._turn_started_at > limit_sec
             )
 
+    def has_pending_writes(self) -> bool:
+        """是否有在后台继续的落库 / 延迟记忆写入（drain 超时后占用已归零）。"""
+        pending = getattr(self.runtime, "has_pending_writes", None)
+        return bool(pending()) if callable(pending) else False
+
     def close(self) -> None:
         """释放会话资源（PostgreSQL 连接等）。"""
         self.runtime.close()
@@ -2266,6 +2271,11 @@ class AligoWebApp:
         # 实测峰值约为逻辑内容的 2 倍）：大会话并发打开可把进程推过 GB 级。
         # 与导出槽分开，导出下载在途时打开会话不会收到「导出任务过多」
         self.session_read_slots = threading.BoundedSemaphore(4)
+        # 面板列表 / 状态也会整份加载用户历史（JSON 后端整文件 json.loads，
+        # PG 后端全表 SELECT）：同步 def 走共享线程池，次数限流挡不住瞬时
+        # 并发。与会话详情槽分开：面板刷新同拍请求列表与状态，不该与打开
+        # 会话互相踩踏
+        self.data_read_slots = threading.BoundedSemaphore(4)
         # 同一时间只允许一个检索评测：配置 Redis 时跨实例共享，故障回退进程内；
         # 工厂让启动时 Redis 不可用的实例在恢复后重新参与共享锁
         self.eval_lock = DistributedLock(
@@ -2667,11 +2677,14 @@ class AligoWebApp:
                 lambda candidate: candidate[0],
             )
 
-    def replay_pending_tombstones(self, limit: int = 20) -> int:
+    def replay_pending_tombstones(self, limit: int = 20, budget_sec: float = 2.0) -> int:
         """Redis 恢复后补写故障期的共享墓碑与会话纪元（幂等）。
 
         返回本次成功补写条数；失败时保留剩余条目并重新进入冷却，等待
         下一次触发。已过期的条目直接丢弃（墓碑窗口已过，补写没有意义）。
+        ``budget_sec`` 是本次补写的总预算：每条要 SET + INCR 两次同步
+        Redis 往返，跨区 / 过载的高延迟下 20 条可阻塞调用线程数十秒，
+        超预算即停，剩余条目留待下一次触发（这是尽力而为的后台补偿）。
         """
         with self._tombstone_lock:
             pending = list(self._pending_shared_tombstones.items())[:limit]
@@ -2682,9 +2695,12 @@ class AligoWebApp:
             return 0
         from utils.tombstones import EPOCH_TTL_SEC, bump_epoch
 
+        deadline = time.monotonic() + max(0.0, budget_sec)
         now = time.monotonic()
         replayed = 0
         for (user_id, session_id), (token, expires) in pending:
+            if time.monotonic() >= deadline:
+                break
             remaining = expires - now
             key = (user_id, session_id)
             # 快照之后删除可能已被回滚（unmark 撤销了待补写条目）或同键又有
@@ -2751,8 +2767,12 @@ class AligoWebApp:
             now = time.monotonic()
             if now < self._pending_replay_at:
                 return
-            self._pending_replay_at = now + 5.0
-            self.replay_pending_tombstones()
+            try:
+                self.replay_pending_tombstones()
+            finally:
+                # 冷却从完成时刻起算：一轮补写耗时超过 5 秒时，按开始时刻
+                # 设置的窗口已经过期，积压未清会背靠背阻塞下一个调用线程
+                self._pending_replay_at = time.monotonic() + 5.0
         finally:
             self._replay_flight_lock.release()
 
@@ -3083,13 +3103,20 @@ class AligoWebApp:
         仍在收尾的会话（在途回合 / drain）不在这里关闭：停机时 uvicorn
         只取消请求任务、不等待其结束就调用本方法，关闭正在使用的 runtime
         会让随后的落库线程失去存储连接，而 PG 侧 close 还可能卡在等
-        advisory 锁（最长 30 秒）。这些连接随进程退出由操作系统回收。
+        advisory 锁（最长 30 秒）。drain 超时后占用计数已归零、但写入
+        线程仍在后台的会话同样跳过。这些连接随进程退出由操作系统回收。
         """
         with self._sessions_lock:
             sessions = list(self.sessions.values())
             self.sessions.clear()
         for session in sessions:
             if session.in_use():
+                continue
+            # drain 超时后占用计数已归零，但写入线程仍在后台继续：此时
+            # close 会让迟到写入在已关闭连接上重连，且 PG close 会等
+            # 实例锁（写线程持锁期间最长 30 秒）冻结停机
+            pending = getattr(session, "has_pending_writes", None)
+            if callable(pending) and pending():
                 continue
             session.close()
 
@@ -4057,6 +4084,10 @@ def _enforce_write_rate_limit(state: AligoWebApp, request: Request) -> None:
 
 
 _WEATHER_EXECUTOR_MAX_WORKERS = 8
+# 队列等待上限：8 个 worker 可能被同一城市的单飞 leader / 跟随者占满
+# （最坏各数十秒），后续请求在无界工作队列里无限等待，客户端早已断开
+# 也照样消耗上游额度。超时但尚未开始的提交直接取消
+_WEATHER_EXECUTOR_QUEUE_TIMEOUT_SEC = 20.0
 _weather_executor: ThreadPoolExecutor | None = None
 _weather_executor_lock = threading.Lock()
 
@@ -4993,6 +5024,7 @@ def _group_sessions(
     for entry in sessions:
         if not entry["title"]:
             entry["title"] = DEFAULT_SESSION_TITLE
+    _trim_timestamp_memos()
     return sessions[:limit]
 
 
@@ -5110,6 +5142,29 @@ def _cached_usage_day(
         return ""
 
 
+# 三个时间戳记忆化缓存按条目数封顶（maxsize 与导入消息上限同量级），但
+# 键值随时间戳串长度占内存：单进程先后服务多个大账号时可常驻上百 MB，
+# 且纯函数缓存没有按数据失效的入口。按估算字节预算整体回收——cache_clear
+# 线程安全，只影响下一轮命中率，不改变任何输出。预算 64MB：单个导入
+# 上限（20 万条 × 约 320B ≈ 62MB）仍可完整驻留，不会每次刷新都清空重算
+_TIMESTAMP_MEMO_BUDGET_BYTES = 64 * 1024 * 1024
+_TIMESTAMP_MEMO_BYTES_PER_ENTRY = 320
+
+
+def _trim_timestamp_memos() -> None:
+    """时间戳记忆化缓存超过字节预算时整体清空。"""
+    for cache in (
+        _cached_chronological_key,
+        _cached_aware_timestamp_text,
+        _cached_usage_day,
+    ):
+        if (
+            cache.cache_info().currsize * _TIMESTAMP_MEMO_BYTES_PER_ENTRY
+            > _TIMESTAMP_MEMO_BUDGET_BYTES
+        ):
+            cache.cache_clear()
+
+
 def _usage_summary(
     history: list[dict[str, Any]], tz: str | None = None
 ) -> dict[str, Any]:
@@ -5185,6 +5240,7 @@ def _usage_summary(
         bucket = by_day.get(day, {"calls": 0, "tokens": 0})
         recent_days.append({"date": day, "calls": bucket["calls"], "tokens": bucket["tokens"]})
 
+    _trim_timestamp_memos()
     return {
         "calls": calls,
         "input_tokens": input_tokens,
@@ -5219,6 +5275,11 @@ _USAGE_SUMMARY_TZ_PER_USER = 4
 # _SESSIONS_BASE_CACHE_TTL_SEC 同量级的时间兜底，让此类陈旧最多停留半小时
 _USAGE_SUMMARY_CACHE_TTL_SEC = 30 * 60.0
 _usage_summary_cache_lock = threading.Lock()
+# 失效代数：汇总在缓存锁外全量重放历史，期间可能发生导入失效；回锁写回
+# 时必须确认代数未变，否则会用旧快照复活刚被失效的条目（与会话聚合缓存
+# _sessions_base_cache_generation 同一模式）。导入净零场景下指纹不变，
+# 没有代数兜底时旧汇总会一直命中到 TTL 过期
+_usage_summary_cache_generation = 0
 
 # 两个缓存指纹共用的尾部窗口：条数与首尾可能逐字段恢复原值（删末轮后
 # 重发、净零导入），必须把最近 K 条消息的身份纳入指纹才能看见中部变化。
@@ -5303,8 +5364,13 @@ def _usage_summary_for_user(
                 _USAGE_SUMMARY_CACHE.move_to_end(user_id)
                 per_user.move_to_end(tz_key)
                 return cached[1]
+        generation = _usage_summary_cache_generation
     summary = _usage_summary(history, tz)
     with _usage_summary_cache_lock:
+        if _usage_summary_cache_generation != generation:
+            # 计算期间发生过显式失效（导入 + 迟到回滚的净零场景）：这份
+            # 基于旧快照的汇总不能写回，否则会复活刚被失效的旧条目
+            return summary
         per_user = _USAGE_SUMMARY_CACHE.get(user_id)
         if per_user is None:
             if len(_USAGE_SUMMARY_CACHE) >= _USAGE_SUMMARY_CACHE_MAX:
@@ -5330,6 +5396,8 @@ def _invalidate_usage_summary_cache(user_id: str) -> None:
     漏算恢复消息），而 chat_count 是实时值，同响应自相矛盾。
     """
     with _usage_summary_cache_lock:
+        global _usage_summary_cache_generation
+        _usage_summary_cache_generation += 1
         _USAGE_SUMMARY_CACHE.pop(str(user_id), None)
 
 
@@ -5823,7 +5891,9 @@ def create_app(model: Any = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         yield
-        state.close_all()
+        # close 会取长期记忆实例锁（迟到写入持锁期间可等数十秒）：放进线程
+        # 池避免停机期间冻结事件循环（总退出时长不变，连接由进程退出回收）
+        await asyncio.to_thread(state.close_all)
         # 取消排队未执行的导入；正在执行的线程是 daemon，不阻塞进程退出
         state.import_executor.shutdown(wait=False, cancel_futures=True)
         state.kb_import_executor.shutdown(wait=False, cancel_futures=True)
@@ -6084,6 +6154,34 @@ def create_app(model: Any = None) -> FastAPI:
 
         return wrapper
 
+    def _data_read_guard(func):
+        """面板列表 / 状态的全量读取并发上限（与会话详情槽分离）。
+
+        两个端点每个请求都整份加载用户历史（导入允许约 50MB）：只按次数
+        限流时一轮瞬时并发就能同时物化数十份快照。与会话详情槽分开——
+        面板一次刷新会并发请求列表与状态，共用槽位会让自己的两个请求
+        互相踩踏（与 _kb_read_guard 的论证一致）。
+        """
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            # 已超限的请求不占读取槽位：先回 429（限流）而不是 503
+            _precheck_rate_limit(
+                state, kwargs.get("request"), state.read_limiter, "数据读取"
+            )
+            if not state.data_read_slots.acquire(blocking=False):
+                raise HTTPException(
+                    status_code=503,
+                    detail="数据读取任务过多，请稍后再试",
+                    headers={"Retry-After": "5"},
+                )
+            try:
+                return func(*args, **kwargs)
+            finally:
+                state.data_read_slots.release()
+
+        return wrapper
+
     def _session_read_guard(func):
         """会话详情读取的并发上限（与导出槽分离）。
 
@@ -6106,9 +6204,34 @@ def create_app(model: Any = None) -> FastAPI:
                     headers={"Retry-After": "5"},
                 )
             try:
-                return func(*args, **kwargs)
-            finally:
+                response = func(*args, **kwargs)
+            except BaseException:
                 state.session_read_slots.release()
+                raise
+            body = getattr(response, "body", None)
+            if not isinstance(response, Response) or body is None:
+                # 非字节响应无法延后释放，按原样返回（不应出现在本端点）
+                state.session_read_slots.release()
+                return response
+
+            async def _content():
+                yield body
+
+            # 槽位持有到响应体发送结束：物化 + JSON 序列化之后的发送阶段
+            # 仍驻留整份响应体，慢读客户端不占槽会随并发数线性放大内存
+            # （与导出槽 _ExportLeaseResponse 同一论证）
+            headers = {
+                key: value
+                for key, value in response.headers.items()
+                if key.lower() not in {"content-length", "content-type"}
+            }
+            return _ExportLeaseResponse(
+                _content(),
+                state.session_read_slots.release,
+                status_code=response.status_code,
+                headers=headers,
+                media_type=response.media_type,
+            )
 
         return wrapper
 
@@ -6208,10 +6331,38 @@ def create_app(model: Any = None) -> FastAPI:
             _enforce_weather_rate_limit, state, request
         )
         loop = asyncio.get_running_loop()
+        started = threading.Event()
+
+        def _fetch() -> Any:
+            started.set()
+            return fetch_weather(name)
+
+        future = loop.run_in_executor(_get_weather_executor(), _fetch)
         try:
-            data = await loop.run_in_executor(
-                _get_weather_executor(), fetch_weather, name
-            )
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.shield(future),
+                    _WEATHER_EXECUTOR_QUEUE_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                if started.is_set():
+                    # 已在执行：内部自带上游截止，等它完成（结果可能已写缓存）
+                    data = await future
+                else:
+                    # 仍在队列：取消未开始的提交，与 WeatherBusyError 同口径
+                    # 退还 IP 天气桶并回 503（没有发出任何上游请求）
+                    future.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await future
+                    await asyncio.to_thread(
+                        _refund_weather_rate_limit, state, request
+                    )
+                    logger.warning("天气查询失败：%s", "本地繁忙")
+                    raise HTTPException(
+                        status_code=503,
+                        detail="天气服务繁忙，请稍后再试",
+                        headers={"Retry-After": "5"},
+                    )
         except UpstreamQuotaError as exc:
             # 全进程上游额度用尽：没有发出任何上游请求，属本地限流而非
             # 上游故障——归还原额并按 429 + Retry-After 返回，客户端不会
@@ -7083,6 +7234,7 @@ def create_app(model: Any = None) -> FastAPI:
             state.kb_import_queue_slots.release()
 
     @app.get("/api/status", dependencies=[Depends(_cross_site_side_effect)])
+    @_data_read_guard
     def status(
         request: Request,
         response: Response,
@@ -7396,6 +7548,7 @@ def create_app(model: Any = None) -> FastAPI:
         return {"type": target_type, "deleted": removed}
 
     @app.get("/api/sessions", dependencies=[Depends(_cross_site_side_effect)])
+    @_data_read_guard
     def list_sessions(
         request: Request,
         response: Response,
@@ -7578,7 +7731,7 @@ def create_app(model: Any = None) -> FastAPI:
         response: Response,
         session_id: str = ApiPath(..., pattern=_ID_PATTERN),
         user_id: str = Query(..., pattern=_ID_PATTERN),
-    ) -> dict[str, Any]:
+    ) -> Response:
         response.headers.update(_enforce_read_rate_limit(state, request))
         # strict：配置了 PostgreSQL 但当前不可用 / 冷却期时不能静默回退
         # JSON 库——那里没有该会话，会返回 200 + 空消息，前端把「空」当成
@@ -7626,13 +7779,23 @@ def create_app(model: Any = None) -> FastAPI:
                     ),
                 }
             )
-        return _json_safe_value(
+        payload = _json_safe_value(
             {
                 "session_id": session_id,
                 "title": title or DEFAULT_SESSION_TITLE,
                 "archived": session_id in archived_ids,
                 "messages": rendered_messages,
             }
+        )
+        # 显式返回 Response：FastAPI 对 Response 分支不会再合并注入 Response
+        # 上的限流头，必须在这里复制（槽位持有到发送结束由装饰器包装）
+        return JSONResponse(
+            content=payload,
+            headers={
+                key: value
+                for key, value in response.headers.items()
+                if key.lower() not in {"content-length", "content-type"}
+            },
         )
 
     @app.put("/api/sessions/{session_id}/title")
@@ -10569,6 +10732,11 @@ def create_app(model: Any = None) -> FastAPI:
                         # 汇总缓存，并推进跨进程版本让其它 worker 一起失效
                         _invalidate_sessions_base_cache(user_id)
                         _invalidate_usage_summary_cache(user_id)
+                        # 时间戳记忆化是纯函数缓存：导入后旧时间戳串不再
+                        # 出现，整体清空回收驻留（导入罕见，无热路径影响）
+                        _cached_chronological_key.cache_clear()
+                        _cached_aware_timestamp_text.cache_clear()
+                        _cached_usage_day.cache_clear()
                         bump_session_cache_version(user_id)
 
                 emptied_after_skip = False

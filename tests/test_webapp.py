@@ -22899,3 +22899,190 @@ def test_chat_stream_persistence_error_reports_status(monkeypatch):
     finally:
         _cleanup(user_id)
     print("✓ 流式持久化失败事件带 status / retryable")
+
+
+def test_usage_summary_cache_discards_writeback_after_invalidate(monkeypatch):
+    """重算期间的导入失效不能被回锁写回抵消（用量汇总旧快照复活）。"""
+    from webapp import server as server_module
+
+    user = "u-usage-generation"
+    history = _sessions_cache_test_data("s1", archived=False)["chat_history"]
+    server_module._USAGE_SUMMARY_CACHE.clear()
+    server_module._invalidate_usage_summary_cache(user)
+    real_summary = server_module._usage_summary
+
+    def summary_with_invalidate(*args, **kwargs):
+        result = real_summary(*args, **kwargs)
+        # 模拟重算期间导入线程完成并失效该用户
+        server_module._invalidate_usage_summary_cache(user)
+        return result
+
+    monkeypatch.setattr(
+        server_module, "_usage_summary", summary_with_invalidate
+    )
+    try:
+        first = server_module._usage_summary_for_user(user, history)
+        assert user not in server_module._USAGE_SUMMARY_CACHE, (
+            "失效后不得写回旧快照汇总"
+        )
+        monkeypatch.setattr(server_module, "_usage_summary", real_summary)
+        second = server_module._usage_summary_for_user(user, history)
+        assert user in server_module._USAGE_SUMMARY_CACHE
+        assert second == first
+    finally:
+        server_module._USAGE_SUMMARY_CACHE.clear()
+        monkeypatch.setattr(server_module, "_usage_summary", real_summary)
+    print("✓ 失效代数阻止旧快照回填用量汇总缓存")
+
+
+def test_status_and_sessions_use_data_read_slots():
+    """面板列表 / 状态的全量读取受独立槽约束：槽满 503、详情槽互不影响。"""
+    client = _client()
+    state = client.app.state.aligo
+    user = _unique_user("web_data_read_slots")
+    held: list[bool] = []
+    try:
+        held = [
+            state.data_read_slots.acquire(blocking=False) for _ in range(4)
+        ]
+        assert all(held)
+        for path in ("/api/status", "/api/sessions"):
+            response = client.get(path, params={"user_id": user})
+            assert response.status_code == 503, path
+            assert "数据读取任务过多" in response.json()["detail"]
+            assert response.headers.get("Retry-After") == "5"
+        # 会话详情使用独立槽位：面板读取槽占满不影响打开会话
+        detail = client.get("/api/sessions/s1", params={"user_id": user})
+        assert detail.status_code == 200
+    finally:
+        for _ in held:
+            state.data_read_slots.release()
+    assert client.get("/api/status", params={"user_id": user}).status_code == 200
+    _cleanup(user)
+    print("✓ 列表 / 状态受独立数据读并发槽约束")
+
+
+def test_session_detail_lease_keeps_rate_headers():
+    """会话详情改为 Response 租约后：JSON 形状与限流头不丢。"""
+    client = _client()
+    user = _unique_user("web_session_lease_headers")
+    try:
+        response = client.get("/api/sessions/s1", params={"user_id": user})
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.headers.get("X-RateLimit-Limit"), (
+            "注入 Response 上的限流头必须复制到租约响应"
+        )
+        assert response.json()["session_id"] == "s1"
+    finally:
+        _cleanup(user)
+    print("✓ 会话详情租约响应保留 JSON 形状与限流头")
+
+
+def test_close_all_skips_sessions_with_pending_writes():
+    """drain 超时后占用已归零、写入线程仍在后台的会话，停机时不得关闭。"""
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+
+    class _Sess:
+        def __init__(self, pending):
+            self.pending = pending
+            self.closed = False
+
+        def in_use(self):
+            return False
+
+        def has_pending_writes(self):
+            return self.pending
+
+        def close(self):
+            self.closed = True
+
+    writing = _Sess(True)
+    idle = _Sess(False)
+    state.sessions["w"] = writing
+    state.sessions["i"] = idle
+    state.close_all()
+    assert writing.closed is False, "后台写入会话关闭会在已关闭连接上重连"
+    assert idle.closed is True
+    print("✓ close_all 跳过仍有后台写入的会话")
+
+
+def test_weather_executor_queue_timeout_returns_503(monkeypatch):
+    """专用天气池被占满时排队请求有上限：超时 503 并退还天气桶。"""
+    from webapp import server as server_module
+
+    client = _client()
+    state = client.app.state.aligo
+    monkeypatch.setattr(
+        server_module, "_WEATHER_EXECUTOR_QUEUE_TIMEOUT_SEC", 0.05
+    )
+    executor = server_module._get_weather_executor()
+    gate = threading.Event()
+    blockers = [executor.submit(gate.wait, 5) for _ in range(8)]
+    try:
+        before = state.weather_limiter.status("testclient")[0]
+        response = client.get(
+            "/api/weather", params={"city": "排队超时测试城"}
+        )
+        assert response.status_code == 503
+        assert response.headers.get("Retry-After") == "5"
+        assert "繁忙" in response.json()["detail"]
+        assert state.weather_limiter.status("testclient")[0] == before, (
+            "排队超时未发出上游请求，必须归还天气桶"
+        )
+    finally:
+        gate.set()
+        for blocker in blockers:
+            blocker.result(timeout=5)
+    print("✓ 天气执行器排队超时回 503 并退还额度")
+
+
+def test_tombstone_replay_respects_time_budget(monkeypatch):
+    """补写总预算耗尽即停，剩余条目留待下次触发。"""
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+
+    class _SlowClient:
+        def set(self, *args, **kwargs):
+            time.sleep(0.05)
+            return True
+
+        def eval(self, *args, **kwargs):
+            time.sleep(0.05)
+            return 1
+
+    monkeypatch.setattr(
+        state, "_shared_tombstones", lambda force=False: _SlowClient()
+    )
+    now = time.monotonic()
+    for index in range(10):
+        state._pending_shared_tombstones[(f"u{index}", "s")] = (
+            "tok",
+            now + 3600,
+        )
+    try:
+        replayed = state.replay_pending_tombstones(limit=10, budget_sec=0.02)
+        assert replayed == 1, replayed
+        assert len(state._pending_shared_tombstones) == 9, "剩余条目必须保留"
+    finally:
+        state._pending_shared_tombstones.clear()
+    print("✓ 墓碑补写受总时间预算约束")
+
+
+def test_timestamp_memos_trim_above_byte_budget(monkeypatch):
+    """时间戳记忆化缓存超过字节预算时整体清空（纯函数缓存，输出不变）。"""
+    from webapp import server as server_module
+
+    epoch = server_module._tz_epoch()
+    for index in range(10):
+        server_module._cached_chronological_key(
+            epoch, f"2026-01-01T00:00:{index:02d}"
+        )
+    assert server_module._cached_chronological_key.cache_info().currsize >= 10
+    monkeypatch.setattr(
+        server_module, "_TIMESTAMP_MEMO_BUDGET_BYTES", 10 * 320 - 1
+    )
+    server_module._trim_timestamp_memos()
+    assert server_module._cached_chronological_key.cache_info().currsize == 0
+    print("✓ 时间戳记忆化缓存超预算清空")

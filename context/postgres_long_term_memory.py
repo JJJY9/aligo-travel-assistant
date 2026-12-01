@@ -340,6 +340,10 @@ class PostgresLongTermMemory:
         # 实例级 RLock 串行化所有数据库操作（含整个事务块），跨实例仍由
         # advisory lock 保证互斥
         self._conn_lock = threading.RLock()
+        # 关闭标志：close 之后迟到的写入（drain 超时线程、LRU 淘汰后的
+        # 延迟提交）不能再自动重连——那会在会话生命周期外新建一条不受
+        # max_sessions 计数的 PG 连接，直到对象被 GC 才释放
+        self._closed = False
         self._conn = self._connect()
         # 连接代次：每次 _reconnect 递增。「读-合并-写」在读取前记录代次、
         # 写入检查时比对——不管重连发生在加锁前、加锁中还是复核后，基于
@@ -684,6 +688,10 @@ class PostgresLongTermMemory:
             lock = threading.RLock()
             self._conn_lock = lock
         with lock:
+            if getattr(self, "_closed", False):
+                # 实例已关闭：迟到的后台写入不能再触发 _reconnect 新建连接，
+                # 按持久化失败上报（调用方已有既定的降级 / 告警路径）
+                raise MemoryPersistenceError("数据库连接已关闭")
             return self._run_with_retry_locked(operation, replay_safe)
 
     def _invalidate_schema_state(self) -> None:
@@ -3434,6 +3442,9 @@ class PostgresLongTermMemory:
             lock = threading.RLock()
             self._conn_lock = lock
         with lock:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:
