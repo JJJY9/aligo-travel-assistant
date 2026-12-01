@@ -518,6 +518,10 @@ function scenarioRender(source) {
     date_invalid_calendar: invoke("normalizeISODate", "2026-02-31"),
     date_leap_valid: invoke("normalizeISODate", "2024-02-29"),
     date_full_width: invoke("normalizeISODate", "２０２６-０３-１２"),
+    date_dot: invoke("normalizeISODate", "2026.12.1"),
+    date_chinese: invoke("normalizeISODate", "2026年12月10日"),
+    date_day_suffix: invoke("normalizeISODate", "2026年12月10号"),
+    date_time_suffix: invoke("normalizeISODate", "2026-03-12T10:00:00"),
     status_placeholder_end: invoke("tripStatus", {
       start_date: "2020-01-01",
       end_date: "9999-12-31",
@@ -1289,6 +1293,11 @@ async function scenarioTripsDedupe(source) {
     ),
     cancel: await runScenario({ would_remove: 2 }, "false", { removed: 2 }),
     applied: await runScenario({ would_remove: 2 }, "true", { removed: 2 }),
+    mixed: await runScenario(
+      { would_remove: 1, ambiguous_ids: ["trip_2"] },
+      "true",
+      { removed: 1, ambiguous_ids: ["trip_2"] },
+    ),
     draft: await runScenario({ would_remove: 2 }, "true", { removed: 2 }, true),
   };
 }
@@ -5371,7 +5380,74 @@ async function scenarioTripEditPartial(source) {
     toasts: __toasts.slice(),
   })`);
 
-  return { partial, noop, crossRow, localSyncEdit, localSyncCreate };
+  // 写后读回失败：服务端 200 + saved:true + warning（重叠检查未完成），
+  // 面板提示必须带出，与 CLI 同口径
+  run(`
+    __toasts = [];
+    __puts = [];
+    resetTripForm();
+    state.status.trips = [];
+    state.status.trip_count = 0;
+    state.tripLatest.clear();
+    els.tripOrigin.value = "杭州";
+    els.tripDestination.value = "成都";
+    els.tripStart.value = "2026-12-10";
+    els.tripEnd.value = "";
+    els.tripPurpose.value = "培训";
+    getJSON = async (url, options) => {
+      __puts.push({ url, body: JSON.parse(options.body || "{}") });
+      return {
+        trip_id: "trip_11",
+        created: true,
+        conflicts: [],
+        warning: "行程已保存，但暂时无法读取以检查日期重叠",
+      };
+    };
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  const warningCreate = run("__toasts.slice()");
+
+  run(`
+    __toasts = [];
+    __puts = [];
+    resetTripForm();
+    state.status = {
+      preferences: {},
+      trips: [{ trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01", end_date: "2026-12-03", purpose: "出差" }],
+      trip_count: 1,
+      statistics: {}, storage: {}, usage: {},
+    };
+    state.tripLatest.clear();
+    getJSON = async (url, options) => {
+      __puts.push({ url, body: JSON.parse(options.body || "{}") });
+      return {
+        trip: {
+          trip_id: "trip_1",
+          origin: "北京",
+          destination: "上海",
+          start_date: "2026-12-01",
+          end_date: "2026-12-03",
+          purpose: "客户会议",
+        },
+        conflicts: [],
+        warning: "行程已保存，但暂时无法读取以检查日期重叠",
+      };
+    };
+    startEditTrip({ trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01", end_date: "2026-12-03", purpose: "出差" });
+    els.tripPurpose.value = "客户会议";
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  const warningEdit = run("__toasts.slice()");
+
+  return {
+    partial,
+    noop,
+    crossRow,
+    localSyncEdit,
+    localSyncCreate,
+    warningCreate,
+    warningEdit,
+  };
 }
 
 async function scenarioPanelRound(source) {

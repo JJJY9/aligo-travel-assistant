@@ -37,6 +37,7 @@ from utils.file_lock import file_lock
 from utils.log_redact import redacted_exc_text
 from utils.trip_sort import trip_sort_key
 from utils.preference_values import (
+    canonical_preference_value,
     merge_preference_value,
     preference_value_problem,
     has_preference_value,
@@ -1983,7 +1984,8 @@ class LongTermMemory:
             if pref.get("type") == pref_type:
                 if (
                     expected_value is not None
-                    and pref.get("value") != expected_value
+                    and canonical_preference_value(pref.get("value"))
+                    != canonical_preference_value(expected_value)
                 ):
                     raise ValueError("偏好已在其它会话被修改，请刷新后重试")
                 pref["value"] = value

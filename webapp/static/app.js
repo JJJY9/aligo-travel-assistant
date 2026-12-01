@@ -2289,7 +2289,6 @@ function resetTripForm() {
   // form.reset 不发 input/change：字段级错误标记不会自己消失
   clearFieldError(els.tripDestination);
   clearFieldError(els.tripStart);
-  els.tripEnd.dataset.hadInvalid = "";
   els.tripSubmit.textContent = "保存行程";
 }
 
@@ -2371,9 +2370,8 @@ function startEditTrip(trip) {
     end: els.tripEnd.value,
     purpose: els.tripPurpose.value,
   };
-  els.tripEnd.dataset.hadInvalid = trip.end_date && !endDate ? "1" : "";
   if (!startDate || (trip.end_date && !endDate)) {
-    toast("存在格式异常的日期，请核对后重新填写出发日期并确认返程日期");
+    toast("存在格式异常的日期，请核对后重新填写需要修改的日期（未修改的字段保留原值）");
   }
   els.tripSubmit.textContent = "保存修改";
   setTripFormOpen(true);
@@ -2399,32 +2397,41 @@ async function addTrip(event) {
     toast("请填写目的地与出发日期");
     return;
   }
-  const editingId = state.tripEditingId;
-  if (
-    editingId &&
-    !els.tripEnd.value &&
-    els.tripEnd.dataset.hadInvalid === "1" &&
-    !window.confirm("原返程日期格式异常，保存后将清除该返程日期。继续保存？")
-  ) {
+  // maxlength 按 UTF-16 码元计，星面字符（emoji 等）会被浏览器按一半的
+  // 数量静默截断；服务端 / CLI 按码点判 100 字。提交前按码点复核，给出
+  // 明确错误而不是让面板保存一个被截半的字段
+  const tooLong = (text) => Array.from(String(text || "")).length > 100;
+  const originInput = els.tripOrigin.value.trim();
+  const purposeInput = els.tripPurpose.value.trim();
+  if (tooLong(originInput) || tooLong(destination) || tooLong(purposeInput)) {
+    if (tooLong(originInput)) {
+      markFieldError(els.tripOrigin, "出发地最多 100 个字符");
+    }
+    if (tooLong(destination)) {
+      markFieldError(els.tripDestination, "目的地最多 100 个字符");
+    }
+    if (tooLong(purposeInput)) {
+      markFieldError(els.tripPurpose, "目的最多 100 个字符");
+    }
+    toast("出发地 / 目的地 / 目的最多 100 个字符");
     return;
   }
+  const editingId = state.tripEditingId;
   const payload = { user_id: state.userId };
   const baseline = state.tripEditBaseline;
   if (editingId && baseline) {
     // 只提交改动字段：整表单 PUT 会把刷新前表单里的旧值一起写回，静默
     // 回滚 CLI / 另一标签页刚保存的字段（服务端按 exclude_unset 保留
-    // 未提交字段）。清空的返程日期 / 目的显式发 null；原日期格式异常、
-    // 用户确认清除时也要显式发 null（此时表单值与基线都一样是空串）
+    // 未提交字段）。清空的返程日期 / 目的显式发 null；原日期格式异常时
+    // 输入框为空、基线也是空串，未修改就不会提交——保留后端原值，不能
+    // 仅凭「无法回填」把存储里后端视为合法的日期静默清掉
     const originValue = els.tripOrigin.value.trim();
     const endValue = els.tripEnd.value || null;
     const purposeValue = els.tripPurpose.value.trim() || null;
     if (originValue !== baseline.origin) payload.origin = originValue;
     if (destination !== baseline.destination) payload.destination = destination;
     if (startDate !== baseline.start) payload.start_date = startDate;
-    if (
-      (endValue || "") !== baseline.end ||
-      els.tripEnd.dataset.hadInvalid === "1"
-    ) {
+    if ((endValue || "") !== baseline.end) {
       payload.end_date = endValue;
     }
     if ((purposeValue || "") !== baseline.purpose) {
@@ -2483,6 +2490,11 @@ async function addTrip(event) {
           rememberTripInLocalState(result.trip, false);
         }
         message += conflictNote(result.conflicts);
+        // 写后读回失败时服务端返回 saved:true + warning（重叠检查未完成）：
+        // 与 CLI 同口径展示，不能只提示「已更新」把降级信息吞掉
+        if (result && result.warning) {
+          message += `（${result.warning}）`;
+        }
       }
     } else {
       const result = await getJSON("/api/trips", {
@@ -2493,6 +2505,9 @@ async function addTrip(event) {
       message =
         result.created === false ? "已存在相同行程，已更新该记录" : "行程已添加";
       message += conflictNote(result.conflicts);
+      if (result.warning) {
+        message += `（${result.warning}）`;
+      }
       // POST 不返回整行：用提交值拼出本地行，收尾刷新失败时列表仍显示
       // 新行程（created===false 为去重更新，不增加总数）
       if (result && result.trip_id && state.userId === requestUserId) {
@@ -2536,7 +2551,6 @@ async function addTrip(event) {
         if (state.tripEditingId === editingId) {
           state.tripEditingId = null;
           els.tripSubmit.textContent = "保存行程";
-          els.tripEnd.dataset.hadInvalid = "";
         }
       }
       await refreshStatus({ silentFailure: true });
@@ -4324,7 +4338,9 @@ function startRenameSession(item, session, initialValue) {
 
   const input = document.createElement("input");
   input.className = "hi-input";
-  input.maxLength = 60;
+  // maxLength 按 UTF-16 码元计：放大到 2× 上限，让 emoji 等星面字符不必
+  // 在输入阶段就被浏览器截半；提交时按码点复核 60 字上限
+  input.maxLength = 120;
   input.setAttribute(
     "aria-label",
     `重命名会话：${session.title || "新对话"}（回车保存，Esc 取消）`,
@@ -4357,6 +4373,12 @@ function startRenameSession(item, session, initialValue) {
   const save = async () => {
     if (settled) return;
     const value = input.value.trim();
+    if (Array.from(value).length > 60) {
+      settled = false;
+      toast("标题过长（最多 60 个字符）");
+      input.focus();
+      return;
+    }
     settled = true;
     try {
       const saved = await getJSON(
@@ -6340,16 +6362,21 @@ function todayISO() {
 }
 
 function normalizeISODate(value) {
-  // 只接受 YYYY-M-D / YYYY/M/D 形态并补零：历史数据可能未补零（2026-1-5）
-  // 或来自备份保真的斜杠写法（2026/3/12），字符串字典序会把它们排错；
-  // 斜杠与后端 trip_interval 的身份口径一致，否则后端显示了状态徽标、
-  // 前端却解析失败不出徽标。全角数字（２０２６-０３-１２）同样按身份
-  // 口径归一：后端 normalize_identity_date 用 Python \d + int() 接受它，
-  // 前端的 JS \d 只认 ASCII，不转就出现「后端算进行中、前端无徽标」
+  // 与后端 normalize_identity_date / trip_interval 的身份口径一致：
+  // 接受 YYYY-M-D / YYYY/M/D / 点号（2026.12.1）/ 中文（2026年12月10日、
+  // 12月10号）并补零。历史数据可能未补零或来自备份保真的旧格式，字符串
+  // 字典序会把它们排错；前端只认斜杠时，后端筛出来「进行中」的行却没有
+  // 状态徽标、编辑时还被当成「格式异常」强制重填。带时间后缀（ISO datetime）
+  // 后端同样视为无日期，这里也返回 null，保持「无徽标」而非按日期截断。
+  // 全角数字（２０２６-０３-１２）同样按身份口径归一：后端
+  // normalize_identity_date 用 Python \d + int() 接受它，前端的 JS \d 只认
+  // ASCII，不转就出现「后端算进行中、前端无徽标」
   const text = String(value || "")
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .trim();
-  const match = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  const match = text.match(
+    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$/,
+  );
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -6505,6 +6532,17 @@ async function loadUpcomingWeather(city, startDate) {
 
 const LIST_PREF_TYPES = new Set(["hotel_brands", "airlines"]);
 
+// 添加偏好时用于判断「该类型是否已是列表」的当前可见值：面板总是发
+// append 之外的整值 PUT，而对话侧对任意类型都可能按「还 / 也」追加成
+// 列表（座位 / 餐食等）。只看白名单会把已有列表整值覆盖掉旧条目。
+function currentPreferenceValue(type) {
+  const prefs = state.status && state.status.preferences;
+  if (prefs && Object.prototype.hasOwnProperty.call(prefs, type)) {
+    return prefs[type];
+  }
+  return preferenceLatest.get(type);
+}
+
 // 同类型偏好的在途写集合（添加 / 行内编辑 / 删除）。三条路径都会发出整值
 // PUT / DELETE，服务端按到达顺序落库：同一类型两条写在途时互相覆盖 / 复活，
 // 双方却都提示成功。登记后同类型第二条写直接拒绝，等待第一条收尾。
@@ -6529,8 +6567,8 @@ function preferenceValueTooLarge(value) {
   }
 }
 
-function newPreferenceValue(type, text) {
-  if (LIST_PREF_TYPES.has(type)) {
+function newPreferenceValue(type, text, listMode = LIST_PREF_TYPES.has(type)) {
+  if (listMode) {
     const items = text
       .split(/[、，,]/)
       .map((item) => item.trim())
@@ -6569,19 +6607,31 @@ async function addPreference(event) {
     toast("请输入偏好值");
     return;
   }
-  if (LIST_PREF_TYPES.has(type) && !newPreferenceValue(type, text).length) {
+  const existingValue = currentPreferenceValue(type);
+  const existingIsList = Array.isArray(existingValue);
+  // 存量对象数组（旧备份导入）不按分隔符拆成多项：把字符串塞进对象列表
+  // 没有意义，改为整项追加、保留旧条目；字符串列表仍按分隔符拆分追加
+  const structuredList =
+    existingIsList &&
+    existingValue.some((item) => item && typeof item === "object");
+  const listLike = LIST_PREF_TYPES.has(type) || existingIsList;
+  if (
+    listLike &&
+    !structuredList &&
+    !newPreferenceValue(type, text, true).length
+  ) {
     markFieldError(els.prefValue, "请输入至少一个偏好项（不能只有分隔符）");
     toast("请输入至少一个偏好项（不能只有分隔符）");
     return;
   }
-  let value = newPreferenceValue(type, text);
+  let value = newPreferenceValue(type, text, listLike && !structuredList);
   // 响应返回前可能已切换用户：请求体与写回都按发起时的用户
   const requestUserId = state.userId;
-  // 列表型偏好走服务端原子追加（append:true），其余类型仍是整值替换。
-  // 追加不再用打开面板时的 /api/status 快照在浏览器侧合并：快照在
-  // 另一标签页 / 对话侧写入后不会更新，整值 PUT 会静默覆盖对方的条目、
-  // 复活已删除项。服务端在偏好类型锁内重新读取并合并。
-  const appendMode = LIST_PREF_TYPES.has(type) && Array.isArray(value);
+  // 列表型偏好（白名单类型或当前已是列表）走服务端原子追加（append:true），
+  // 其余类型仍是整值替换。追加不再用打开面板时的 /api/status 快照在浏览器
+  // 侧合并：快照在另一标签页 / 对话侧写入后不会更新，整值 PUT 会静默覆盖
+  // 对方的条目、复活已删除项。服务端在偏好类型锁内重新读取并合并。
+  const appendMode = listLike && (Array.isArray(value) || structuredList);
   // 同类型并发写守卫：添加 / 行内编辑 / 删除都会对同一类型发出写请求，
   // 按到达顺序落库且双方都提示成功——在途或编辑中时直接拒绝第二条写
   if (prefWritesInFlight.has(type)) {
@@ -6786,7 +6836,10 @@ function startEditPreference(row, type, currentValue) {
   input.className = "pref-input";
   // 与服务端序列化上限（10000 字符）及存储 / CLI / 导入口径一致：
   // 此前硬编码 500，长偏好「能看不能改」
-  input.maxLength = PREFERENCE_VALUE_MAX_CHARS;
+  // maxLength 按 UTF-16 码元计：放大到 2× 码点上限，星面字符（emoji 等）
+  // 不会被浏览器按一半数量静默截断；保存时 preferenceValueTooLarge 按码点
+  // 复核并在超限时明确提示
+  input.maxLength = PREFERENCE_VALUE_MAX_CHARS * 2;
   input.setAttribute(
     "aria-label",
     `偏好值：${prefDisplayName(type)}（回车保存，Esc 取消）`,
@@ -7018,12 +7071,20 @@ async function deletePreference(type, label, row) {
   const requestUserId = state.userId;
   prefWritesInFlight.add(type);
   try {
-    await getJSON(
+    const result = await getJSON(
       `/api/preferences/${encodeURIComponent(type)}?user_id=${encodeURIComponent(
         requestUserId,
       )}`,
       { method: "DELETE" },
     );
+    if (result && result.deleted === false) {
+      // 打开面板后该行已被其它标签页 / CLI 删除：服务端只删精确键，
+      // 不再回退删除规范键。本地不能移除行并提示成功，刷新后按最新
+      // 快照重渲染并明确告知「已不存在」
+      toast("该偏好已不存在");
+      await refreshStatus({ silentFailure: true });
+      return;
+    }
     toast("偏好已删除");
     // 先本地移除并清掉最新值：refreshStatus 失败（静默）时不会留下已删除
     // 的行，残留行再次「编辑」保存也不会用旧值把偏好 PUT 回来。状态快照
@@ -9610,10 +9671,14 @@ function bindEvents() {
         const draftWarning = tripFormDirty()
           ? "\n\n注意：正在编辑的行程表单有未提交内容，清理后将退出编辑并清空表单。"
           : "";
+        const ambiguousWarning = ambiguous.length
+          ? `\n\n另有 ${ambiguous.length} 个行程编号同时属于多条不同行程，将无法自动清理，请运行 python cli.py trips-dedupe 人工处理。`
+          : "";
         if (
           !window.confirm(
             `发现 ${count} 条重复行程（同路线 + 同起止日期），将保留最早一条。` +
               draftWarning +
+              ambiguousWarning +
               "继续清理？",
           )
         ) {
@@ -9629,7 +9694,17 @@ function bindEvents() {
         });
         const removedCount = Number(result.removed || 0);
         if (state.userId === requestUserId) {
-          toast(`已清理 ${removedCount} 条重复行程`);
+          // apply 同样返回 ambiguous_ids：被编号冲突挡住的重复组仍留在
+          // 账号里，成功提示必须说明，否则用户以为已全部清理
+          const ambiguousLeft = Array.isArray(result.ambiguous_ids)
+            ? result.ambiguous_ids.length
+            : 0;
+          toast(
+            `已清理 ${removedCount} 条重复行程` +
+              (ambiguousLeft
+                ? `；另有 ${ambiguousLeft} 个行程编号无法自动清理，请运行 python cli.py trips-dedupe 人工处理`
+                : ""),
+          );
           // 去重可能删掉正在编辑的行程：退出编辑态，避免「保存修改」永远 404
           if (removedCount > 0 && state.tripEditingId) resetTripForm();
           await refreshStatus({ silentFailure: true });

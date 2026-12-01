@@ -51,6 +51,19 @@ def is_blank_pref_item(value: Any) -> bool:
     return _is_blank_item(value)
 
 
+def canonical_preference_value(value: Any) -> Any:
+    """偏好「expect 比对」口径：与 visible_preferences 的列表投影一致。
+
+    /api/status 返回的可见值会逐项剔除空项，而存储里可能保留备份恢复 /
+    旧版本写入的 ``["东航", null]``。面板行内编辑把可见值作为 expect 发回，
+    若存储层拿原始值精确比对，这类偏好会永久 409。比对前把两侧按本函数
+    投影：列表剔除空项，其它类型原样返回。
+    """
+    if isinstance(value, list):
+        return [item for item in value if not _is_blank_item(item)]
+    return value
+
+
 def has_preference_value(value: Any) -> bool:
     """偏好是否有实际值。
 

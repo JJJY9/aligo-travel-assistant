@@ -118,6 +118,12 @@ def test_frontend_render_helpers():
     # 全角数字日期经备份恢复保真落库后，后端按身份口径算进行中；
     # 前端必须同样归一，否则该行无徽标、卡片标签与服务器筛选分叉
     assert results["date_full_width"] == "2026-03-12", results["date_full_width"]
+    # 点号 / 中文 / 「日号」与后端身份日期同口径；带时间后缀后端按无日期，
+    # 前端也必须返回 null（不能按前缀截成日期）
+    assert results["date_dot"] == "2026-12-01", results["date_dot"]
+    assert results["date_chinese"] == "2026-12-10", results["date_chinese"]
+    assert results["date_day_suffix"] == "2026-12-10", results["date_day_suffix"]
+    assert results["date_time_suffix"] is None, results["date_time_suffix"]
     # 9999-12-31 是「返程未定」占位：后端按出发当日计算，前端徽标同口径
     assert results["status_placeholder_end"]["label"] == "已结束", (
         results["status_placeholder_end"]
@@ -1005,6 +1011,12 @@ def test_trips_dedupe_panel_flow():
     assert applied["refreshed"] == 1, "执行成功后刷新一次数据概览"
     assert applied["button"] == {"text": "清理重复", "disabled": False}
 
+    # 有可清理重复、同时存在歧义 id：确认与成功提示都必须说明残留
+    mixed = results["mixed"]
+    assert "无法自动清理" in mixed["confirmMessage"], mixed
+    assert any("无法自动清理" in toast for toast in mixed["toasts"]), mixed
+    assert "已清理 1 条重复行程" in mixed["toasts"][0], mixed
+
     draft = results["draft"]
     assert "未提交内容" in draft["confirmMessage"], (
         "清理会退出编辑并清空表单，有草稿时必须在确认框里说明",
@@ -1832,6 +1844,11 @@ def test_trip_edit_partial_payload_and_cross_row_draft():
     assert created["ids"] == ["trip_9"], created
     assert created["count"] == 1, created
     assert created["latest"] == "杭州", created
+    # 写后读回失败：服务端 200 + saved:true + warning，面板提示必须带出
+    for toasts in (data["warningCreate"], data["warningEdit"]):
+        assert any("暂时无法读取以检查日期重叠" in toast for toast in toasts), (
+            toasts,
+        )
     print("✓ 行程编辑只提交改动字段，跨行未改动不弹确认")
 
 
