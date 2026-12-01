@@ -121,16 +121,21 @@ def test_group_sessions_uses_max_timestamp_within_session():
 
 def test_future_timestamp_not_used_for_latest_update():
     """未来异常时间戳不参与最近更新排序与合集导出（数据正文仍保留）。"""
+    from datetime import datetime, timedelta
+
+    now = datetime.now().replace(microsecond=0)
+    future = (now + timedelta(days=2)).isoformat()
+    older = (now - timedelta(days=3)).isoformat()
+    latest = (now - timedelta(hours=1)).isoformat()
     messages = [
-        _msg("user", "未来导入消息", "s-fut", "2030-01-01T00:00:00"),
-        _msg("user", "真实消息", "s-fut", "2026-11-20T10:00:00"),
-        _msg("user", "最新会话", "s-now", "2026-12-01T09:00:00"),
+        _msg("user", "未来导入消息", "s-fut", future),
+        _msg("user", "真实消息", "s-fut", older),
+        _msg("user", "最新会话", "s-now", latest),
     ]
     grouped = group_sessions(messages)
     assert [session_id for session_id, _ in grouped] == ["s-now", "s-fut"]
     text, _ = render_all_sessions_markdown("u1", messages)
-    assert "- 最近更新：2026-11-20 10:00:00" in text
-    assert "最近更新：2030" not in text
+    assert f"- 最近更新：{older[:16].replace('T', ' ')}" in text
     assert "未来导入消息" in text, "未来消息正文仍完整导出（保真）"
     print("✓ 未来时间戳不参与合集导出最近更新")
 

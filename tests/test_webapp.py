@@ -3170,37 +3170,44 @@ def test_session_updated_at_uses_max_timestamp():
 
 def test_session_updated_at_excludes_future_timestamps():
     """未来异常时间戳不参与最近更新：会话不能永久置顶、消息仍完整保留。"""
+    from datetime import datetime, timedelta
+
     from webapp.server import _group_sessions
 
+    now = datetime.now().replace(microsecond=0)
+    future = (now + timedelta(days=2)).isoformat()
+    farther = (now + timedelta(days=3)).isoformat()
+    older = (now - timedelta(days=3)).isoformat()
+    latest = (now - timedelta(hours=1)).isoformat()
     history = [
         {
             "session_id": "s-fut",
             "role": "user",
-            "content": "2030 导入",
-            "timestamp": "2030-01-01T00:00:00",
+            "content": "未来导入",
+            "timestamp": future,
         },
         {
             "session_id": "s-fut",
             "role": "user",
             "content": "真实消息",
-            "timestamp": "2026-11-20T10:00:00",
+            "timestamp": older,
         },
         {
             "session_id": "s-now",
             "role": "user",
             "content": "最新会话",
-            "timestamp": "2026-12-01T09:00:00",
+            "timestamp": latest,
         },
         {
             "session_id": "s-only-fut",
             "role": "user",
             "content": "只有未来消息",
-            "timestamp": "2030-01-02T00:00:00",
+            "timestamp": farther,
         },
     ]
     sessions = _group_sessions(history, 1_000_000)
     by_id = {item["session_id"]: item for item in sessions}
-    assert by_id["s-fut"]["updated_at"].startswith("2026-11-20"), by_id
+    assert by_id["s-fut"]["updated_at"].startswith(older[:16]), by_id
     assert by_id["s-only-fut"]["updated_at"] == "", "只有未来消息时无最近更新"
     assert sessions[0]["session_id"] == "s-now", "真实最新会话排第一"
     assert sessions[-1]["session_id"] == "s-only-fut", "无最近更新排最后"
