@@ -293,9 +293,16 @@ _SESSION_VERSION_TTL_SEC = 86400
 _SESSION_VERSION_FAILURE_COOLDOWN_SEC = 60.0
 _session_version_failed_until = 0.0
 
-# INCR 与 EXPIRE 同一脚本：两条命令之间断开会留下无 TTL 的永久版本键
+# INCR 与 EXPIRE 同一脚本：两条命令之间断开会留下无 TTL 的永久版本键。
+# 新键（或 24h 后过期重建）不能恒从 "1" 起：旧缓存里的版本可能是
+# "1"/"2"，回绕后等值判断会把「已失效」误判为未变。INCR 得 1 时改写成
+# 当前毫秒种子（真实时间必然大于任何旧版本），后续 bump 继续在其上
+# INCR，仍单调
 _SESSION_VERSION_BUMP_LUA = """
-redis.call('INCR', KEYS[1])
+local v = redis.call('INCR', KEYS[1])
+if v == 1 then
+  redis.call('SET', KEYS[1], ARGV[2])
+end
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
 return 1
 """
@@ -333,8 +340,20 @@ def reset_session_version_failure() -> None:
     _session_version_failed_until = 0.0
 
 
-def read_session_cache_version(user_id: str) -> str | None:
+def _session_version_key(user_id: str, session_id: str | None = None) -> str:
+    key = f"{_SESSION_VERSION_KEY_PREFIX}:{user_id}"
+    if session_id:
+        key = f"{key}:{session_id}"
+    return key
+
+
+def read_session_cache_version(
+    user_id: str, *, session_id: str | None = None
+) -> str | None:
     """读取跨进程会话缓存版本；未配置 Redis / 读取失败返回 None。
+
+    不给 ``session_id`` 时为用户级版本（跨会话长期总结 / 会话聚合缓存）；
+    给定时为会话级版本（当前会话的滚动摘要），其它会话的删除不影响它。
 
     键不存在按 "0" 处理（与首次导入前一致）；读取失败退回进程内指纹
     语义，不能把故障当成「版本变了」让每次请求都全量重算。
@@ -343,7 +362,7 @@ def read_session_cache_version(user_id: str) -> str | None:
         client = session_version_client()
         if client is None:
             return None
-        raw = client.get(f"{_SESSION_VERSION_KEY_PREFIX}:{user_id}")
+        raw = client.get(_session_version_key(user_id, session_id))
     except Exception as exc:  # noqa: BLE001 - Redis 故障退回本地指纹
         note_session_version_failure(exc)
         return None
@@ -356,29 +375,45 @@ def read_session_cache_version(user_id: str) -> str | None:
 
 
 def bump_session_cache_version(
-    user_id: str, *, force: bool = False
+    user_id: str, *, session_id: str | None = None, force: bool = False
 ) -> bool:
     """推进跨进程会话缓存版本（导入 / 迟到回滚结束后调用）。
 
-    ``force=True`` 跳过失败冷却真实尝试一次；失败返回 False，不影响
-    调用方的主流程（缓存最多停留到 TTL 过期）。
+    不给 ``session_id`` 时推进用户级版本（长总结 / 聚合缓存）；给定时
+    只推进该会话的滚动摘要版本。
+
+    ``force=True`` 跳过失败冷却真实尝试一次（删除 / 导入等关键路径，
+    尤其版本键已在故障冷却期内）；失败返回 False，不影响调用方的主
+    流程（缓存最多停留到 TTL 过期）；关键路径失败至少留一条 warning。
     """
     try:
         client = (
-            get_shared_redis_client()
+            get_shared_redis_client(force=True)
             if force
             else session_version_client()
         )
         if client is None:
+            if force:
+                logger.warning(
+                    "推进会话缓存版本失败：Redis 不可用（%s）",
+                    _session_version_key(user_id, session_id),
+                )
             return False
         client.eval(
             _SESSION_VERSION_BUMP_LUA,
             1,
-            f"{_SESSION_VERSION_KEY_PREFIX}:{user_id}",
+            _session_version_key(user_id, session_id),
             str(_SESSION_VERSION_TTL_SEC),
+            str(int(time.time() * 1000)),
         )
     except Exception as exc:  # noqa: BLE001 - 版本推进失败不阻断导入
         note_session_version_failure(exc)
+        if force:
+            logger.warning(
+                "推进会话缓存版本失败（%s）: %s",
+                _session_version_key(user_id, session_id),
+                _safe_log_text(redact_secret(exc)),
+            )
         return False
     note_session_version_success()
     return True

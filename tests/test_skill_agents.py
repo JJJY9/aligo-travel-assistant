@@ -189,6 +189,90 @@ def test_memory_query_includes_current_dialogue():
     print("✓ memory-query 带上当前会话对话")
 
 
+def test_memory_query_pg_fallback_reports_unavailable():
+    """PostgreSQL 配置但回退 JSON 时，记忆查询不能把空回退库答成「没去过」。"""
+    agent_class = _load_skill("memory-query", "MemoryQueryAgent")
+
+    class _LongTerm:
+        pg_fallback = True
+
+        def get_trip_history(self, limit=None):
+            return []
+
+        def get_preference(self):
+            return {}
+
+    class _Memory:
+        long_term = _LongTerm()
+
+        async def get_long_term_summary_async(self, max_messages=30):
+            return ""
+
+    class _SkillLoader:
+        def get_skill_content(self, name):
+            return ""
+
+    model = _FakeModel()
+    agent = agent_class(
+        name="MemoryQueryAgent", model=model, memory_manager=_Memory()
+    )
+    agent.skill_loader = _SkillLoader()
+    payload = json.dumps(
+        {"context": {"rewritten_query": "我去过哪", "recent_dialogue": []}}
+    )
+    result = asyncio.run(
+        agent.reply(Msg(name="orchestrator", content=payload, role="user"))
+    )
+    data = json.loads(result.content)
+    assert data["status"] == "error"
+    assert "记忆暂时不可用" in data["message"]
+    assert model.prompts == [], "存储不可用时不应继续调用模型"
+    print("✓ memory-query 把 PG 回退库判为暂时不可用")
+
+
+def test_memory_query_recent_summary_unavailable_is_marked():
+    """最近摘要失败要与「暂无摘要」区分，不能答成确定的空。"""
+    agent_class = _load_skill("memory-query", "MemoryQueryAgent")
+
+    class _LongTerm:
+        def get_trip_history(self, limit=None):
+            return []
+
+        def get_preference(self):
+            return {}
+
+    class _Memory:
+        long_term = _LongTerm()
+        last_recent_summary_unavailable = True
+
+        async def get_long_term_summary_async(self, max_messages=30):
+            return ""
+
+        async def get_recent_summary_async(self, max_turns=10):
+            return ""
+
+    class _SkillLoader:
+        def get_skill_content(self, name):
+            return ""
+
+    model = _FakeModel()
+    agent = agent_class(
+        name="MemoryQueryAgent", model=model, memory_manager=_Memory()
+    )
+    agent.skill_loader = _SkillLoader()
+    payload = json.dumps(
+        {"context": {"rewritten_query": "我的预算是多少", "recent_dialogue": []}}
+    )
+    result = asyncio.run(
+        agent.reply(Msg(name="orchestrator", content=payload, role="user"))
+    )
+    prompt = str(model.prompts[0])
+    assert "当前会话摘要暂时不可用" in prompt
+    data = json.loads(result.content)
+    assert data["memory_sources"].get("recent_summary_unavailable") is True
+    print("✓ memory-query 区分最近摘要不可用与暂无摘要")
+
+
 def test_memory_query_neutralizes_injected_delimiters():
     """最近对话 / 摘要里的第三方内容不能伪造数据块边界注入指令。"""
     agent_class = _load_skill("memory-query", "MemoryQueryAgent")

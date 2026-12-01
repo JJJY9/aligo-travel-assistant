@@ -4719,7 +4719,11 @@ def test_delete_session_and_last_turn_invalidate_summary_caches(monkeypatch):
     monkeypatch.setattr(
         MemoryManager,
         "invalidate_all_summary_caches",
-        classmethod(lambda cls, user_id=None: called.append("summary")),
+        classmethod(
+            lambda cls, user_id=None, session_id=None, **kwargs: called.append(
+                "summary"
+            )
+        ),
     )
     client = _client()
     user_id = _unique_user("web_test_summary_invalidate")
@@ -4914,6 +4918,43 @@ def test_import_accepts_escaped_body_over_backup_limit(monkeypatch):
     finally:
         _cleanup(user)
     print("✓ 转义放大的请求体不再被字节上限误拒")
+
+
+def test_import_dry_run_does_not_bump_shared_cache_version(monkeypatch):
+    """dry_run 预览只读：不推进共享版本、不清会话 / 用量缓存。"""
+    from webapp import server as server_module
+
+    bumps: list[tuple[str, bool]] = []
+    invalidated: list[str] = []
+
+    def _bump(user_id, *, session_id=None, force=False):
+        bumps.append((user_id, force))
+        return True
+
+    monkeypatch.setattr(server_module, "bump_session_cache_version", _bump)
+    monkeypatch.setattr(
+        server_module,
+        "_invalidate_sessions_base_cache",
+        lambda user_id: invalidated.append("sessions"),
+    )
+    monkeypatch.setattr(
+        server_module,
+        "_invalidate_usage_summary_cache",
+        lambda user_id: invalidated.append("usage"),
+    )
+    client = _client()
+    user = _unique_user("web_test_import_dryrun_no_bump")
+    try:
+        response = client.post(
+            "/api/import",
+            params={"user_id": user, "dry_run": True},
+            json={"backup": {"preferences": {"home_location": "北京"}}},
+        )
+        assert response.status_code == 200, response.text[:300]
+    finally:
+        _cleanup(user)
+    assert bumps == [], "dry_run 预览不能推进共享版本"
+    assert invalidated == [], "dry_run 预览不能清会话 / 用量缓存"
 
 
 def test_import_rejects_backup_over_export_size(monkeypatch):
@@ -13086,11 +13127,14 @@ def test_delete_session_bumps_shared_cache_version(monkeypatch):
     from context.storage import create_long_term_memory
     from webapp import server as server_module
 
-    versions: list[str] = []
+    versions: list[tuple[str, str | None, bool]] = []
+
+    def _bump(user_id, *, session_id=None, force=False):
+        versions.append((user_id, session_id, force))
+        return True
+
     monkeypatch.setattr(
-        server_module,
-        "bump_session_cache_version",
-        lambda user_id: versions.append(user_id) or True,
+        server_module, "bump_session_cache_version", _bump
     )
     client = _client()
     user_id = _unique_user("web_test_sessver_delete")
@@ -13106,7 +13150,10 @@ def test_delete_session_bumps_shared_cache_version(monkeypatch):
             "/api/sessions/s-ver", params={"user_id": user_id}
         )
         assert deleted.status_code == 200, deleted.text
-        assert versions == [user_id], "整会话删除必须推进共享会话版本"
+        assert versions == [
+            (user_id, None, True),
+            (user_id, "s-ver", True),
+        ], "整会话删除必须推进用户级（长期总结）与会话级（滚动摘要）版本，且 force 跳过冷却"
 
         versions.clear()
         missing = client.delete(
@@ -21958,11 +22005,15 @@ def test_summary_cache_invalidation_scoped_to_user(monkeypatch):
     """删除会话只失效本用户的摘要缓存，不清掉其它用户的计算结果。"""
     from context.memory_manager import MemoryManager
 
-    seen: list[str | None] = []
+    seen: list[tuple[str | None, str | None]] = []
     monkeypatch.setattr(
         MemoryManager,
         "invalidate_all_summary_caches",
-        classmethod(lambda cls, user_id=None: seen.append(user_id)),
+        classmethod(
+            lambda cls, user_id=None, session_id=None, **kwargs: seen.append(
+                (user_id, session_id)
+            )
+        ),
     )
     client = _client()
     user_id = _unique_user("web_test_summary_scope")
@@ -21971,7 +22022,7 @@ def test_summary_cache_invalidation_scoped_to_user(monkeypatch):
         assert response.status_code == 200, response.text
     finally:
         _cleanup(user_id)
-    assert seen == [user_id], seen
+    assert seen == [(user_id, "s-missing")], seen
     print("✓ 摘要缓存失效按用户收敛")
 
 

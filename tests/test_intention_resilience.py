@@ -529,6 +529,25 @@ def test_system_memory_entry_kept_in_prompt():
     print("✓ system 记忆注入 prompt")
 
 
+def test_multiple_system_memory_entries_all_kept():
+    """多个 system 条目都要保留：后写的短期 / 外部 system 不能覆盖长期记忆。"""
+    model = _CaptureModel()
+    agent = IntentionAgent(name="IntentionAgent", model=model)
+    history = [
+        Msg(name="system", content="长期记忆：用户常住北京", role="system"),
+        Msg(name="user", content="帮我规划", role="user"),
+        Msg(name="assistant", content="好的", role="assistant"),
+        Msg(name="system", content="外部系统条目：预算上限 1000", role="system"),
+        Msg(name="user", content="顺便查下天气", role="user"),
+    ]
+    asyncio.run(agent.reply(history))
+    prompt = str(model.prompts[0])
+    assert "用户常住北京" in prompt, "先写入的长期记忆不能被后续 system 条目覆盖"
+    assert "外部系统条目" in prompt
+    assert prompt.count("[系统记忆]") == 2
+    print("✓ 多个 system 记忆条目全部保留")
+
+
 def test_intention_prompt_neutralizes_injected_structure():
     """用户原文 / 历史 / 系统记忆里的段落标记与分隔符先中和再注入。"""
     model = _CaptureModel()
@@ -1198,6 +1217,7 @@ if __name__ == "__main__":
     test_non_list_schedule_falls_back_to_default()
     test_message_text_and_none_input_edges()
     test_system_memory_entry_kept_in_prompt()
+    test_multiple_system_memory_entries_all_kept()
     test_intention_prompt_neutralizes_injected_structure()
     test_long_history_content_is_truncated_in_prompt()
     test_missing_agent_schedule_falls_back()
