@@ -2043,6 +2043,18 @@ return 0
 _DaemonImportExecutor = DaemonThreadPoolExecutor
 
 
+def _session_has_pending_writes(session: Any) -> bool:
+    """会话是否有仍在后台的落库 / 延迟提交（测试替身无该属性时视为否）。
+
+    与 close_all 同一口径：``drain_pending_persist`` 超时后占用计数已归零、
+    但 ``_pending_persist`` / ``_pending_memory_commit`` 线程仍可能在默认
+    线程池里排队或执行。此时 close 会让迟到写入在已关闭连接上失败（整轮
+    问答丢失），PG 侧 close 还可能等实例锁冻结请求线程。
+    """
+    pending = getattr(session, "has_pending_writes", None)
+    return bool(pending()) if callable(pending) else False
+
+
 class AligoWebApp:
     """应用状态：共享模型 / 熔断器 / 会话表。"""
 
@@ -2358,6 +2370,10 @@ class AligoWebApp:
                             not item.in_use()
                             or item.long_in_use(self.session_turn_leak_sec)
                         )
+                        # drain 超时后仍在后台落库的会话不能选中关闭：写入
+                        # 线程随后会在已关闭连接上失败，整轮持久化丢失。
+                        # 会话留在缓存里，写完后的后续请求按原路径回收。
+                        and not _session_has_pending_writes(item)
                     ),
                     None,
                 )
@@ -2522,8 +2538,11 @@ class AligoWebApp:
             # 负责把并发下的上界收回到 max_sessions
             with self._sessions_lock:
                 can_admit = len(self.sessions) < self.max_sessions or any(
-                    (not item.in_use())
-                    or item.long_in_use(self.session_turn_leak_sec)
+                    (
+                        (not item.in_use())
+                        or item.long_in_use(self.session_turn_leak_sec)
+                    )
+                    and not _session_has_pending_writes(item)
                     for item in self.sessions.values()
                 )
             if not can_admit:
@@ -2569,8 +2588,11 @@ class AligoWebApp:
                         # 进程级 JSON 回退（读写分叉）。没有可淘汰的空闲会话
                         # 时拒绝本次新建（可重试的 503），连接数量因此有界。
                         evictable = any(
-                            (not item.in_use())
-                            or item.long_in_use(self.session_turn_leak_sec)
+                            (
+                                (not item.in_use())
+                                or item.long_in_use(self.session_turn_leak_sec)
+                            )
+                            and not _session_has_pending_writes(item)
                             for item in self.sessions.values()
                         )
                         if len(self.sessions) >= self.max_sessions and not evictable:
@@ -3115,8 +3137,7 @@ class AligoWebApp:
             # drain 超时后占用计数已归零，但写入线程仍在后台继续：此时
             # close 会让迟到写入在已关闭连接上重连，且 PG close 会等
             # 实例锁（写线程持锁期间最长 30 秒）冻结停机
-            pending = getattr(session, "has_pending_writes", None)
-            if callable(pending) and pending():
+            if _session_has_pending_writes(session):
                 continue
             session.close()
 
@@ -4673,6 +4694,24 @@ def _ambiguous_trip_id(trips: list[dict[str, Any]], trip_id: str) -> bool:
     return sum(1 for trip in trips if str(trip.get("trip_id")) == trip_id) > 1
 
 
+def _oversized_storage_size(user_id: str) -> int | None:
+    """JSON 后端存储文件超过导入上限时返回字节数；PG 后端 / 无法 stat 返回 None。
+
+    调用前 user_id 已经过路由正则校验，拼出的路径不会越出数据目录。
+    """
+    from config import STORAGE_CONFIG
+    from utils.user_import import MAX_BACKUP_BYTES
+
+    if STORAGE_CONFIG.get("postgres_dsn"):
+        return None
+    path = memory_dir() / f"{user_id}.json"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    return size if size > MAX_BACKUP_BYTES else None
+
+
 def _reject_oversized_json_export(user_id: str) -> None:
     """账号存储文件已超导入上限时，导出在读取前直接 413。
 
@@ -4681,20 +4720,12 @@ def _reject_oversized_json_export(user_id: str) -> None:
     内存容器可被 OOM）。新版写入用紧凑 JSON（小于导出用的 indent=2），
     该预检对逼近上限的账号只覆盖「存储本身已超限」的一半情形，另一半由
     导出路径按真实导出字节的硬上限兜底（结论相同，只是拒绝得更晚）。
-    PostgreSQL 后端没有等价的廉价体积探针，仍走完整导出后自检。调用前
-    user_id 已经过路由正则校验，拼出的路径不会越出数据目录。
+    PostgreSQL 后端没有等价的廉价体积探针，仍走完整导出后自检。
     """
-    from config import STORAGE_CONFIG
     from utils.user_import import MAX_BACKUP_BYTES
 
-    if STORAGE_CONFIG.get("postgres_dsn"):
-        return
-    path = memory_dir() / f"{user_id}.json"
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return
-    if size <= MAX_BACKUP_BYTES:
+    size = _oversized_storage_size(user_id)
+    if size is None:
         return
     raise HTTPException(
         status_code=413,
@@ -4706,12 +4737,101 @@ def _reject_oversized_json_export(user_id: str) -> None:
     )
 
 
-def _load_user_data(user_id: str, strict: bool = False) -> dict[str, Any]:
+# 会话导出按「消息正文 UTF-8 字节 + 每消息固定开销」做下界估算：键名 /
+# 缩进 / role / timestamp 等固定部分按保守常量计入，只用于在 sanitize 深
+# 拷贝与整份渲染字符串之前拒绝明显超限的账号（200k 条消息可渲染出数百 MB）。
+_SESSION_EXPORT_MESSAGE_OVERHEAD = 128
+
+
+def _session_export_too_large_detail(size: int) -> str:
+    from utils.user_import import MAX_BACKUP_BYTES
+
+    return (
+        f"会话导出约 {size / (1024 * 1024):.1f} MB，超过 "
+        f"{MAX_BACKUP_BYTES // (1024 * 1024)} MB 上限；会话导出需要整份"
+        "驻留内存，请删除部分旧会话、改用单会话导出，或使用「导出全部数据」"
+        "JSON 备份"
+    )
+
+
+def _session_export_size_problem(
+    messages: list[dict[str, Any]], titles: dict[str, Any] | None = None
+) -> str | None:
+    """会话导出的正文下界估算；超过 50MB 上限时返回 413 文案。
+
+    下界只依赖正文与固定开销，不做整份序列化（避免预检本身就复制大对象），
+    也不对孤立代理项报错（``backslashreplace`` 与 sanitize 的清洗方向一致）。
+    略超上限的边界账号可能漏报，由渲染后的字节复核兜底；估算前提是正文
+    字节与渲染字节同量级（转义膨胀由渲染后复核覆盖）。
+    """
+    from utils.user_import import MAX_BACKUP_BYTES
+
+    total = 0
+    for message in messages:
+        content = message.get("content", "") if isinstance(message, dict) else message
+        total += len(str(content).encode("utf-8", "backslashreplace"))
+        total += _SESSION_EXPORT_MESSAGE_OVERHEAD
+    if titles:
+        total += len(str(titles).encode("utf-8", "backslashreplace"))
+    if total <= MAX_BACKUP_BYTES:
+        return None
+    return _session_export_too_large_detail(total)
+
+
+def _reject_oversized_rendered_export(text: str) -> None:
+    """渲染结果（Markdown/HTML）超过 50MB 时 413。
+
+    正文下界估算漏报边界账号、或转义膨胀（HTML 实体）把结果推过上限时，
+    这里按真实渲染字节兜底；调用点在返回前，渲染峰值已物化但不会成为
+    可无限放大的响应体。
+    """
+    from utils.user_import import MAX_BACKUP_BYTES
+
+    size = len(text.encode("utf-8", "backslashreplace"))
+    if size > MAX_BACKUP_BYTES:
+        raise HTTPException(
+            status_code=413, detail=_session_export_too_large_detail(size)
+        )
+
+
+def _load_user_data(
+    user_id: str, strict: bool = False, *, oversized_export_guard: bool = False
+) -> dict[str, Any]:
     """读取导出数据；``strict=True`` 用于备份导出——PG 故障期不能把回退
-    JSON（空或陈旧）当成功备份写出（恢复时才发现没有数据）。"""
+    JSON（空或陈旧）当成功备份写出（恢复时才发现没有数据）。
+
+    ``oversized_export_guard=True``（仅 JSON 备份导出）在物化快照前先取
+    PG 后端的导出字节下界：已超 50MB 的账号直接 413，不再付全量快照 +
+    清洗深拷贝 + indent=2 序列化的内存与 CPU。探针失败只记 debug 并回退
+    现有全量路径（PG 瞬时故障语义不变）。
+    """
     try:
         store = _open_long_term(user_id, strict=strict)
         try:
+            if oversized_export_guard:
+                probe = getattr(store, "export_size_lower_bound", None)
+                if callable(probe):
+                    try:
+                        size = probe()
+                    except Exception as exc:  # noqa: BLE001 - 回退全量路径
+                        logger.debug(
+                            "导出体积探针失败（%s）：%s",
+                            user_id,
+                            _safe_log_text(redact_paths(exc))[:MAX_LOG_TEXT],
+                        )
+                    else:
+                        from utils.user_import import MAX_BACKUP_BYTES
+
+                        if size is not None and size > MAX_BACKUP_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=(
+                                    f"账号聊天内容约 "
+                                    f"{size / (1024 * 1024):.1f} MB，已超过"
+                                    f" {MAX_BACKUP_BYTES // (1024 * 1024)} MB"
+                                    " 导出上限；请先删除部分旧会话后重试"
+                                ),
+                            )
             snapshot = getattr(store, "export_snapshot", None)
             if callable(snapshot):
                 # 一致快照：统计与列表来自同一版本（并发写入时不会出现
@@ -7639,6 +7759,14 @@ def create_app(model: Any = None) -> FastAPI:
         """
         rate_headers = _enforce_read_rate_limit(state, request)
         entry_epoch = _export_start_epoch(request, user_id)
+        # 存储文件本身已超导入上限（JSON 后端）：整份读取 + 渲染只会放大
+        # 内存，与 /api/export 的读取前 413 同口径（PG 后端返回 None）。
+        oversized = _oversized_storage_size(user_id)
+        if oversized is not None:
+            raise HTTPException(
+                status_code=413,
+                detail=_session_export_too_large_detail(oversized),
+            )
         # strict：PG 故障期不能把回退 JSON 当「没有可导出的会话」/空备份
         store = _open_long_term(user_id, strict=True)
         try:
@@ -7660,6 +7788,8 @@ def create_app(model: Any = None) -> FastAPI:
             _close_long_term(store)
         # 读完再确认：读取期间才开始（或已结束）的恢复同样让本次导出作废
         _reject_export_during_restore(request, user_id, entry_epoch)
+        if problem := _session_export_size_problem(messages, titles):
+            raise HTTPException(status_code=413, detail=problem)
         from utils.json_safe import sanitize_json
 
         messages = sanitize_json(messages)
@@ -7703,6 +7833,7 @@ def create_app(model: Any = None) -> FastAPI:
                 # 只有旧版无 session_id 的消息时渲染结果是空台账：备份脚本
                 # 会把 200 空文件当作导出成功（CLI 已按渲染条数返回失败）
                 raise HTTPException(status_code=404, detail="没有可导出的会话")
+            _reject_oversized_rendered_export(html)
             filename = f"aligo_sessions_{safe_user}.html"
             logger.info("Exported %s sessions (html) for %s", count, user_id)
             return Response(
@@ -7723,6 +7854,7 @@ def create_app(model: Any = None) -> FastAPI:
         )
         if not count:
             raise HTTPException(status_code=404, detail="没有可导出的会话")
+        _reject_oversized_rendered_export(markdown)
         filename = f"aligo_sessions_{safe_user}.md"
         logger.info("Exported %s sessions for %s", count, user_id)
         return Response(
@@ -7941,6 +8073,13 @@ def create_app(model: Any = None) -> FastAPI:
         """
         rate_headers = _enforce_read_rate_limit(state, request)
         entry_epoch = _export_start_epoch(request, user_id)
+        # 与合集导出一致：存储本身已超上限时读取前拒绝（PG 后端返回 None）
+        oversized = _oversized_storage_size(user_id)
+        if oversized is not None:
+            raise HTTPException(
+                status_code=413,
+                detail=_session_export_too_large_detail(oversized),
+            )
         # strict：同合集导出，PG 故障期不能误报「会话不存在」
         store = _open_long_term(user_id, strict=True)
         try:
@@ -7956,6 +8095,8 @@ def create_app(model: Any = None) -> FastAPI:
             _close_long_term(store)
         # 读完再确认：读取期间才开始（或已结束）的恢复同样让本次导出作废
         _reject_export_during_restore(request, user_id, entry_epoch)
+        if problem := _session_export_size_problem(messages):
+            raise HTTPException(status_code=413, detail=problem)
         from utils.json_safe import sanitize_json
 
         messages = sanitize_json(messages)
@@ -7974,8 +8115,12 @@ def create_app(model: Any = None) -> FastAPI:
         if format == "html":
             # 标题传原文：render_session_html 在出口统一转义（预转义会变成
             # 字面量 &lt;b&gt;，与 CLI session-export --html 同一口径）
+            rendered_html = render_session_html(
+                user_id, session_id, raw_title, messages
+            )
+            _reject_oversized_rendered_export(rendered_html)
             return Response(
-                content=render_session_html(user_id, session_id, raw_title, messages),
+                content=rendered_html,
                 media_type="text/html; charset=utf-8",
                 headers={
                     "Content-Disposition": (
@@ -8008,9 +8153,11 @@ def create_app(model: Any = None) -> FastAPI:
                 [f"## {role}", "", sanitize_body(content.strip()), ""]
             )
 
+        rendered_md = "\n".join(lines)
+        _reject_oversized_rendered_export(rendered_md)
         filename = f"aligo_{safe_user}_{filename_base}.md"
         return Response(
-            content="\n".join(lines),
+            content=rendered_md,
             media_type="text/markdown; charset=utf-8",
             headers={
                 "Content-Disposition": f'attachment; filename="{filename}"',
@@ -10109,7 +10256,9 @@ def create_app(model: Any = None) -> FastAPI:
         entry_epoch = _export_start_epoch(request, user_id)
         if format == "json":
             _reject_oversized_json_export(user_id)
-        data = _load_user_data(user_id, strict=True)
+        data = _load_user_data(
+            user_id, strict=True, oversized_export_guard=(format == "json")
+        )
         # 读完再确认：读取期间才开始（或已结束）的恢复同样让本次导出作废
         _reject_export_during_restore(request, user_id, entry_epoch)
         safe_user = _safe_filename(user_id)

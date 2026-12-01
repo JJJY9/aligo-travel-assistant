@@ -2156,6 +2156,35 @@ def test_delete_all_marker_ownership(monkeypatch):
     print("✓ delete_all 隔离标记归属")
 
 
+def test_pg_export_size_lower_bound():
+    """导出体积下界只统计 sanitize 恒等的正文，空行按未知（None）。
+
+    下界用于 /api/export 在物化快照前拒绝已超限账号：SQL 必须只累计
+    user 角色或非 { / [ 开头的助手正文（其余行 sanitize 可能重写）。
+    """
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-size"
+    captured: dict = {}
+
+    def fake(sql, params=None):
+        captured["sql"] = " ".join(str(sql).split())
+        captured["params"] = params
+        return (123456,)
+
+    memory._fetchone = fake
+    assert memory.export_size_lower_bound() == 123456
+    sql = captured["sql"]
+    assert "octet_length(content)" in sql
+    assert "role = 'user'" in sql
+    assert "left(ltrim(content), 1) NOT IN" in sql
+
+    memory._fetchone = lambda sql, params=None: None
+    assert memory.export_size_lower_bound() is None
+    print("✓ PG 导出体积下界查询")
+
+
 def test_pg_trip_number_watermark_reads_counter():
     """水位读取：无计数器行 = 0（已知起点）、有行取 last_number、
     查询异常按未知（None）。"""
@@ -7598,6 +7627,53 @@ def test_pg_schema_tolerates_concurrent_create_race():
     assert calls["index"] == 1
     assert calls["unlock"] == 1
     print("✓ 并发建表竞争被容忍并补齐")
+
+
+def test_pg_constructor_closes_connection_when_schema_fails(monkeypatch):
+    """构造失败（DDL 权限不足等）必须显式关闭已建连接，不依赖 GC。"""
+    import psycopg
+
+    from context import postgres_long_term_memory as pg_module
+
+    dsn = "postgresql://ctor-fail/test"
+    pg_module._SCHEMA_READY.discard(dsn)
+    pg_module._SCHEMA_SKIP_UNTIL.pop(dsn, None)
+    closed: list[bool] = []
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "CREATE TABLE" in str(sql):
+                raise psycopg.errors.InsufficientPrivilege("no ddl")
+            if "pg_advisory_lock" in str(sql) and "unlock" not in str(sql):
+                return None
+
+        def fetchone(self):
+            return None
+
+    class _Conn:
+        autocommit = True
+
+        def cursor(self):
+            return _Cursor()
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _Conn())
+    try:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            pg_module.PostgresLongTermMemory("u-ctor-fail", dsn)
+    finally:
+        pg_module._SCHEMA_READY.discard(dsn)
+        pg_module._SCHEMA_SKIP_UNTIL.pop(dsn, None)
+    assert closed == [True], "构造失败必须关闭已建连接"
+    print("✓ PG 构造失败显式关闭连接")
 
 
 def test_pg_schema_lock_timeout_does_not_fail_backend():

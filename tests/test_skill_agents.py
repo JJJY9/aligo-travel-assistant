@@ -100,6 +100,46 @@ def test_weather_query_delegates_to_shared_util():
     print("✓ 天气查询委托给 utils.weather.fetch_weather")
 
 
+def test_weather_executor_queue_budget_returns_busy(monkeypatch):
+    """专用池饱和时技能天气按排队预算快速返回繁忙（不再等到 300s 超时）。"""
+    import contextlib
+
+    module = _load_skill_module("query-info")
+    agent = module.InformationQueryAgent(model=_FakeModel())
+    release = threading.Event()
+    started = [threading.Event() for _ in range(4)]
+    futures = []
+    for index in range(4):
+        def _block(ev=started[index]):
+            ev.set()
+            release.wait(10.0)
+
+        futures.append(module._WEATHER_EXECUTOR.submit(_block))
+    try:
+        assert all(ev.wait(5.0) for ev in started), "4 个 worker 应全部进入阻塞"
+        calls = []
+        from utils import weather
+
+        monkeypatch.setattr(
+            weather,
+            "fetch_weather",
+            lambda city, timeout=8.0: calls.append(city) or {},
+        )
+        monkeypatch.setattr(
+            module, "_WEATHER_EXECUTOR_QUEUE_TIMEOUT_SEC", 0.05
+        )
+        result = asyncio.run(agent._weather_query("杭州天气"))
+    finally:
+        release.set()
+        for future in futures:
+            with contextlib.suppress(Exception):
+                future.result(timeout=5.0)
+    assert result["query_success"] is False
+    assert "繁忙" in result["results"]["message"]
+    assert calls == [], "排队超时应取消任务，不调用上游"
+    print("✓ 天气执行器排队预算")
+
+
 def test_search_summary_prompt_treats_results_as_data():
     agent = _load_skill("query-info", "InformationQueryAgent")(model=_FakeModel())
     summary = asyncio.run(
@@ -2102,6 +2142,36 @@ def test_bm25_backoff_uses_write_time(monkeypatch):
     assert agent._get_bm25_index() is None
     assert calls["n"] == 1, "退避须以写实时时间生效（扫描耗时不计入过期）"
     print("✓ BM25 退避按写实时时间")
+
+
+def test_bm25_lock_wait_timeout_falls_back_without_backoff(monkeypatch):
+    """重建进行中等待超预算：本次退回纯向量，且不写失败退避。"""
+    from config import RAG_CONFIG
+
+    module = _load_skill_module("ask-question")
+    agent = object.__new__(module.RAGKnowledgeAgent)
+    agent.initialized = True
+    agent.top_k = 5
+    agent.collection_name = "kb"
+    agent.knowledge_base_path = Path(tempfile.mkdtemp())
+    agent._milvus_db_path = str(agent.knowledge_base_path / "milvus_lite.db")
+
+    def _boom(limit, should_abort=None):
+        raise AssertionError("锁等待超时路径不应重建索引")
+
+    agent._fetch_all_documents = _boom
+    module._BM25_CACHE.clear()
+    module._BM25_FAILED_AT.clear()
+    key = (str(agent.knowledge_base_path), agent.collection_name)
+    lock = module._bm25_key_lock(key)
+    assert lock.acquire(timeout=0)
+    try:
+        monkeypatch.setitem(RAG_CONFIG, "bm25_lock_wait_sec", 0.05)
+        assert agent._get_bm25_index() is None
+        assert key not in module._BM25_FAILED_AT, "锁超时不能写失败退避"
+    finally:
+        lock.release()
+    print("✓ BM25 键锁有界等待")
 
 
 def test_rerank_failure_log_is_redacted(monkeypatch, caplog):

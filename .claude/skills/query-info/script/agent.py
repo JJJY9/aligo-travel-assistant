@@ -72,6 +72,10 @@ _SEARCH_BACKEND_TIMEOUT_SEC = 20.0
 # 第 5 个会话排队耗尽预算会被误报成「后端超时」，还会把 auto 再排进
 # 同一个饱和队列
 _SEARCH_QUEUE_TIMEOUT_SEC = 5.0
+# 技能天气的排队上限：与 /api/weather 的 20s 排队预算同口径。4 个 worker
+# 都被慢上游占用时，新请求在无界队列里等到编排层 300s 超时；超时未开始
+# 即取消并返回可重试的「繁忙」，回退网搜（与端点 #1054 的处理一致）
+_WEATHER_EXECUTOR_QUEUE_TIMEOUT_SEC = 20.0
 # 第三方 SERP 的 title / 摘要没有长度上限（实测单条 body 可达 3.7k 字符），
 # 5 条直接拼进摘要 prompt 会稀释指令并抬高 token 成本；与 memory-query /
 # ask-question 同口径按字符预算截断（只截 prompt，不改 sources 原文）
@@ -436,7 +440,7 @@ class InformationQueryAgent(AgentBase):
         """
         import asyncio
 
-        from utils.weather import WeatherError, fetch_weather
+        from utils.weather import WeatherBusyError, WeatherError, fetch_weather
 
         city = self._extract_city_from_query(query)
         if not city:
@@ -449,8 +453,28 @@ class InformationQueryAgent(AgentBase):
         try:
             loop = asyncio.get_running_loop()
             # 专用线程池：上游慢时只影响信息查询本身，不占用默认执行器
-            # （记忆读写 / 落库 / 会话构造都在默认执行器上）
-            data = await loop.run_in_executor(_WEATHER_EXECUTOR, fetch_weather, city)
+            # （记忆读写 / 落库 / 会话构造都在默认执行器上）。排队与执行
+            # 分两段：池饱和时排队超时按「繁忙」快速失败，已开始的任务
+            # 按 fetch_weather 自带内部截止继续等
+            started = threading.Event()
+
+            def _fetch() -> dict[str, Any]:
+                started.set()
+                return fetch_weather(city)
+
+            future = loop.run_in_executor(_WEATHER_EXECUTOR, _fetch)
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.shield(future),
+                    timeout=_WEATHER_EXECUTOR_QUEUE_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                if not started.is_set():
+                    future.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await future
+                    raise WeatherBusyError("天气服务繁忙，请稍后再试") from None
+                data = await future
         except WeatherError as e:
             logger.warning(
                 "Weather query failed: %s", _weather_error_log_text(e)

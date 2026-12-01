@@ -107,7 +107,14 @@ class MemoryManager:
     _preference_cache_instances: weakref.WeakSet[Any] = weakref.WeakSet()
     _preference_cache_instances_lock = threading.Lock()
 
-    def __init__(self, user_id: str, session_id: str, storage_path: str = "data/memory", llm_model=None):
+    def __init__(
+        self,
+        user_id: str,
+        session_id: str,
+        storage_path: str = "data/memory",
+        llm_model=None,
+        deleted_guard: Callable[[], bool] | None = None,
+    ):
         """
         初始化记忆管理器
 
@@ -116,10 +123,15 @@ class MemoryManager:
             session_id: 会话ID
             storage_path: 长期记忆存储路径
             llm_model: LLM模型实例（用于总结长期记忆）
+            deleted_guard: 可选的「本会话是否已删除」判定（Web 传进程内墓碑，
+                覆盖未配置 REDIS_URL 时共享墓碑恒为 False 的部署）
         """
         self.user_id = user_id
         self.session_id = session_id
         self.llm_model = llm_model
+        # 进程内墓碑补充（无 Redis 的单进程部署）：只返回真时否决写入，
+        # 异常按「不否决」回退共享墓碑检查
+        self._deleted_guard = deleted_guard
         # 暂存的用户消息（内容 → 时间戳）：persist_turn 复用同一时间戳
         self._staged_user_timestamps: list[tuple[str, str]] = []
         self._storage_path = storage_path
@@ -406,7 +418,19 @@ class MemoryManager:
 
         ``force=True`` 跳过 Redis 失败冷却、真实读取一次：检查点写入等
         低频关键路径不能被一次瞬时故障在冷却窗口内静默关闭保护。
+
+        构造时传入的 ``deleted_guard``（Web 的进程内墓碑）先于共享读：
+        未配置 REDIS_URL 的单进程部署里共享墓碑恒为 False，删除保护只存在
+        于进程内；检查点 / 延迟记忆提交在后台线程里也必须看到它。守卫抛
+        异常时回退共享检查（不因守卫故障否决或放行）。
         """
+        guard = getattr(self, "_deleted_guard", None)
+        if callable(guard):
+            try:
+                if guard():
+                    return True
+            except Exception:  # noqa: BLE001 - 守卫失败回退共享墓碑
+                pass
         return tombstones.is_session_deleted(
             self.user_id, self.session_id, force=force
         )

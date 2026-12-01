@@ -4294,8 +4294,8 @@ def test_export_rejects_snapshot_when_restore_starts_mid_read(monkeypatch):
     user_id = _unique_user("web_export_restore_race")
     real_load = server_module._load_user_data
 
-    def load_with_restore_start(uid, strict=False):
-        data = real_load(uid, strict=strict)
+    def load_with_restore_start(uid, strict=False, **kwargs):
+        data = real_load(uid, strict=strict, **kwargs)
         state.begin_user_import(uid)
         return data
 
@@ -4321,8 +4321,8 @@ def test_export_detects_restore_completed_during_read(monkeypatch):
     user_id = _unique_user("web_export_restore_epoch")
     real_load = server_module._load_user_data
 
-    def load_with_full_restore(uid, strict=False):
-        data = real_load(uid, strict=strict)
+    def load_with_full_restore(uid, strict=False, **kwargs):
+        data = real_load(uid, strict=strict, **kwargs)
         # 模拟一次完整恢复在读取期间发生：结束标记已清，但纪元已推进
         state.begin_user_import(uid)
         state.end_user_import(uid)
@@ -6302,6 +6302,147 @@ def test_export_all_sessions_api():
     finally:
         _cleanup(user_id)
         _cleanup(empty_user)
+
+
+def test_sessions_export_rejects_oversized_output(monkeypatch):
+    """会话导出按正文下界在渲染前 413：超限账号不再物化成数百 MB 响应。
+
+    模拟 200k 条消息账号：渲染字符串可达数百 MB，导出槽 2 并发会把进程
+    推到 OOM；与 /api/export 的 50MB 自检同口径拒绝并给出清理指引。
+    """
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    user_id = _unique_user("web_export_size")
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            store.add_chat_message("user", "x" * 4000, "s-a")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        # 存储文件本身也超限：先关掉文件预检，单独验证内容估算路径
+        monkeypatch.setattr(
+            server_module, "_oversized_storage_size", lambda uid: None
+        )
+        monkeypatch.setattr("utils.user_import.MAX_BACKUP_BYTES", 1024)
+        client = _client()
+        for fmt in ("md", "html"):
+            response = client.get(
+                "/api/sessions/export",
+                params={"user_id": user_id, "format": fmt},
+            )
+            assert response.status_code == 413, response.text
+            assert "上限" in response.json()["detail"]
+        single = client.get(
+            "/api/sessions/s-a/export", params={"user_id": user_id}
+        )
+        assert single.status_code == 413, single.text
+        assert "上限" in single.json()["detail"]
+    finally:
+        _cleanup(user_id)
+    print("✓ 会话导出超限在渲染前 413")
+
+
+def test_sessions_export_early_rejects_oversized_store(monkeypatch):
+    """存储文件本身已超导入上限：合集/单会话导出在读取前 413。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    user_id = _unique_user("web_export_store_size")
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            store.add_chat_message("user", "y" * 4000, "s-a")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        monkeypatch.setattr("utils.user_import.MAX_BACKUP_BYTES", 1024)
+        rendered = []
+        monkeypatch.setattr(
+            server_module,
+            "render_all_sessions_markdown",
+            lambda *a, **k: rendered.append(1) or ("", 0),
+        )
+        client = _client()
+        response = client.get(
+            "/api/sessions/export", params={"user_id": user_id}
+        )
+        assert response.status_code == 413, response.text
+        assert rendered == [], "超限存储不应进入渲染"
+        detail = response.json()["detail"]
+        assert "上限" in detail and "删除部分旧会话" in detail
+    finally:
+        _cleanup(user_id)
+    print("✓ 超限存储在会话导出读取前被拒绝")
+
+
+def test_export_rejects_pg_account_over_lower_bound(monkeypatch):
+    """PG 后端导出前用体积下界提前 413，不先物化全量快照。"""
+    from webapp import server as server_module
+
+    class _OversizedStore:
+        def export_size_lower_bound(self):
+            from utils.user_import import MAX_BACKUP_BYTES
+
+            return MAX_BACKUP_BYTES + 1
+
+        def export_snapshot(self):
+            raise AssertionError("超限账号不应先物化快照")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        server_module, "_open_long_term", lambda *a, **k: _OversizedStore()
+    )
+    response = _client().get(
+        "/api/export", params={"user_id": _unique_user("web_export_lb")}
+    )
+    assert response.status_code == 413, response.text
+    assert "导出上限" in response.json()["detail"]
+    print("✓ PG 导出体积下界命中时快照前 413")
+
+
+def test_export_probe_failure_falls_back_to_full_read(monkeypatch):
+    """体积探针失败只记日志、回退全量导出（PG 瞬时故障语义不变）。"""
+    from webapp import server as server_module
+
+    class _ProbeBoomStore:
+        def export_size_lower_bound(self):
+            raise RuntimeError("probe down")
+
+        def export_snapshot(self):
+            return {
+                "preferences": {},
+                "trip_history": [],
+                "chat_history": [],
+                "session_titles": {},
+                "pinned_sessions": [],
+                "archived_sessions": [],
+                "statistics": {
+                    "total_trips": 0,
+                    "total_messages": 0,
+                    "total_preferences": 0,
+                    "first_use": None,
+                    "last_use": None,
+                },
+            }
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        server_module, "_open_long_term", lambda *a, **k: _ProbeBoomStore()
+    )
+    response = _client().get(
+        "/api/export", params={"user_id": _unique_user("web_export_probe")}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["user_id"]
+    print("✓ 导出探针失败回退全量路径")
 
 
 def test_export_all_sessions_uses_single_snapshot(monkeypatch):
@@ -20495,6 +20636,34 @@ def test_session_detail_normalizes_elapsed():
     finally:
         _cleanup(user)
     print("✓ 会话详情 elapsed 与汇总同口径")
+
+
+def test_lru_eviction_skips_pending_writes():
+    """drain 超时后仍有后台落库的会话不能被 LRU 淘汰 close。
+
+    close 会让迟到写入在已关闭连接上失败（整轮持久化丢失）；在途写入
+    会话留到写完后的后续请求再回收；唯一候选都在途时按既有容量口径给
+    可重试 503，而不是绕过 max_sessions 上界。
+    """
+    from webapp.server import SessionCapacityError
+
+    app = create_app(model=_FakeModel())
+    state = app.state.aligo
+    state.max_sessions = 1
+    user = _unique_user("web_test_pending_lru")
+    try:
+        first = state.get_session(user, "s-a")
+        first.runtime.has_pending_writes = lambda: True
+        with pytest.raises(SessionCapacityError):
+            state.get_session(user, "s-b")
+        assert f"{user}\ns-a" in state.sessions, "在途写入会话暂不淘汰"
+        first.runtime.has_pending_writes = lambda: False
+        state.get_session(user, "s-b")
+        assert f"{user}\ns-a" not in state.sessions, "写完后的请求应回收"
+    finally:
+        state.close_all()
+        _cleanup(user)
+    print("✓ LRU 淘汰跳过在途写入，写完后再回收")
 
 
 def test_lru_eviction_carries_pending_usage():

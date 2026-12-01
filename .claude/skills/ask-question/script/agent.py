@@ -123,6 +123,31 @@ def _bm25_key_lock(key: tuple[str, str]) -> threading.Lock:
         return _BM25_KEY_LOCKS.setdefault(key, threading.Lock())
 
 
+@contextlib.contextmanager
+def _bm25_key_lock_guard(key: tuple[str, str]):
+    """有界等待的 BM25 键锁；超时让调用方退回纯向量。
+
+    无界等待会让并发检索线程全部堵在同一把键锁上，并占满进程共享的
+    asyncio 默认执行器（记忆读写 / 落库 / 会话构造都在同一个池），形成
+    进程级头阻塞。锁只保护缓存重建，等不到就放弃本次增强是既有「拿不到
+    读锁退回纯向量」语义的延伸，且不写失败退避（重建结束即可重试）。
+    """
+    try:
+        from config import RAG_CONFIG
+
+        wait = float(RAG_CONFIG.get("bm25_lock_wait_sec", 2.0) or 2.0)
+    except Exception:  # noqa: BLE001 - 配置异常按默认值
+        wait = 2.0
+    lock = _bm25_key_lock(key)
+    if not lock.acquire(timeout=max(0.05, min(10.0, wait))):
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock.release()
+
+
 # 首轮检索全被 min_score 过滤时，去掉疑问 / 客套词再检索一次：用户问题
 # 里的「请问 / 是多少 / 吗」会稀释向量相似度，但几乎不影响知识关键词
 _RETRIEVAL_NOISE_RE = re.compile(
@@ -822,7 +847,12 @@ class RAGKnowledgeAgent(AgentBase):
         if failed and failed[1] == epoch and (now - failed[0]) <= failed[2]:
             return None
 
-        with _bm25_key_lock(key):
+        with _bm25_key_lock_guard(key) as acquired:
+            if not acquired:
+                # 另一线程正在重建且等待预算耗尽：本次退回纯向量，
+                # 不写失败退避（重建结束后即可重试）
+                logger.info("BM25 索引重建进行中，本次混合检索退回纯向量")
+                return None
             now = time.monotonic()
             # 构建前捕获版本号：构建期间若发生写入 / 删除，索引按旧版本
             # 落缓存，下一次读取会因版本不一致而重建
