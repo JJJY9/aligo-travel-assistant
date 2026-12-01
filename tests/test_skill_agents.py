@@ -4935,6 +4935,84 @@ def test_plan_trip_domain_paren_example_label():
     print("✓ 行程规划：领域词括号示例不参与竞争")
 
 
+def test_plan_trip_skill_example_uses_sentinels():
+    """SKILL.md 的输出示例只能是哨兵占位值：不含真实年份日期 / 城市。"""
+    import re
+
+    from utils.skill_loader import SkillLoader
+
+    content = SkillLoader().get_skill_content("plan-trip") or ""
+    marker = content.index("【输出格式】(严格JSON)")
+    block = content[marker:]
+    assert not re.search(r"\d{4}-\d{2}-\d{2}", block), block
+    assert "2024-02-27" not in block
+    assert "北京" not in block and "故宫" not in block
+    payload = json.loads(block[block.index("{") : block.rindex("}") + 1])
+    assert payload["itinerary"]["daily_plans"][0]["date"] == "YYYY-MM-DD"
+    print("✓ plan-trip 技能示例使用哨兵占位值")
+
+
+def test_plan_trip_sentinel_example_echo_rejected():
+    """无标签回显哨兵示例（或部分回显日期）不被当成真实规划。"""
+    example = json.dumps(
+        {
+            "itinerary": {
+                "title": "目的地N日游",
+                "duration": "N天",
+                "route": "出发地 -> 目的地",
+                "daily_plans": [
+                    {
+                        "day": 1,
+                        "date": "YYYY-MM-DD",
+                        "city": "目的地",
+                        "activities": [
+                            {
+                                "time": "HH:MM-HH:MM",
+                                "location": "景点名称",
+                                "description": "景点描述...",
+                            }
+                        ],
+                    }
+                ],
+                "notes": ["注意事项..."],
+                "estimated_budget": "约N元",
+            },
+            "planning_complete": True,
+        },
+        ensure_ascii=False,
+    )
+    data = _plan_trip_reply(example)
+    assert data.get("error"), data
+    assert "YYYY-MM-DD" not in json.dumps(data, ensure_ascii=False)
+    # 部分回显：真实标题 + 哨兵日期，同样不能把哨兵日期交给用户
+    partial = json.dumps(
+        {
+            "itinerary": {
+                "title": "杭州出差",
+                "daily_plans": [{"day": 1, "date": "YYYY-MM-DD"}],
+            }
+        },
+        ensure_ascii=False,
+    )
+    partial_data = _plan_trip_reply(partial)
+    assert partial_data.get("error"), partial_data
+    assert "YYYY-MM-DD" not in json.dumps(partial_data, ensure_ascii=False)
+    # 哨兵回显之后的真实行程按位置正常胜出
+    real = json.dumps(
+        {
+            "itinerary": {
+                "title": "杭州出差",
+                "daily_plans": [{"day": 1, "date": "2026-12-05"}],
+            }
+        },
+        ensure_ascii=False,
+    )
+    data = _plan_trip_reply(example + "\n" + real)
+    assert data.get("error") is None, data
+    assert data["itinerary"]["title"] == "杭州出差", data
+    print("✓ plan-trip 哨兵示例回显被拒绝（真实终稿仍胜出）")
+
+
 def test_plan_trip_colon_limited_example_label():
     """「示例：北京行程」式冒号限定标签按示例处理：真实行程保留。"""
     real = '{"itinerary": {"title": "杭州出差", "daily_plans": [{"day": 1}]}}'

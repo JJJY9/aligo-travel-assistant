@@ -232,8 +232,12 @@ def parse_trips_csv(
         if not row or all(not str(item or "").strip() for item in row):
             continue
         destination = cell(row, "destination")
-        start_date = cell(row, "start_date", trim=True)
-        end_date = cell(row, "end_date", trim=True)
+        # 先按身份口径归一（未补零 / 全角 / 斜杠 / 中文 → 补零 ISO）：旧版
+        # 导出的 CSV 与第三方台账常带这些写法，严格校验会把整行拒绝，而
+        # 同一份数据经 JSON 备份恢复 / trips-dedupe 都被视为同一行程。
+        # 归一后仍非法的真实坏日期（2026-13-40 / 待定）继续被 _strict_date 拒绝
+        start_date = normalize_identity_date(cell(row, "start_date", trim=True))
+        end_date = normalize_identity_date(cell(row, "end_date", trim=True))
         origin = cell(row, "origin")
         purpose = cell(row, "purpose")
         if not destination.strip():

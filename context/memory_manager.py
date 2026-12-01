@@ -509,6 +509,10 @@ class MemoryManager:
                 "会话在落库前被删除，跳过本轮写入：%s", self.session_id
             )
             return False
+        # 本轮助手消息实际落库的时间戳：运行层随终态透传给 Web（done 事件），
+        # 前端把流式气泡的完成时刻更新为存储时刻——否则刷新前后同一条回答
+        # 显示两个时间（气泡创建时 = 发送时刻，历史渲染 = 生成完成时刻）
+        self.last_turn_assistant_timestamp = assistant_ts
         self.stage_message(
             "assistant", assistant_content, timestamp=assistant_ts
         )

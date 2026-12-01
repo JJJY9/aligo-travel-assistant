@@ -64,6 +64,63 @@ def _as_plan_object(obj: object) -> dict | None:
     return None
 
 
+# prompt 输出示例使用哨兵占位值：模型逐字 / 部分回显时不可能产出可落库的
+# 真实城市与日期（旧示例是「北京 / 2024-02-27」，无标签回显会被当成正式
+# 规划交给用户；固定年份还会随时间推移越来越失真）。与 event-collection
+# 的哨兵口径一致。
+_PROMPT_EXAMPLE_TITLE = "目的地N日游"
+_PROMPT_EXAMPLE_ROUTE = "出发地 -> 目的地"
+_PROMPT_EXAMPLE_DATE = "YYYY-MM-DD"
+_PROMPT_EXAMPLE_CITY = "目的地"
+_PROMPT_EXAMPLE_LOCATION = "景点名称"
+
+
+def _plan_inner(value: dict) -> dict:
+    """候选的实际行程对象：``{"itinerary": {...}}`` 包装取内层。"""
+    inner = value.get("itinerary")
+    return inner if isinstance(inner, dict) and inner else value
+
+
+def _iter_daily_plans(value: dict):
+    plans = _plan_inner(value).get("daily_plans")
+    if isinstance(plans, dict):
+        plans = list(plans.values())
+    if not isinstance(plans, list):
+        return
+    for entry in plans:
+        if isinstance(entry, dict):
+            yield entry
+
+
+def _is_prompt_example_echo(value: dict) -> bool:
+    """候选是否回显 prompt 示例的哨兵占位值（任一即可判定）。
+
+    哨兵值与真实行程不可能重合（占位城市 / 哨兵日期），命中即按示例分类，
+    不参与终稿竞争；全部候选都是示例时按解析失败返回，绝不把示例交出去。
+    """
+    inner = _plan_inner(value)
+    if str(inner.get("title") or "").strip() == _PROMPT_EXAMPLE_TITLE:
+        return True
+    if str(inner.get("route") or "").strip() == _PROMPT_EXAMPLE_ROUTE:
+        return True
+    for entry in _iter_daily_plans(value):
+        if str(entry.get("date") or "").strip() == _PROMPT_EXAMPLE_DATE:
+            return True
+        if str(entry.get("city") or "").strip() == _PROMPT_EXAMPLE_CITY:
+            return True
+        activities = entry.get("activities")
+        if not isinstance(activities, list):
+            continue
+        for activity in activities:
+            if (
+                isinstance(activity, dict)
+                and str(activity.get("location") or "").strip()
+                == _PROMPT_EXAMPLE_LOCATION
+            ):
+                return True
+    return False
+
+
 def _daily_plans_nonempty(plans: object) -> bool:
     """daily_plans 非空：渲染层同时接受列表与「day → 行程」字典形态。"""
     if isinstance(plans, list):
@@ -474,6 +531,9 @@ def _select_plan_result(text: str) -> dict | None:
         plan = _as_plan_object(value)
         if plan is None:
             continue
+        # 回显 prompt 示例的哨兵占位值：与带「示例：」标签的候选同等处理
+        if _is_prompt_example_echo(plan):
+            kind = "example"
         last_any, last_any_end, last_any_kind = plan, end, kind
         failed_tail = False
         if _is_full_plan(plan) or _is_titled_plan(plan):

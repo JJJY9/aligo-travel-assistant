@@ -37,7 +37,12 @@ from utils.preference_values import (
     merge_preference_value,
     preference_value_problem,
 )
-from utils.timestamps import chronological_key, localize_naive, parse_iso_datetime
+from utils.timestamps import (
+    FUTURE_SKEW,
+    chronological_key,
+    localize_naive,
+    parse_iso_datetime,
+)
 from utils.trip_export import (
     LEGACY_UID_KEY,
     is_calendar_uid,
@@ -1702,12 +1707,16 @@ class PostgresLongTermMemory:
             # 上界排除未来时间戳（导入允许 ≤2100，留 1 小时时钟偏差与
             # memory_manager 的未来过滤同口径）：created_at 排序下 2030
             # 这类未来行会永久占据「最近 N 条」，把此后所有真实消息挤出
-            # 汇总窗口 / 短期回填（JSON 后端随新消息追加自然恢复，PG 不会）
+            # 汇总窗口 / 短期回填（JSON 后端随新消息追加自然恢复，PG 不会）。
+            # 上界按应用进程时钟计算：实时写入的 created_at 也是应用时钟，
+            # 用数据库 now() 会让 DB 主机时钟落后超过容差时把真实新消息
+            # 全判为未来（远端库 / VM 快照恢复 / 时钟漂移）
+            cutoff = datetime.now().astimezone() + FUTURE_SKEW
             rows = self._fetchall(
                 "SELECT role, content, session_id, created_at FROM aligo_chat_messages "
-                f"WHERE {where} AND created_at <= now() + interval '1 hour' "
+                f"WHERE {where} AND created_at <= %s "
                 "ORDER BY created_at DESC, id DESC LIMIT %s",
-                (*params, limit),
+                (*params, cutoff, limit),
             )
             rows = list(reversed(rows))
         else:

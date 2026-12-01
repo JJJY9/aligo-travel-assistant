@@ -181,6 +181,61 @@ def test_clock_request_timezone_binding():
     print("✓ 请求时区绑定与重置")
 
 
+def test_clock_freezes_request_instant():
+    """绑定时冻结「现在」：同回合跨午夜各阶段对「明天」解析出同一日期。"""
+    import time as time_module
+
+    from utils import clock
+
+    token = clock.use_timezone(None)
+    try:
+        frozen = clock.now()
+        time_module.sleep(0.05)
+        assert clock.now() == frozen, "同一请求内多次取时钟必须返回同一时刻"
+        assert clock.today() == frozen.date()
+    finally:
+        clock.reset(token)
+    time_module.sleep(0.05)
+    assert clock.now() != frozen, "重置后恢复读取系统时钟"
+    print("✓ 请求时刻冻结（跨午夜回合同一口径）")
+
+
+def test_future_cutoff_key_excludes_future_timestamps():
+    """未来上界 = 现在 + 1 小时（UTC 排序键），与存储层最近 N 条同口径。"""
+    from utils.timestamps import future_cutoff_key
+
+    now = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    cutoff = future_cutoff_key(now)
+    assert cutoff == "2026-12-01T01:00:00+00:00"
+    assert chronological_key("2026-12-01T00:59:59+00:00") <= cutoff
+    assert chronological_key("2026-12-01T01:00:01+00:00") > cutoff
+    assert chronological_key("2030-01-01T00:00:00+08:00") > cutoff
+    # 缺省用当前时钟：一年后的时间戳必然是未来
+    assert chronological_key("2099-01-01T00:00:00+08:00") > (
+        future_cutoff_key()
+    )
+    print("✓ 未来时间戳上界（now + 1 小时）")
+
+
+def test_display_local_timestamp_explicit_zone():
+    """显式时区参数按该时区换算；缺省与进程本地行为一致。"""
+    from zoneinfo import ZoneInfo
+
+    from utils.timestamps import display_local_timestamp
+
+    value = "2026-11-30T16:30:00+00:00"
+    assert display_local_timestamp(
+        value, tz=ZoneInfo("Asia/Shanghai")
+    ) == "2026-12-01 00:30:00"
+    assert display_local_timestamp(value, tz=ZoneInfo("UTC")) == (
+        "2026-11-30 16:30:00"
+    )
+    assert display_local_timestamp(value) == to_aware(value).astimezone().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    print("✓ 展示时间戳支持显式时区（Web 导出接浏览器时区）")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -198,4 +253,7 @@ if __name__ == "__main__":
     test_iso8601_no_separator_forms_parse_cross_version()
     test_display_local_timestamp_converts_and_keeps_invalid()
     test_clock_request_timezone_binding()
+    test_clock_freezes_request_instant()
+    test_future_cutoff_key_excludes_future_timestamps()
+    test_display_local_timestamp_explicit_zone()
     print("\n全部通过")

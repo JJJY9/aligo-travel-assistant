@@ -8553,6 +8553,45 @@ function scenarioRenderedStartReset(source) {
   })`);
 }
 
+function scenarioTimeConsistency(source) {
+  // 时间口径：未来日期的会话单独成组（不能标「今天」）；流式气泡在 done
+  // 时用服务端落库时间戳更新时钟（旧服务端缺字段时退回完成时刻）
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  return run(`(() => {
+    const now = new Date();
+    const atNoon = (offsetDays) => {
+      const d = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + offsetDays,
+        12,
+        0,
+        0,
+      );
+      return d.toISOString();
+    };
+    const labels = {
+      today: dateGroupLabel(atNoon(0)),
+      yesterday: dateGroupLabel(atNoon(-1)),
+      earlier: dateGroupLabel(atNoon(-3)),
+      tomorrow: dateGroupLabel(atNoon(1)),
+      farFuture: dateGroupLabel("2099-01-01T00:00:00+08:00"),
+      invalid: dateGroupLabel("not-a-date"),
+      empty: dateGroupLabel(""),
+    };
+    const stamp = "2026-12-01T00:30:00+00:00";
+    const expected = clockTime(stamp);
+    const msg = createAssistantMessage("问题");
+    msg.setReply("回答", { assistant_timestamp: stamp });
+    const withStamp = msg.timeEl.textContent;
+    const msg2 = createAssistantMessage("问题2");
+    msg2.setReply("回答2", {});
+    const fallback = msg2.timeEl.textContent;
+    return { labels, expected, withStamp, fallback };
+  })()`);
+}
+
 function scenarioUserFieldErrorReset(source) {
   // 重新打开记忆面板：程序化回填合法 ID 时清掉上一次校验失败的错误标记
   const env = buildEnv(source);
@@ -8817,6 +8856,8 @@ async function main() {
     payload = scenarioAvatarCodepoint(source);
   } else if (scenario === "renderedStartReset") {
     payload = scenarioRenderedStartReset(source);
+  } else if (scenario === "timeConsistency") {
+    payload = scenarioTimeConsistency(source);
   } else if (scenario === "userFieldErrorReset") {
     payload = scenarioUserFieldErrorReset(source);
   } else if (scenario === "archiveRefreshWindow") {

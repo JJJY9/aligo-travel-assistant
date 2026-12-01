@@ -1925,6 +1925,23 @@ def test_session_summaries_equal_instant_keeps_later_original():
     print("✓ 等时刻时间戳保留后一条原文")
 
 
+def test_session_summaries_exclude_future_timestamp():
+    """未来异常时间戳不参与 CLI sessions 的最近更新（与 Web 同口径）。"""
+    store = _FakeStore(
+        [
+            _message("user", "2030 导入", "s-fut", "2030-01-01T00:00:00"),
+            _message("user", "真实消息", "s-fut", "2026-11-20T10:00:00"),
+            _message("user", "最新会话", "s-now", "2026-12-01T09:00:00"),
+        ]
+    )
+    summaries = cli._session_summaries(store)
+    by_id = {item["session_id"]: item for item in summaries}
+    assert by_id["s-fut"]["updated_at"] == "2026-11-20T10:00:00", summaries
+    assert summaries[0]["session_id"] == "s-now", "真实最新会话排第一"
+    assert by_id["s-fut"]["messages"] == 2, "未来消息仍计入条数"
+    print("✓ CLI 会话列表排除未来时间戳的最近更新")
+
+
 def test_session_delete_cleans_metadata_only_ghost(monkeypatch):
     """仅剩元数据的幽灵会话：CLI 删除与 Web DELETE 同口径清理。"""
     import json as json_module

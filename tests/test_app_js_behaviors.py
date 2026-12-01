@@ -1906,6 +1906,25 @@ def test_memory_sheet_clears_user_field_error():
     print("✓ 记忆面板回填用户 ID 时清理错误标记")
 
 
+def test_time_labels_and_assistant_timestamp():
+    """未来日期单独成组；done 后气泡时钟用服务端落库时间戳。"""
+    data = _run_harness("timeConsistency")
+    labels = data["labels"]
+    assert labels["today"] == "今天", labels
+    assert labels["yesterday"] == "昨天", labels
+    assert labels["earlier"] == "更早", labels
+    assert labels["tomorrow"] == "未来", "未来日期不能标成今天"
+    assert labels["farFuture"] == "未来", labels
+    assert labels["invalid"] == "更早" and labels["empty"] == "更早", labels
+    assert data["withStamp"] == data["expected"], (
+        "气泡时钟必须等于服务端落库时间戳的本地展示"
+    )
+    assert len(data["fallback"]) == 5 and data["fallback"][2] == ":", (
+        "旧服务端不带时间戳时回退完成时刻（HH:MM）"
+    )
+    print("✓ 未来日期分组与流式气泡时间戳")
+
+
 def test_trip_dedupe_result_respects_request_user():
     """去重预览返回前已切换用户：不弹确认、不发真实删除、不动新账号表单。"""
     data = _run_harness("tripDedupeSwitchGuard")
@@ -2625,4 +2644,5 @@ if __name__ == "__main__":
     test_avatar_uses_codepoint_first_character()
     test_new_session_clears_rendered_window_start()
     test_memory_sheet_clears_user_field_error()
+    test_time_labels_and_assistant_timestamp()
     print("\n全部通过")

@@ -115,6 +115,9 @@ def test_persist_turn_reuses_staged_timestamps():
     assert assistants and assistants[-1]["timestamp"] == assistant_ts, (
         "短期助手副本与落库共享同一时间戳"
     )
+    assert manager.last_turn_assistant_timestamp == assistant_ts, (
+        "运行层要能从记忆管理器取到落库的助手时间戳"
+    )
     print("✓ 落库沿用暂存时间戳（短期/长期内容指纹一致）")
 
 

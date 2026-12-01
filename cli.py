@@ -69,7 +69,7 @@ from utils.session_title import (
     normalized_preview_from_content,
     session_title_from_content,
 )
-from utils.timestamps import chronological_key
+from utils.timestamps import chronological_key, future_cutoff_key
 from utils.text_search import ci_find as _ci_find
 from utils.text_search import collapsed_whitespace as _collapsed_whitespace
 from utils.text_search import visible_match_snippet as _visible_match_snippet
@@ -5825,13 +5825,19 @@ def _local_timestamp_text(value: str) -> str:
     PostgreSQL 返回带时区的 UTC 时间，JSON 后端存本地 naive 时间；直接截断
     ISO 字符串会让同一条会话在两种后端下显示相差数小时。
     """
-    from datetime import datetime
-
     text = str(value or "")
     if not text:
         return ""
+    # 走 utils.timestamps 的稳健解析：Python 3.10 的 fromisoformat 不接受
+    # Z 后缀、+0800 / +08 偏移、逗号小数与无分隔符基本格式，而同一会话的
+    # --json 与 Markdown 导出都按这些写法换算——文本列表不能显示未换算的
+    # UTC 墙钟（差数小时、可能错日）
+    from utils.timestamps import parse_iso_datetime
+
+    parsed = parse_iso_datetime(text)
+    if parsed is None:
+        return text[:19].replace("T", " ")
     try:
-        parsed = datetime.fromisoformat(text)
         if parsed.tzinfo is not None:
             parsed = parsed.astimezone()
         return parsed.strftime("%Y-%m-%d %H:%M:%S")
@@ -5898,6 +5904,10 @@ def _session_summaries(store, *, needle: str = "") -> list[dict]:
     }
     grouped: dict[str, dict] = {}
     best_keys: dict[str, str] = {}
+    # 未来异常时间戳（导入 / 备份恢复允许超前，年份上限 2100）不参与最近
+    # 更新：与 Web /api/sessions 和合集导出同一口径，否则一条 2030 年的
+    # 消息会让会话在 sessions 列表里永久排第一
+    future_cutoff = future_cutoff_key()
     for message in history:
         # 整数 0 是合法会话 ID：只跳过 None / 空白串 / 保留字（与 Web 列表同口径）
         sid = _countable_session_id(message.get("session_id"))
@@ -5911,14 +5921,16 @@ def _session_summaries(store, *, needle: str = "") -> list[dict]:
         timestamp = str(message.get("timestamp") or "")
         if timestamp:
             parsed_key = chronological_key(timestamp)
-            seen_key = best_keys.get(sid)
-            # 保持 CLI 原 >= 语义（Web 列表用 >）：等键的不同原始串仍取
-            # 后一条原文，--json 输出的 updated_at 不能变
-            if seen_key is None or parsed_key >= seen_key:
-                best_keys[sid] = parsed_key
-                # 取转录里「最大时间戳」而不是最后一条：恢复备份按时间升序
-                # 追加，旧消息排在末尾时最近更新会被错误回拨
-                entry["updated_at"] = timestamp
+            # 未来异常时间戳跳过（非法 / 空键仍按原行为参与）
+            if not (parsed_key and parsed_key > future_cutoff):
+                seen_key = best_keys.get(sid)
+                # 保持 CLI 原 >= 语义（Web 列表用 >）：等键的不同原始串仍取
+                # 后一条原文，--json 输出的 updated_at 不能变
+                if seen_key is None or parsed_key >= seen_key:
+                    best_keys[sid] = parsed_key
+                    # 取转录里「最大时间戳」而不是最后一条：恢复备份按时间升序
+                    # 追加，旧消息排在末尾时最近更新会被错误回拨
+                    entry["updated_at"] = timestamp
         if not entry["title"] and message.get("role") == "user":
             entry["title"] = session_title_from_content(
                 message.get("content", "")

@@ -97,6 +97,21 @@ def test_list_preference_joined():
     print("✓ 列表偏好正常拼接")
 
 
+def test_prompt_states_past_month_day_rolls_to_next_year():
+    """提示词传达 normalize_date 的产品口径：无年份月日已过去取明年。"""
+    from utils.clock import now as clock_now
+
+    agent_class = _load_agent_class()
+    model = _CaptureModel('{"origin": "北京", "missing_info": []}')
+    agent = agent_class(name="EventCollectionAgent", model=model)
+    _reply(agent)
+    prompt = model.prompts[0]
+    assert "今年已经过去" in prompt, prompt[-1200:]
+    assert "明年" in prompt
+    assert str(clock_now().year + 1) in prompt, "应显式注入明年的年份"
+    print("✓ 事项收集提示词声明「已过去月日顺延明年」")
+
+
 def test_result_parsed():
     """正常提取流程：假模型返回的 JSON 能被解析并返回"""
 
@@ -307,6 +322,7 @@ if __name__ == "__main__":
     _tmp_registry.install()
     test_string_preference_not_split()
     test_list_preference_joined()
+    test_prompt_states_past_month_day_rolls_to_next_year()
     test_result_parsed()
     test_user_query_preferred_over_whole_context()
     test_non_object_payload_does_not_crash()

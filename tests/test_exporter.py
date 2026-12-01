@@ -47,6 +47,53 @@ def test_markdown_escapes_cells_and_joins_lists():
     assert "（暂无行程）" in md and "（暂无对话记录）" in md
 
 
+def test_markdown_trip_history_sorted_like_other_exports():
+    """用户导出 Markdown 的「历史行程」与 CSV / HTML / ICS 同一行序。"""
+    from utils.trip_export import render_trips_csv
+
+    data = _base_data()
+    data["trip_history"] = [
+        {
+            "trip_id": "t1",
+            "origin": "",
+            "destination": "上海",
+            "start_date": "2026/3/12",
+            "end_date": "",
+            "purpose": "",
+        },
+        {
+            "trip_id": "t2",
+            "origin": "",
+            "destination": "北京",
+            "start_date": "2026-11-20",
+            "end_date": "",
+            "purpose": "",
+        },
+        {
+            "trip_id": "t3",
+            "origin": "",
+            "destination": "广州",
+            "start_date": "待定",
+            "end_date": "",
+            "purpose": "",
+        },
+    ]
+    md = render_markdown(data)
+    assert md.index("| t2 |") < md.index("| t1 |") < md.index("| t3 |"), md
+    csv_order = [
+        line.split(",")[1]
+        for line in render_trips_csv(data["trip_history"]).splitlines()[1:]
+    ]
+    assert csv_order == ["北京", "上海", "广州"], "Markdown 与 CSV 行序一致"
+    # 排序只影响展示：备份数据本身保序（JSON 导出不受影响）
+    assert [trip["trip_id"] for trip in data["trip_history"]] == [
+        "t1",
+        "t2",
+        "t3",
+    ]
+    print("✓ 用户导出 Markdown 行程行序与 CSV / ICS 一致")
+
+
 def test_markdown_cell_folds_cr_before_stripping_and_escapes_amp():
     """孤立 CR 先折成空格（不被当控制字符删除）；& 转义防实体解码。"""
     from utils.exporter import _md_cell
@@ -548,6 +595,7 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     _tmp_registry.install()
     test_markdown_escapes_cells_and_joins_lists()
+    test_markdown_trip_history_sorted_like_other_exports()
     test_markdown_cell_folds_cr_before_stripping_and_escapes_amp()
     test_markdown_null_fields_and_statistics()
     test_markdown_chat_history_rendering()

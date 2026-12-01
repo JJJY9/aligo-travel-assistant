@@ -1926,6 +1926,11 @@ def parse_user_export_data(
         if not isinstance(row, dict):
             errors.append(f"跳过第 {index} 条行程：不是对象")
             continue
+        # 升级前备份（无 uid_token 键）的行程恢复后不补发日历 token，
+        # 导出时 UID 仍由旧公式按日期原文计算：恢复端不能把「2026-1-5」
+        # 改写成补零 ISO，否则同一行程的日历 UID 变化，客户端把整趟
+        # 行程当新事件重复追加
+        legacy_backup = "uid_token" not in row
         # 文本字段保留原文（与存储身份 / 导出的保真口径一致）：导出与
         # 去重按原值计算身份，恢复时 strip 会让「 北京 」变成「北京」，
         # 同账号恢复自身备份后按新身份重复新增。纯空白仍视为空
@@ -2005,8 +2010,10 @@ def parse_user_export_data(
         trip_record: dict[str, Any] = {
             "origin": origin if origin.strip() else "",
             "destination": destination,
-            "start_date": start_date,
-            "end_date": end_date,
+            # 升级前备份保留日期原文（旧公式 UID 的输入）；当前备份的日期
+            # 由 uid_token 决定身份，归一补零不影响导出身份
+            "start_date": start_raw if legacy_backup else start_date,
+            "end_date": end_raw if legacy_backup else end_date,
         }
         if purpose.strip():
             trip_record["purpose"] = purpose

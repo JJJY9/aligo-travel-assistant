@@ -7183,7 +7183,9 @@ def test_pg_get_chat_history_excludes_session_in_sql():
     # 按时间排序：备份恢复的旧消息 created_at 很旧但 id 最大，按 id 取
     # 「最近 N 条」会把它们当成最新消息
     assert "ORDER BY created_at DESC, id DESC LIMIT %s" in sql
-    assert params == ("u-excl", "s-cur", 10)
+    assert params[:2] == ("u-excl", "s-cur")
+    assert params[-1] == 10
+    assert isinstance(params[-2], datetime_cls), "未来上界以应用时钟参数传入"
     assert history == [
         {
             "role": "assistant",
@@ -7197,7 +7199,9 @@ def test_pg_get_chat_history_excludes_session_in_sql():
     store.get_chat_history(limit=5, session_id="s-1", exclude_session_id="s-2")
     sql, params = calls[0]
     assert "session_id = %s" in sql and "DISTINCT" not in sql
-    assert params == ("u-excl", "s-1", 5), "session_id 优先，排除参数被忽略"
+    assert params[:2] == ("u-excl", "s-1"), "session_id 优先，排除参数被忽略"
+    assert params[-1] == 5
+    assert isinstance(params[-2], datetime_cls)
     print("✓ PG 会话历史排除 SQL 保留 NULL 会话消息")
 
 
@@ -8072,7 +8076,7 @@ def test_pg_recent_reads_exclude_future_timestamps():
 
     import contextlib as contextlib_module
 
-    captured: list[str] = []
+    captured: list[tuple[str, tuple]] = []
 
     class _Cursor:
         rowcount = 0
@@ -8084,7 +8088,7 @@ def test_pg_recent_reads_exclude_future_timestamps():
             return False
 
         def execute(self, sql, params=None):
-            captured.append(str(sql))
+            captured.append((str(sql), tuple(params or ())))
 
         def fetchall(self):
             return []
@@ -8107,15 +8111,27 @@ def test_pg_recent_reads_exclude_future_timestamps():
     memory._retry_errors = ()
 
     def fetchall(sql, params=None, **kwargs):
-        captured.append(str(sql))
+        captured.append((str(sql), tuple(params or ())))
         return []
 
     memory._fetchall = fetchall
     memory.get_chat_history(limit=5)
-    assert "interval '1 hour'" in captured[-1], captured[-1]
+    sql, params = captured[-1]
+    # 未来上界由应用进程时钟计算（与实时写入 created_at 同源）：数据库
+    # now() 在 DB 时钟落后超过容差时会把真实新消息全判为未来
+    assert "interval '1 hour'" not in sql, sql
+    assert "created_at <= %s" in sql, sql
+    from datetime import datetime
+
+    cutoff = params[-2]
+    assert isinstance(cutoff, datetime) and cutoff.tzinfo is not None
+    skew = (cutoff - datetime.now().astimezone()).total_seconds()
+    assert abs(skew - 3600) < 120, skew
+    assert params[-1] == 5
     memory.delete_last_turn("s1")
-    assert "interval '1 hour'" not in captured[-1], captured[-1]
-    assert "ORDER BY created_at DESC, id DESC" in captured[-1], captured[-1]
+    delete_sql = captured[-1][0]
+    assert "interval '1 hour'" not in delete_sql, delete_sql
+    assert "ORDER BY created_at DESC, id DESC" in delete_sql, delete_sql
 
 
 def test_pg_advisory_unlock_never_replays_after_reconnect():

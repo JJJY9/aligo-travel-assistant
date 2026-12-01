@@ -629,6 +629,24 @@ def test_local_timestamp_text_tolerates_extreme_years():
     print("✓ 展示时间容忍极端年份")
 
 
+def test_local_timestamp_text_parses_iso_variants():
+    """CLI 文本时间与 --json / Markdown 导出同口径：Z / +0800 / 基本格式 / 逗号小数。"""
+    from utils.timestamps import display_local_timestamp
+
+    variants = [
+        "2026-11-02T08:00:00Z",
+        "2026-11-02T10:00:00+0800",
+        "20261102T100000+0800",
+        "2026-11-02T10:00:00,5",
+        "2026-11-02T10:00:00",
+    ]
+    for value in variants:
+        assert cli_module._local_timestamp_text(value) == (
+            display_local_timestamp(value)
+        ), value
+    print("✓ CLI 文本时间与导出同口径解析 ISO 变体")
+
+
 def test_itinerary_missing_day_matches_web_placeholder():
     """day 缺失 / null 时与 Web 同口径显示「第 ? 天」。"""
     instance = _new_cli()
@@ -806,6 +824,7 @@ if __name__ == "__main__":
     test_preference_rendering_skips_oversized_value()
     test_preference_legacy_dict_and_nested_shapes()
     test_local_timestamp_text_tolerates_extreme_years()
+    test_local_timestamp_text_parses_iso_variants()
     test_agent_error_message_fallback()
     test_status_renders_assistant_plaintext()
     test_status_table_single_lines_multiline_message()

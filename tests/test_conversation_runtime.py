@@ -226,6 +226,31 @@ def test_persist_guard_reaches_memory_write():
     print("✓ 落库守卫传递到记忆写入")
 
 
+def test_ask_returns_committed_assistant_timestamp():
+    """成功回合透传落库的助手时间戳；被墓碑否决时不透传。"""
+    runtime, memory = _make_runtime()
+
+    def _persist(user_content, assistant_content, should_commit=None):
+        memory.last_turn_assistant_timestamp = "2026-12-01T00:00:00.123456"
+        return True
+
+    memory.persist_turn = _persist  # type: ignore[method-assign]
+    result = asyncio.run(runtime.ask("你好"))
+    assert result["persisted"] is True
+    assert (
+        result["assistant_timestamp"] == "2026-12-01T00:00:00.123456"
+    ), result
+
+    runtime, memory = _make_runtime()
+    memory.persist_turn = (  # type: ignore[method-assign]
+        lambda user_content, assistant_content, should_commit=None: False
+    )
+    vetoed = asyncio.run(runtime.ask("你好"))
+    assert vetoed["persisted"] is False
+    assert vetoed["assistant_timestamp"] is None, "未落库的回答没有存储时刻"
+    print("✓ 回合终态透传落库的助手时间戳")
+
+
 def test_memory_commit_failure_log_is_redacted(caplog):
     """延迟记忆提交失败的告警：traceback 脱敏、带会话标识、不用 exc_info。"""
     import asyncio
@@ -2451,6 +2476,7 @@ if __name__ == "__main__":
     test_deferred_memory_committed_after_successful_persist()
     test_deferred_memory_skipped_when_persist_vetoed()
     test_persist_veto_rolls_back_staged_question()
+    test_ask_returns_committed_assistant_timestamp()
     test_persist_failure_rolls_back_staged_user_message()
     test_cancelled_persist_failure_is_logged()
     test_summary_inputs_off_event_loop()

@@ -196,6 +196,27 @@ def test_init_prunes_expired_and_stale_temp():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_init_prunes_future_mtime_temp_files():
+    """mtime 落在未来的临时文件同样清理：按差值判断时未来值永不命中。"""
+    root = tempfile.mkdtemp(prefix="chailv_ckpt_future_tmp_")
+    try:
+        CheckpointStore(root=root, ttl_sec=10)
+        future_tmp = Path(root) / ".future.json.abc.tmp"
+        future_tmp.write_text("{}", encoding="utf-8")
+        future_ts = time.time() + 86400
+        os.utime(future_tmp, (future_ts, future_ts))
+        fresh_tmp = Path(root) / ".fresh.json.abc.tmp"
+        fresh_tmp.write_text("{}", encoding="utf-8")
+        # 进程重启：未来 mtime 的孤儿临时文件与陈旧条目同等清理，
+        # 刚写入的临时文件（可能是活跃写者）保留
+        CheckpointStore(root=root, ttl_sec=10)
+        assert not future_tmp.exists(), "未来 mtime 的临时文件不能绕过清理"
+        assert fresh_tmp.exists(), "新鲜临时文件不能误删"
+        print("✓ 未来 mtime 的遗留临时文件按过期清理")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_clear_scope_removes_only_matching_session():
     """会话删除按作用域清理：只删该 user:session 的检查点。"""
     store, root = _store()
@@ -319,10 +340,20 @@ def test_default_store_cleans_stale_legacy_checkpoints():
     non_object.write_text('["not-a-dict"]', encoding="utf-8")
     foreign_tmp = legacy / ".user-notes.txt.tmp"
     foreign_tmp.write_text("user scratch", encoding="utf-8")
+    future_tmp = legacy / (
+        f".{hashlib.sha256(b'future-tmp').hexdigest()}.json.xyz.tmp"
+    )
+    future_tmp.write_text('{"key": "u:s:t:d"}', encoding="utf-8")
+    fresh_tmp = legacy / (
+        f".{hashlib.sha256(b'fresh-tmp').hexdigest()}.json.xyz.tmp"
+    )
+    fresh_tmp.write_text('{"key": "u:s:t:d"}', encoding="utf-8")
     old_ts = time.time() - 7200
     for path in (foreign_json, keyless, non_object, foreign_tmp):
         os.utime(path, (old_ts, old_ts))
     os.utime(stale, (old_ts, old_ts))
+    future_ts = time.time() + 86400
+    os.utime(future_tmp, (future_ts, future_ts))
     old_package_root = checkpoint_module.package_root
     try:
         checkpoint_module.package_root = lambda: Path(base) / "package"
@@ -331,6 +362,8 @@ def test_default_store_cleans_stale_legacy_checkpoints():
         CheckpointStore()
         assert not stale.exists(), "过期的旧目录检查点应被清理"
         assert fresh.exists(), "TTL 内的旧目录文件不能误删"
+        assert not future_tmp.exists(), "未来 mtime 的旧目录临时文件应被清理"
+        assert fresh_tmp.exists(), "TTL 内的旧目录临时文件不能误删"
         for path in (foreign_json, keyless, non_object, foreign_tmp):
             assert path.exists(), f"非检查点形态的旧目录文件不能误删：{path.name}"
     finally:
@@ -748,6 +781,7 @@ if __name__ == "__main__":
     test_raw_key_not_written_to_disk()
     test_default_root_follows_data_dir()
     test_init_prunes_expired_and_stale_temp()
+    test_init_prunes_future_mtime_temp_files()
     test_clear_scope_removes_only_matching_session()
     test_clear_session_checkpoints_uses_default_store()
     test_clear_session_checkpoints_uses_empty_custom_store()

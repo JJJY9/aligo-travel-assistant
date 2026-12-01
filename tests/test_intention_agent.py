@@ -197,12 +197,25 @@ def display_result(result):
         print()
 
 
+def test_prompt_includes_year_rollover_rule():
+    """意图提示词与事项收集同口径：无年份月日已过去取明年。"""
+    import inspect
+
+    from agents import intention_agent
+
+    source = inspect.getsource(intention_agent)
+    assert "今年已经过去" in source, "提示词未声明已过去的月日顺延明年"
+    assert "取明年" in source
+    print("✓ 意图提示词声明「已过去月日顺延明年」")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
 
     _stdio.ensure_utf8()
     _tmp_registry.install()
+    test_prompt_includes_year_rollover_rule()
     # @requires_llm_key 只对 pytest 收集生效：直跑必须自己守卫
     if not LLM_CONFIG["api_key"]:
         print("未配置模型密钥（LLM_API_KEY / config_local），跳过实时模型用例")

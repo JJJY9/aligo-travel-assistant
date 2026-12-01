@@ -19,6 +19,11 @@ _REPLACE_RETRY_WINDOW_SEC = 1.5
 # 崩溃 / 断电可能在 mkstemp 与 replace 之间留下临时文件：只清理超过该
 # 年龄的条目，避免误删并发写者的活跃临时文件
 _STALE_TEMP_AGE_SEC = 600.0
+# mtime 落在未来超过该容差的条目同样视为陈旧：时钟前跳 / 快照恢复 /
+# 同步工具保留未来 mtime 时「now - mtime」恒为负，孤儿临时文件
+# （可能是完整用户数据快照）会永久驻留。容差覆盖 FAT/SMB 粗粒度时间戳
+# 与轻微时钟抖动，避免误删刚写入的活跃临时文件。
+FUTURE_MTIME_TOLERANCE_SEC = 600.0
 # 只有「目标被短暂占用」类 errno 值得重试：EACCES / WinError 5（读者 /
 # 杀软 / 同步盘，与只读目标同一形态无法再细分）、EBUSY / ENOTEMPTY。
 # ENOENT（临时文件被并发清理清走）、ENOSPC / EDQUOT（磁盘满）、EISDIR、
@@ -88,12 +93,16 @@ def cleanup_stale_temp_files(
 
     原子写崩溃残留的 ``.tmp-<哈希>.<随机>.tmp`` 可能含完整用户数据（记忆
     快照 / 导出内容），不能永久累积。只删超过阈值的条目：并发写者的
-    临时文件刚创建，mtime 新鲜，不会被误删。必须带 ``.tmp`` 后缀守卫：
-    前缀匹配还会命中用户自建的同名隐藏文件（如 ``.backup.json.keep``），
-    那些不是本模块的临时文件。返回删除条数，失败静默。
+    临时文件刚创建，mtime 新鲜，不会被误删。mtime 落在未来容差之外
+    （时钟前跳 / 快照恢复 / 同步工具保留未来 mtime）同样视为陈旧：按
+    ``now - mtime`` 的差值判断时未来值恒为负，孤儿临时文件永不清理。
+    必须带 ``.tmp`` 后缀守卫：前缀匹配还会命中用户自建的同名隐藏文件
+    （如 ``.backup.json.keep``），那些不是本模块的临时文件。返回删除
+    条数，失败静默。
     """
     prefixes = (name_prefix,) if isinstance(name_prefix, str) else name_prefix
-    cutoff = time.time() - max(0.0, older_than_sec)
+    now = time.time()
+    cutoff = now - max(0.0, older_than_sec)
     removed = 0
     try:
         entries = list(os.scandir(directory))
@@ -105,7 +114,11 @@ def cleanup_stale_temp_files(
         if not any(entry.name.startswith(prefix) for prefix in prefixes):
             continue
         try:
-            if entry.stat().st_mtime >= cutoff:
+            mtime = entry.stat().st_mtime
+            if (
+                mtime >= cutoff
+                and mtime - now <= FUTURE_MTIME_TOLERANCE_SEC
+            ):
                 continue
             os.remove(entry.path)
             removed += 1
@@ -128,9 +141,12 @@ def cleanup_orphan_temp_files(
     一次性目标名（带时间戳的导出文件 / 脚本指定的一次性路径）每次都不
     同，崩溃残留的完整数据临时文件永远匹配不到后续目标。这里按本模块
     临时名的完整形状精确匹配（不做宽前缀，避免误删同目录其它程序以
-    ``.tmp-`` 开头的文件），同样只删超过年龄阈值的条目。失败静默。
+    ``.tmp-`` 开头的文件），同样只删超过年龄阈值的条目。mtime 落在未来
+    容差之外的条目与陈旧条目同等处理（见 :func:`cleanup_stale_temp_files`）。
+    失败静默。
     """
-    cutoff = time.time() - max(0.0, older_than_sec)
+    now = time.time()
+    cutoff = now - max(0.0, older_than_sec)
     removed = 0
     try:
         entries = list(os.scandir(directory))
@@ -140,7 +156,11 @@ def cleanup_orphan_temp_files(
         if not _TEMP_NAME_RE.fullmatch(entry.name):
             continue
         try:
-            if entry.stat().st_mtime >= cutoff:
+            mtime = entry.stat().st_mtime
+            if (
+                mtime >= cutoff
+                and mtime - now <= FUTURE_MTIME_TOLERANCE_SEC
+            ):
                 continue
             os.remove(entry.path)
             removed += 1

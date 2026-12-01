@@ -119,6 +119,38 @@ def test_group_sessions_uses_max_timestamp_within_session():
     print("✓ 会话排序与最近更新取会话内最大时间戳")
 
 
+def test_future_timestamp_not_used_for_latest_update():
+    """未来异常时间戳不参与最近更新排序与合集导出（数据正文仍保留）。"""
+    messages = [
+        _msg("user", "未来导入消息", "s-fut", "2030-01-01T00:00:00"),
+        _msg("user", "真实消息", "s-fut", "2026-11-20T10:00:00"),
+        _msg("user", "最新会话", "s-now", "2026-12-01T09:00:00"),
+    ]
+    grouped = group_sessions(messages)
+    assert [session_id for session_id, _ in grouped] == ["s-now", "s-fut"]
+    text, _ = render_all_sessions_markdown("u1", messages)
+    assert "- 最近更新：2026-11-20 10:00:00" in text
+    assert "最近更新：2030" not in text
+    assert "未来导入消息" in text, "未来消息正文仍完整导出（保真）"
+    print("✓ 未来时间戳不参与合集导出最近更新")
+
+
+def test_render_all_sessions_markdown_honors_explicit_tz():
+    """Web 导出显式时区：容器 UTC 下东八区用户看到本地时间。"""
+    from zoneinfo import ZoneInfo
+
+    messages = [_msg("user", "hi", "s1", "2026-11-30T16:30:00+00:00")]
+    shanghai, _ = render_all_sessions_markdown(
+        "u1", messages, tz=ZoneInfo("Asia/Shanghai")
+    )
+    assert "- 最近更新：2026-12-01 00:30:00" in shanghai
+    utc, _ = render_all_sessions_markdown(
+        "u1", messages, tz=ZoneInfo("UTC")
+    )
+    assert "- 最近更新：2026-11-30 16:30:00" in utc
+    print("✓ 合集导出支持显式展示时区")
+
+
 def test_body_structure_cannot_spoof_sessions():
     """正文里的分隔线 / 二级标题 / 角色标题只能留在引用块内。"""
     lines = [
@@ -694,6 +726,8 @@ if __name__ == "__main__":
     test_custom_title_single_line_and_escaped()
     test_fallback_title_escaped_like_custom()
     test_group_sessions_uses_max_timestamp_within_session()
+    test_future_timestamp_not_used_for_latest_update()
+    test_render_all_sessions_markdown_honors_explicit_tz()
     test_body_structure_cannot_spoof_sessions()
     test_unclosed_fence_balanced_within_message()
     test_code_content_not_entity_escaped()
