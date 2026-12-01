@@ -183,8 +183,8 @@ async def plan_trip(user_query: str):
     return extracted if extracted is not None else result_data
 
 
-async def main():
-    """主函数"""
+async def main() -> int:
+    """主函数：成功返回 0，未生成有效行程 / 抛异常返回 1（供 CI / 包装脚本判成败）。"""
     user_query = "我从3月11日从北京出发，在杭州出差一周，3月18日返回北京，帮我安排行程"
 
     print("=" * 60)
@@ -202,7 +202,13 @@ async def main():
 
         # 格式化输出行程（模型可能返回非标准形状：逐层做类型防御，
         # 不能让展示逻辑的 KeyError / TypeError 把成功结果报成「规划失败」）
-        itinerary = result.get("itinerary")
+        itinerary = result.get("itinerary") if isinstance(result, dict) else None
+        ok = (
+            isinstance(result, dict)
+            and isinstance(itinerary, dict)
+            and bool(itinerary)
+            and not result.get("error")
+        )
         if isinstance(itinerary, dict):
             print()
             print("=" * 60)
@@ -270,11 +276,16 @@ async def main():
             if itinerary.get("estimated_budget"):
                 print(f"预计费用: {itinerary['estimated_budget']}")
 
+        if not ok:
+            print("\n⚠ 行程规划未生成有效行程（退出码 1）")
+        return 0 if ok else 1
+
     except Exception as e:
         print(f"\n❌ 规划失败: {e}")
         import traceback
         traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

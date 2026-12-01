@@ -30,7 +30,8 @@ from typing import Any
 from agentscope.agent import AgentBase
 from agentscope.message import Msg
 
-from utils.agent_names import canonical_agent_name, is_known_agent_name
+from utils.agent_names import canonical_agent_name
+from utils.skill_loader import skill_name_forms
 from utils.daemon_executor import DaemonThreadPoolExecutor
 from utils.entity_normalize import normalize_city
 from utils.json_safe import sanitize_json, strip_nul
@@ -1236,16 +1237,14 @@ class OrchestrationAgent(AgentBase):
     def _resolved_label(self, requested: str) -> str:
         """结果 / 事件 / 计划的统一名称：先按注册器解析别名，再 canonical。
 
-        意图清单展示的是 SKILL.md frontmatter name（注册器支持 name !=
-        目录名）；只用请求名 canonical 时，形如 ``trip-planner`` 的别名
-        不命中任何标准名，结果会被标注成别名：落库（按标准名精确匹配）、
-        渲染与偏好合并全部静默失效。请求名本身已能 canonical 到已知标准
-        名 / 简单名时保持原语义，避免把已工作的名称改写。
+        与 ConversationRuntime._normalized_schedule / turn_meta 同序：请求
+        名被注册器解析到其它目录时以解析结果为准。此前对「已能 canonical
+        到已知名」的请求跳过解析：自定义技能的 frontmatter name 恰是标准
+        名（且对应内置目录不在包里）时，计划步骤按目录名标注、结果 /
+        agent_start / agent_done 却按标准名标注，同一技能在 Web 执行路线
+        里显示成两个步骤（其一永远 pending）。
         """
         requested = str(requested or "").strip()
-        canonical = canonical_agent_name(requested)
-        if is_known_agent_name(canonical):
-            return canonical
         resolver = getattr(self.agent_registry, "resolve_agent_name", None)
         if callable(resolver):
             try:
@@ -1253,14 +1252,10 @@ class OrchestrationAgent(AgentBase):
             except Exception:  # noqa: BLE001 - 解析失败按请求名处理
                 resolved = None
             if resolved:
-                # 解析成功即采用（不限内置标准名）：自定义技能以 frontmatter
-                # name 调度时，计划事件（ConversationRuntime._normalized_schedule）
-                # 已按解析后的目录名标注，结果 / agent_start / agent_done 若
-                # 仍用别名，前端会把同一技能显示成两个步骤（其一永远 pending）。
                 resolved_canonical = canonical_agent_name(resolved)
                 if resolved_canonical:
                     return resolved_canonical
-        return canonical
+        return canonical_agent_name(requested)
 
     async def _execute_parallel_agents(
         self,
@@ -1733,12 +1728,32 @@ class OrchestrationAgent(AgentBase):
         # 检查智能体是否注册。纯 dict 注册表（如 plan_trip_execution）只注册
         # 标准名：模型输出的 Itinerary_Planning / plan-trip 等变体此前被误判
         # 「未注册」，与同轮去重 / 依赖排序已按 canonical 名处理的口径不一致
+        #
+        # 标准名被自定义目录占用时（技能根里存在 itinerary_planning 目录），
+        # 按宣传名 plan-trip 调度不能先 canonical 成 itinerary_planning——
+        # 那会落到自定义技能而不是内置 plan-trip。请求名本身与注册器解析
+        # 结果同形（即请求的就是该目录名）时以解析结果为准。
         canonical_name = canonical_agent_name(agent_name)
-        lookup_name = (
-            canonical_name
-            if canonical_name in self.agent_registry
-            else agent_name
-        )
+        resolver = getattr(self.agent_registry, "resolve_agent_name", None)
+        resolved = None
+        if callable(resolver):
+            try:
+                resolved = resolver(agent_name)
+            except Exception:  # noqa: BLE001 - 解析失败按请求名处理
+                resolved = None
+        requested_forms = skill_name_forms(agent_name)
+        if (
+            resolved
+            and requested_forms
+            and skill_name_forms(resolved) & requested_forms
+        ):
+            lookup_name = resolved
+        else:
+            lookup_name = (
+                canonical_name
+                if canonical_name in self.agent_registry
+                else agent_name
+            )
         if lookup_name not in self.agent_registry:
             logger.warning(f"Agent not registered: {agent_name}")
             error_message = f"智能体未注册: {agent_name}"

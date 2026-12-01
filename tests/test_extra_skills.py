@@ -866,6 +866,35 @@ def test_extra_skill_clip_context_keeps_turn_boundary():
     print("✓ 裁剪后的 recent_dialogue 以用户消息开头或整键移除")
 
 
+def test_extra_skill_list_and_scalar_answers_are_returned():
+    """列表 / 数字答案不能被当成空信封丢弃（模型已给出有效结果仍被判空）。"""
+    packing = _load("packing-list", "PackingListAgent")(model=None)
+    assert (
+        packing._unwrap_answer(
+            '{"status": "success", "result": ["护照", "外套"]}'
+        )
+        == '["护照", "外套"]'
+    )
+    budget = _load("trip-budget", "TripBudgetAgent")(model=None)
+    assert (
+        budget._unwrap_answer('{"status": "success", "budget_advice": 2500}')
+        == "2500"
+    )
+    print("✓ 列表 / 标量答案不再被当空响应")
+
+
+def test_extra_skill_empty_inner_payload_not_serialized():
+    """内层只有空串 / 模板占位时不能把整个字典当正文展示。"""
+    budget = _load("trip-budget", "TripBudgetAgent")(model=None)
+    assert (
+        budget._unwrap_answer('{"status": "success", "data": {"answer": ""}}')
+        == ""
+    )
+    # 无 status 的单层 data 包裹同样按信封形状处理
+    assert budget._unwrap_answer('{"data": {"answer": "建议正文"}}') == ""
+    print("✓ 空 / 占位内层字典不序列化成正文")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -904,5 +933,7 @@ if __name__ == "__main__":
     test_extra_skill_prose_with_inline_empty_envelope_keeps_text()
     test_extra_skill_nested_meta_not_answer()
     test_extra_skill_clip_context_keeps_turn_boundary()
+    test_extra_skill_list_and_scalar_answers_are_returned()
+    test_extra_skill_empty_inner_payload_not_serialized()
     test_registry_discovers_extra_skills()
     print("\n全部通过")

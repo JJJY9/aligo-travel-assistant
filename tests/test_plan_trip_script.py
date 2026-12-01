@@ -226,6 +226,32 @@ def test_script_configures_utf8_stdio_for_redirection():
     print("✓ 直跑脚本切换 UTF-8 输出（GBK 重定向不崩）")
 
 
+def test_main_returns_exit_code_by_result(monkeypatch):
+    """直跑脚本失败时必须返回非 0 退出码（CI / 包装脚本判成败）。"""
+    import asyncio
+
+    module = _load_module()
+
+    async def _fail(_query):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(module, "plan_trip", _fail)
+    assert asyncio.run(module.main()) == 1
+
+    async def _partial(_query):
+        return {"status": "partial_failure", "results": []}
+
+    monkeypatch.setattr(module, "plan_trip", _partial)
+    assert asyncio.run(module.main()) == 1
+
+    async def _ok(_query):
+        return {"itinerary": {"title": "行程", "daily_plans": [{"day": 1}]}}
+
+    monkeypatch.setattr(module, "plan_trip", _ok)
+    assert asyncio.run(module.main()) == 0
+    print("✓ 直跑脚本按结果返回退出码")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -241,4 +267,9 @@ if __name__ == "__main__":
     test_compact_recent_dialogue_summarizes_nested_answer()
     test_plan_trip_uses_shared_model_factory()
     test_script_configures_utf8_stdio_for_redirection()
+    _mp = __import__("pytest").MonkeyPatch()
+    try:
+        test_main_returns_exit_code_by_result(_mp)
+    finally:
+        _mp.undo()
     print("\n全部通过")

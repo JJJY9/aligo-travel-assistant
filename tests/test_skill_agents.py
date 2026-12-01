@@ -1457,6 +1457,56 @@ def test_plan_trip_neutralizes_injected_previous_results():
     print("✓ previous_results 的注入分隔符被中和")
 
 
+def test_plan_trip_skips_failed_previous_results():
+    """失败上游（status 非 success）的占位 data 不能当有效信息注入规划 prompt。"""
+    module = _load_skill_module("plan-trip")
+    prompts = []
+
+    class _Model:
+        async def __call__(self, messages, **kwargs):
+            prompts.append(messages[-1]["content"])
+            return '{"itinerary": {"title": "行程", "daily_plans": [{"day": 1}]}}'
+
+    agent = module.ItineraryPlanningAgent(
+        name="ItineraryPlanningAgent", model=_Model()
+    )
+    agent.skill_loader = _PlanTripLoader()
+    payload = json.dumps(
+        {
+            "context": {"rewritten_query": "规划"},
+            "previous_results": [
+                {
+                    "agent_name": "event_collection",
+                    "status": "error",
+                    "data": {"error": "解析失败", "missing_info": ["所有信息"]},
+                },
+                {
+                    "agent_name": "preference",
+                    "status": "success",
+                    "data": {"hotel_brands": ["汉庭"]},
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+    out = asyncio.run(agent.reply(Msg(name="x", content=payload, role="user")))
+    assert json.loads(out.content).get("error") is None
+    prompt = prompts[0]
+    assert "所有信息" not in prompt, "失败上游的占位数据不得注入规划 prompt"
+    assert "汉庭" in prompt, "成功上游仍应合并"
+    print("✓ 失败上游的占位数据不注入规划 prompt")
+
+
+def test_query_info_empty_list_input_is_handled():
+    """reply([]) / 空提问不能抛 IndexError 或触发空搜索：返回可解释的失败。"""
+    agent = _load_skill("query-info", "InformationQueryAgent")(model=None)
+    for _arg in ([], Msg(name="x", content="   ", role="user")):
+        data = json.loads(asyncio.run(agent.reply(_arg)).content)
+        assert data.get("query_success") is False, data
+        assert data.get("results", {}).get("message"), data
+    print("✓ query-info 空列表 / 空提问返回可解释失败")
+
+
 def _plan_trip_reply(payload_text):
     module = _load_skill_module("plan-trip")
 
