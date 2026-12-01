@@ -135,6 +135,11 @@ class MemoryManager:
         self.long_term = create_long_term_memory(user_id, storage_path)
         # 长期记忆总结缓存：同一会话内其它会话的历史未变化时不再重复调用 LLM
         self._summary_cache: tuple[tuple, str] | None = None
+        # 写缓存时的共享会话版本（aligo:sessver）：删除会话 / 末轮删除 /
+        # 导入会推进它。冷却期与读失败回退不再校验窗口指纹，必须用版本
+        # 确认缓存没有跨越一次删除，否则其它 worker 会把含已删会话内容的
+        # 旧总结继续注入上下文
+        self._summary_cache_version: str | None = None
         # 总结失败后的短时冷却：避免模型持续报错时每轮都重试
         self._summary_failure_until = 0.0
         # 上一次跨会话总结是否因读取 / 模型失败拿不到内容（区别于「真的
@@ -304,6 +309,7 @@ class MemoryManager:
         期内该方法还会原样返回未校验窗口的旧缓存，必须在删除路径显式失效。
         """
         self._summary_cache = None
+        self._summary_cache_version = None
         self._summary_failure_until = 0.0
         self.last_summary_unavailable = False
         self._recent_summary_cache = None
@@ -779,6 +785,25 @@ class MemoryManager:
             ]
         return history_from_other_sessions, trip_history
 
+    def _summary_cache_with_version(self) -> str | None:
+        """冷却 / 读失败回退用的长期总结缓存值：跨越删除版本则丢弃。
+
+        这两条回退路径不重读窗口指纹，只能靠共享会话版本发现「缓存生成
+        之后发生过会话删除 / 末轮删除 / 导入」。版本不可读（未配置 Redis
+        或读取失败）时保持旧行为回退缓存；缓存版本与当前版本不同则视为
+        过期，返回 None 让调用方按「暂时不可用」处理。
+        """
+        cached = self._summary_cache
+        if cached is None:
+            return None
+        try:
+            current = read_session_cache_version(str(self.user_id or ""))
+        except Exception:  # noqa: BLE001 - 版本不可读按旧行为回退
+            current = None
+        if current is not None and self._summary_cache_version != current:
+            return None
+        return cached[1]
+
     async def get_long_term_summary_async(self, max_messages: int = 50) -> str:
         """
         使用LLM总结长期聊天历史（异步版本）
@@ -800,19 +825,28 @@ class MemoryManager:
         # 从上下文里消失 60 秒（与 get_recent_summary_async 的先缓存后
         # 冷却口径一致）
         if time.monotonic() < self._summary_failure_until:
-            cached = self._summary_cache
             # 冷却期只有「完全没有摘要」才算不可用；返回旧缓存时内容仍
-            # 存在，不能让调用方同时看到 has_chat_summary 与 unavailable
-            self.last_summary_unavailable = cached is None
-            return cached[1] if cached is not None else ""
+            # 存在，不能让调用方同时看到 has_chat_summary 与 unavailable。
+            # 缓存跨越了删除 / 导入的共享版本时按过期处理（见 helper）
+            cached_value = self._summary_cache_with_version()
+            self.last_summary_unavailable = cached_value is None
+            return cached_value or ""
 
         # 聊天窗口 / 行程查询是阻塞 IO（JSON 文件、PostgreSQL 网络往返），
         # 放到线程池执行：留在事件循环线程会冻结同进程所有 SSE 流，
         # 即使随后命中总结缓存或走空历史提前返回
+        def _read_inputs_and_version() -> tuple[list[Any], list[Any], str | None]:
+            inputs = self._summary_inputs()
+            # 共享版本与窗口读取同批在线程池完成：缓存写入前记录生成时的
+            # 版本，冷却 / 读失败回退据此判断是否跨越删除
+            return (*inputs, read_session_cache_version(str(self.user_id or "")))
+
         try:
-            history_from_other_sessions, trip_history = await asyncio.to_thread(
-                self._summary_inputs
-            )
+            (
+                history_from_other_sessions,
+                trip_history,
+                shared_version,
+            ) = await asyncio.to_thread(_read_inputs_and_version)
         except Exception as exc:  # noqa: BLE001 - 摘要失败不阻断对话
             # 存储异常原文可能内嵌 DSN / 本机路径：先脱敏再落日志，
             # 与存储层「记录 / 抛出前统一 redact」的口径一致
@@ -823,10 +857,11 @@ class MemoryManager:
                 "读取总结输入失败，跳过摘要: %s", redact_secret(exc)
             )
             # 冷却期内不再发起阻塞查询：有成功总结时回退到它，避免一次
-            # 瞬时失败让跨会话事实整段消失；没有缓存仍返回空
-            cached = self._summary_cache
-            self.last_summary_unavailable = cached is None
-            return cached[1] if cached is not None else ""
+            # 瞬时失败让跨会话事实整段消失；没有缓存仍返回空。跨越删除
+            # 版本的缓存同样丢弃（见 helper）
+            cached_value = self._summary_cache_with_version()
+            self.last_summary_unavailable = cached_value is None
+            return cached_value or ""
 
         # 如果既没有聊天记录也没有行程记录，直接返回
         if not history_from_other_sessions and not trip_history:
@@ -990,6 +1025,7 @@ class MemoryManager:
                 summary = summary[:_LONG_TERM_SUMMARY_MAX_CHARS]
             if summary:
                 self._summary_cache = (fingerprint, summary)
+                self._summary_cache_version = shared_version
                 self._summary_failure_until = 0.0
                 self.last_summary_unavailable = False
             else:

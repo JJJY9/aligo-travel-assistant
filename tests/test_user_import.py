@@ -1244,6 +1244,70 @@ def test_import_batch_metadata_rollback_zeroes_counts(monkeypatch):
     print("✓ 元数据批失败回滚后计数不虚报")
 
 
+def test_partial_import_still_discards_restored_tombstones(monkeypatch):
+    """元数据段失败（消息已提交）也要解除恢复消息的墓碑。
+
+    否则用户按提示重跑时消息已去重（新增 0），墓碑永远不解禁——恢复的
+    轮次只存在于面板 / 长期记忆，模型上下文永远缺这一轮。
+    """
+    from config import STORAGE_CONFIG
+
+    from context import storage as storage_module
+    from utils.user_import import PartialImportError, import_user_data
+
+    calls: list[tuple[str, str, set[str]]] = []
+    monkeypatch.setitem(
+        STORAGE_CONFIG, "redis_url", "redis://example.invalid:6379/0"
+    )
+    monkeypatch.setattr(
+        storage_module,
+        "discard_short_term_tombstones",
+        lambda session_id, user_id, content_ids: calls.append(
+            (str(session_id), str(user_id), set(content_ids))
+        ),
+    )
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "要去上海",
+                "timestamp": "2026-11-01T09:00:00",
+                "session_id": "s1",
+            },
+            {
+                "role": "assistant",
+                "content": "好的",
+                "timestamp": "2026-11-01T09:00:01",
+                "session_id": "s1",
+            },
+        ],
+        "session_titles": {"s1": "上海出差"},
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == []
+    store = _real_store("u-partial-tomb")
+    original_titles = store.set_session_titles
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("模拟标题写入失败")
+
+    monkeypatch.setattr(store, "set_session_titles", boom)
+    with pytest.raises(PartialImportError):
+        import_user_data(store, sections)
+    assert len(store.get_chat_history(session_id="s1")) == 2, (
+        "消息段已提交，部分成功状态成立"
+    )
+    assert len(calls) == 1 and calls[0][0] == "s1" and calls[0][2], (
+        "消息落库成功即应解除墓碑，不能等整次导入成功"
+    )
+    # 修复元数据写入后重跑：消息去重为 0 新增，但墓碑已在首次解禁
+    monkeypatch.setattr(store, "set_session_titles", original_titles)
+    counts = import_user_data(store, sections)
+    assert counts["messages_added"] == 0
+    assert len(calls) == 1, "0 新增的幂等重导不再重复解禁"
+    print("✓ 部分成功的导入同样解除恢复消息墓碑")
+
+
 def test_import_duplicate_message_counts():
     """同一会话里重复的相同提问：按出现次数补齐，不多也不少。"""
     payload = {
@@ -2585,6 +2649,101 @@ def test_runner_rollback_failure_reports_failure(monkeypatch):
     assert any("回滚失败" in item for item in result["rollback_errors"]), result
     assert not any("回滚失败" in item for item in result["skipped"]), result
     print("✓ CLI 恢复回滚失败 → ok=false / 退出码 1")
+
+
+def test_cli_import_warns_when_tombstone_channel_unavailable(monkeypatch):
+    """共享墓碑不可用时恢复照常执行，但输出必须提示「可能写回刚删除的会话」。"""
+    from utils import tombstones
+
+    monkeypatch.setattr(
+        tombstones, "tombstone_checks_available", lambda force=False: False
+    )
+    payload = _export_payload()
+    path = _write_json(payload)
+    store = _real_store("u-cli-tombwarn")
+    code, out = _run_import(monkeypatch, "u-cli-tombwarn", path, store, as_json=True)
+    result = json.loads(out)
+    assert code == 0, out
+    assert result["tombstone_check_unavailable"] is True, result
+    assert any(
+        "无法检查共享删除墓碑" in warning
+        for warning in result.get("warnings", [])
+    ), result
+    assert not any(
+        "无法检查共享删除墓碑" in item for item in result.get("skipped", [])
+    ), "提示不能混进跳过清单"
+
+    store2 = _real_store("u-cli-tombwarn2")
+    code2, out2 = _run_import(
+        monkeypatch, "u-cli-tombwarn2", path, store2, as_json=False
+    )
+    assert code2 == 0, out2
+    assert "无法检查共享删除墓碑" in out2, out2
+    print("✓ 墓碑通道不可用时 CLI 恢复给出提示")
+
+
+def test_cli_import_no_warning_when_tombstone_channel_available(monkeypatch):
+    """墓碑通道可用时不产生额外说明（避免每次恢复都刷提示）。"""
+    from utils import tombstones
+
+    monkeypatch.setattr(
+        tombstones, "tombstone_checks_available", lambda force=False: True
+    )
+    payload = _export_payload()
+    path = _write_json(payload)
+    store = _real_store("u-cli-tombok")
+    code, out = _run_import(monkeypatch, "u-cli-tombok", path, store, as_json=True)
+    result = json.loads(out)
+    assert code == 0, out
+    assert result["tombstone_check_unavailable"] is False, result
+    assert not any(
+        "无法检查共享删除墓碑" in warning
+        for warning in result.get("warnings", [])
+    ), result
+    print("✓ 墓碑通道可用时不产生额外提示")
+
+
+def test_cli_import_partial_failure_still_rolls_back_late_deleted(monkeypatch):
+    """CLI 导入部分成功（消息已提交、随后失败）也要回滚迟到删除的会话。"""
+    from utils import tombstones
+    from utils import user_import as user_import_module
+    from utils.errors import PartialImportError
+
+    payload = {
+        "chat_history": [
+            {"role": "user", "content": "恢复期间被删", "session_id": "s-late"}
+        ]
+    }
+    path = _write_json(payload)
+    store = _real_store("u-cli-partial-late")
+    flags = {"late": False}
+    original_import = user_import_module.import_user_data
+
+    def import_then_fail(store_obj, sections, **kwargs):
+        counts = original_import(store_obj, sections, **kwargs)
+        flags["late"] = True
+        raise PartialImportError(
+            "模拟元数据写入失败",
+            int(counts.get("messages_added") or 0),
+            0,
+        )
+
+    monkeypatch.setattr(user_import_module, "import_user_data", import_then_fail)
+    monkeypatch.setattr(
+        tombstones,
+        "is_sessions_deleted",
+        lambda user_id, session_ids: (
+            {"s-late"} if flags["late"] else set()
+        ),
+    )
+    code, out = _run_import(
+        monkeypatch, "u-cli-partial-late", path, store, as_json=True
+    )
+    assert code == 1, out
+    assert store.get_chat_history(session_id="s-late") == [], (
+        "部分成功路径同样要回滚写入期间被删除的会话"
+    )
+    print("✓ CLI 导入部分失败时仍回滚迟到删除的会话")
 
 
 def test_cli_import_rollback_counts_only_applied_entries(monkeypatch):

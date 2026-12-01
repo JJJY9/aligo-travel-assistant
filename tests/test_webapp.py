@@ -4608,6 +4608,53 @@ def test_delete_last_turn_emptying_session_clears_execution_checkpoints(monkeypa
     print("✓ 删空会话清理执行检查点、未删空保留")
 
 
+def test_delete_last_turn_future_messages_not_mistaken_as_empty(monkeypatch):
+    """剩余消息全为未来时间戳时不能误判删空、提前清理执行检查点。"""
+    from datetime import datetime, timedelta
+
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    called: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        server_module,
+        "clear_session_checkpoints",
+        lambda u, s: called.append((u, s)) or 0,
+    )
+    client = _client()
+    user_id = _unique_user("web_test_ckpt_future")
+    future = (datetime.now() + timedelta(days=365)).isoformat()
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            store.add_chat_message("user", "未来问一", "s-fut", timestamp=future)
+            store.add_chat_message(
+                "assistant", "未来答一", "s-fut", timestamp=future
+            )
+            store.add_chat_message("user", "未来问二", "s-fut", timestamp=future)
+            store.add_chat_message(
+                "assistant", "未来答二", "s-fut", timestamp=future
+            )
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+
+        response = client.delete(
+            "/api/sessions/s-fut/last-turn",
+            params={"user_id": user_id, "expect": "未来问二"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["removed"] == 2, response.text
+        assert called == [], (
+            "limit 读过滤未来时间戳，删空判定必须用不限读复核，"
+            "否则会话仍有历史却提前清理检查点"
+        )
+    finally:
+        _cleanup(user_id)
+    print("✓ 未来时间戳余量不会误判删空")
+
+
 def test_delete_session_and_last_turn_invalidate_summary_caches(monkeypatch):
     """删除会话 / 末轮后摘要缓存失效：失败冷却期旧摘要不得回放已删内容。"""
     from context.memory_manager import MemoryManager
@@ -7921,6 +7968,61 @@ def test_import_rolls_back_sessions_deleted_during_write(monkeypatch):
     finally:
         _cleanup(user_id)
     print("✓ /api/import 回滚恢复写入期间被删除的会话")
+
+
+def test_import_partial_failure_still_rolls_back_late_deleted(monkeypatch):
+    """导入中途失败（消息已提交）：迟到删除回滚不能跳过，删除不能被撤销。"""
+    from context.storage import create_long_term_memory
+    from utils import user_import as user_import_module
+    from utils.errors import PartialImportError
+
+    client = _client()
+    user_id = _unique_user("web_test_import_partial_late")
+    state = client.app.state.aligo
+    flags = {"late": False}
+    monkeypatch.setattr(
+        state,
+        "is_recently_deleted",
+        lambda uid, sid: uid == user_id and sid == "s-partial" and flags["late"],
+    )
+    original_import = user_import_module.import_user_data
+
+    def import_then_fail(store, sections, **kwargs):
+        counts = original_import(store, sections, **kwargs)
+        flags["late"] = True
+        raise PartialImportError(
+            "模拟元数据写入失败",
+            int(counts.get("messages_added") or 0),
+            0,
+        )
+
+    monkeypatch.setattr(user_import_module, "import_user_data", import_then_fail)
+    backup = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "恢复期间被删",
+                "session_id": "s-partial",
+            }
+        ]
+    }
+    try:
+        response = client.post(
+            "/api/import", params={"user_id": user_id}, json={"backup": backup}
+        )
+        assert response.status_code == 503, response.text
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            assert store.get_chat_history(session_id="s-partial") == [], (
+                "部分成功路径同样要回滚写入期间被删除的会话"
+            )
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+    finally:
+        _cleanup(user_id)
+    print("✓ 导入部分失败时仍回滚迟到删除的会话")
 
 
 def test_import_rollback_failure_reports_not_ok(monkeypatch):
@@ -12898,6 +13000,44 @@ def test_mark_deleted_force_during_tombstone_cooldown():
     print("✓ 删除会话在墓碑冷却期内仍强制写共享墓碑与纪元")
 
 
+def test_delete_session_bumps_shared_cache_version(monkeypatch):
+    """整会话删除推进跨进程会话版本：其它 worker 的滚动摘要不能再回放。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    versions: list[str] = []
+    monkeypatch.setattr(
+        server_module,
+        "bump_session_cache_version",
+        lambda user_id: versions.append(user_id) or True,
+    )
+    client = _client()
+    user_id = _unique_user("web_test_sessver_delete")
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            store.add_chat_turn("问", "答", "s-ver")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        deleted = client.delete(
+            "/api/sessions/s-ver", params={"user_id": user_id}
+        )
+        assert deleted.status_code == 200, deleted.text
+        assert versions == [user_id], "整会话删除必须推进共享会话版本"
+
+        versions.clear()
+        missing = client.delete(
+            "/api/sessions/s-never-existed", params={"user_id": user_id}
+        )
+        assert missing.status_code == 200, missing.text
+        assert versions == [], "从未存在的会话删除没有可失效的内容"
+    finally:
+        _cleanup(user_id)
+    print("✓ 整会话删除推进共享缓存版本（同 id 重建不继承旧摘要）")
+
+
 def test_shared_tombstone_not_overwritten_by_other_instance():
     """SET NX：重复标记不覆盖其它实例的墓碑，回滚只撤销自己的 token。"""
 
@@ -12945,6 +13085,84 @@ def test_shared_tombstone_not_overwritten_by_other_instance():
     assert key not in shared.data
     assert state_b.is_recently_deleted("u-nx", "s-nx") is False
     print("✓ 共享墓碑按 token 归属（NX 不覆盖 / 回滚只删自己的）")
+
+
+def test_failed_delete_with_foreign_tombstone_clears_local_copy(monkeypatch):
+    """并发删除失败：只撤销本请求的本地墓碑，不回写对方已撤销的共享墓碑。"""
+
+    class _FakeRedis:
+        def __init__(self):
+            self.data = {}
+
+        def set(self, key, value, nx=False, ex=None):
+            if nx and key in self.data:
+                return None
+            self.data[key] = value
+            return True
+
+        def exists(self, key):
+            return int(key in self.data)
+
+        def delete(self, key):
+            self.data.pop(key, None)
+            return 1
+
+        def eval(self, script, numkeys, *args):
+            key, expected = args[0], args[1]
+            if self.data.get(key) == expected:
+                self.data.pop(key, None)
+                return 1
+            return 0
+
+    from webapp import server as server_module
+
+    class _FailingStore:
+        def get_chat_history(self, session_id=None, limit=None):
+            return [{"role": "user", "content": "仍在"}]
+
+        def delete_chat_session(self, session_id):
+            raise RuntimeError("store temporarily down")
+
+    shared = _FakeRedis()
+    app_a = create_app(model=UsageTrackingModel(_FakeModel()))
+    state_a = app_a.state.aligo
+    state_a._redis_client = shared
+    state_a._tombstones_shared = True
+    foreign = create_app(model=UsageTrackingModel(_FakeModel())).state.aligo
+    foreign._redis_client = shared
+    foreign._tombstones_shared = True
+
+    user_id = _unique_user("web_test_foreign_tomb_rollback")
+    session_id = "s-foreign"
+    token_foreign = foreign.mark_deleted(user_id, session_id)
+    key = f"aligo:deleted:{user_id}:{session_id}"
+    assert shared.data.get(key) == token_foreign
+
+    monkeypatch.setattr(
+        server_module,
+        "_open_long_term",
+        lambda user_id, strict=True, allow_quarantined=False: _FailingStore(),
+    )
+    try:
+        response = TestClient(app_a).delete(
+            f"/api/sessions/{session_id}", params={"user_id": user_id}
+        )
+        assert response.status_code == 503, response.text
+        assert state_a.has_local_tombstone(user_id, session_id) is False, (
+            "删除失败时必须撤销本请求刚写的本地墓碑"
+        )
+        assert shared.data.get(key) == token_foreign, (
+            "撤销本请求墓碑不能误删其它实例的共享墓碑"
+        )
+
+        # 对方随后回滚删除并撤销共享墓碑：本实例不能再把本地墓碑补写回去
+        foreign.unmark_deleted(user_id, session_id, token_foreign)
+        assert key not in shared.data
+        assert state_a.is_recently_deleted(user_id, session_id) is False
+        assert key not in shared.data, "本实例不得把已撤销的删除重新固化"
+    finally:
+        _cleanup(user_id)
+    print("✓ 并发删除失败后本地墓碑正确回滚，不固化对方的回滚")
 
 
 def test_successful_delete_reasserts_shared_tombstone():

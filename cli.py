@@ -1020,14 +1020,27 @@ class AligoCLI:
                         self.memory_manager, "session_deleted", None
                     )
                     if callable(deleted_check):
+                        # force=True：一次瞬时 Redis 故障后的 60 秒失败冷却
+                        # 不能让删除复查盲读放行，否则恢复后的共享墓碑被
+                        # 忽略，本轮仍会写出幽灵行程 / 偏好
                         try:
-                            deleted = await asyncio.to_thread(deleted_check)
+                            deleted = await asyncio.to_thread(
+                                deleted_check, force=True
+                            )
                         except asyncio.CancelledError:
                             # 回合已落库、延迟提交尚未发生：取消（Ctrl-C）
                             # 不能静默丢弃偏好 / 行程负载——下一轮 reply 的
                             # 入口会清空暂存。先按「未删除」完成提交，再把
                             # 取消留给上层循环回到提示符
                             pending_cancel = True
+                        except TypeError:
+                            # 无 force 参数的测试替身 / 旧实现：退回无参调用
+                            try:
+                                deleted = await asyncio.to_thread(deleted_check)
+                            except asyncio.CancelledError:
+                                pending_cancel = True
+                            except Exception:  # noqa: BLE001 - 状态不明按未删除
+                                deleted = False
                         except Exception:  # noqa: BLE001 - 状态不明按未删除
                             deleted = False
                     if deleted:
@@ -4650,7 +4663,7 @@ def run_user_import_standalone(
     # 共享 Redis 墓碑（Web 的进程内墓碑表不跨进程），未配置 REDIS_URL 时
     # 无法感知其它进程刚删除的会话。
     from utils.session_ids import RESERVED_SESSION_IDS
-    from utils.tombstones import is_sessions_deleted
+    from utils.tombstones import is_sessions_deleted, tombstone_checks_available
     from utils.user_import import (
         _store_export_snapshot,
         drop_sessions,
@@ -4667,6 +4680,10 @@ def run_user_import_standalone(
         if trip.get("session_id")
     }
     deleted_sessions = is_sessions_deleted(user_id, candidate_sessions)
+    # 共享墓碑通道不可用（未配置 REDIS_URL / Redis 读取失败 / 冷却）时，
+    # 上面的「未删除」结论只是 fail-open：必须提示用户，否则面板刚删除
+    # 的会话会被备份静默恢复。提示性字段，不影响恢复结果与退出码
+    tombstone_check_unavailable = not tombstone_checks_available()
     skipped_sessions = {
         session_id
         for session_id in candidate_sessions
@@ -4754,6 +4771,10 @@ def run_user_import_standalone(
                 # 写库期间其它实例可能删除某个会话：最后再查一次共享墓碑
                 # 并整会话回滚，避免迟到的删除被恢复写回
                 late_deleted = is_sessions_deleted(user_id, active_sessions)
+                if not tombstone_checks_available():
+                    # 写库期间墓碑通道失效：迟到复查同样是 fail-open，
+                    # 输出口径与预检查阶段保持一致
+                    tombstone_check_unavailable = True
                 rolled_back_sessions: set[str] = set()
                 for session_id in sorted(late_deleted):
                     try:
@@ -4802,6 +4823,25 @@ def run_user_import_standalone(
 
                 bump_session_cache_version(user_id)
         except PartialImportError as exc:
+            # 部分成功（消息段已提交、后续段失败）也要执行迟到删除回滚：
+            # 写入期间被其它实例 / CLI 删除的会话不能把消息永久写回。
+            # applied 不计（异常路径未知），重跑幂等、失败文案口径不变
+            if not dry_run:
+                for session_id in sorted(
+                    is_sessions_deleted(user_id, active_sessions)
+                ):
+                    try:
+                        store.delete_chat_session(str(session_id))
+                    except Exception as rollback_exc:  # noqa: BLE001 - 尽力回滚
+                        rollback_failures.append(
+                            f"会话 {session_id} 在恢复写入期间被删除，"
+                            f"回滚失败：{rollback_exc}"
+                        )
+                    else:
+                        errors.append(
+                            f"会话 {session_id} 在恢复写入期间被删除，"
+                            "已回滚其消息"
+                        )
             # 已提交的部分必须如实报告：只说「失败」会让用户以为整份
             # 没导入而换文件 / 丢弃备份，数据停留在半份状态
             action = "预览" if dry_run else "写入"
@@ -4839,6 +4879,14 @@ def run_user_import_standalone(
             "没有可恢复的数据（备份中的会话均处于墓碑期或使用了保留字，"
             f"已全部跳过）{f'（{detail}）' if detail else ''}"
         )
+    if tombstone_check_unavailable:
+        # 并入「说明」区（不放进 skipped / errors：它不是被跳过的条目）
+        parse_warnings = [
+            *parse_warnings,
+            "本次无法检查共享删除墓碑（REDIS_URL 未配置或读取失败），"
+            "刚在 Web 面板删除的会话可能被备份恢复写回；"
+            "如刚删除过会话，请刷新面板确认",
+        ]
     if as_json:
         print(
             json.dumps(
@@ -4848,6 +4896,7 @@ def run_user_import_standalone(
                     "path": json_path,
                     "dry_run": dry_run,
                     "skip_knowledge": skip_knowledge,
+                    "tombstone_check_unavailable": tombstone_check_unavailable,
                     **counts,
                     **({"recovery_incomplete": True} if incomplete else {}),
                     **({"knowledge_error": knowledge_error} if knowledge_error else {}),
@@ -6275,6 +6324,15 @@ def run_session_delete_standalone(
     from utils.execution_checkpoint import clear_session_checkpoints
 
     clear_session_checkpoints(user_id, session_id)
+    # 本进程的摘要缓存随会话对象释放；其它 worker 的滚动摘要（含刚删除
+    # 会话内容）需要共享会话版本失效——与 Web DELETE / 删除最后一轮同口径。
+    # 未配置 Redis 时为 no-op，函数自身不抛异常
+    try:
+        from context.storage import bump_session_cache_version
+
+        bump_session_cache_version(user_id)
+    except Exception:  # noqa: BLE001 - 版本推进失败不影响删除结果
+        pass
     if as_json:
         print(
             json.dumps(

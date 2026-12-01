@@ -1335,6 +1335,64 @@ def test_deferred_memory_only_written_after_commit():
     print("✓ 延迟记忆写入只在 commit 后落库（真实编排器）")
 
 
+def test_deferred_commit_clears_trip_links_when_session_deleted_mid_write():
+    """复查与写入之间会话被删除：提交后定向清空晚到写入的行程链接。"""
+    memory = _StubMemory()
+    forces: list[bool] = []
+
+    def _session_deleted(force: bool = False) -> bool:
+        forces.append(bool(force))
+        return True
+
+    memory.session_deleted = _session_deleted  # type: ignore[attr-defined]
+
+    class _EventAgent(_StubAgent):
+        async def reply(self, x):
+            return Msg(
+                name=self.name,
+                content=json.dumps(
+                    {
+                        "status": "success",
+                        "destination": "杭州",
+                        "start_date": "2026-03-11",
+                    },
+                    ensure_ascii=False,
+                ),
+                role="assistant",
+            )
+
+    class _PlanAgent(_StubAgent):
+        async def reply(self, x):
+            return Msg(
+                name=self.name,
+                content=json.dumps(
+                    {"itinerary": {"title": "T"}}, ensure_ascii=False
+                ),
+                role="assistant",
+            )
+
+    orchestrator = OrchestrationAgent(
+        agent_registry={
+            "event_collection": _EventAgent("event_collection"),
+            "itinerary_planning": _PlanAgent("itinerary_planning"),
+        },
+        memory_manager=memory,
+    )
+    schedule = [
+        {"agent_name": "event_collection", "priority": 1},
+        {"agent_name": "itinerary_planning", "priority": 1},
+    ]
+    asyncio.run(orchestrator.reply(_intent(schedule), defer_memory=True))
+    assert asyncio.run(orchestrator.commit_deferred_memory()) is True
+    assert forces == [True], "提交后复查必须跳过失败冷却"
+    trips = memory.long_term.get_trip_history()
+    assert len(trips) == 1, trips
+    assert trips[0]["session_id"] is None, (
+        "会话已删除时，晚到写入的行程链接必须清空（行程本身保留）"
+    )
+    print("✓ 延迟记忆提交后复查墓碑并清空已删除会话的行程链接")
+
+
 def test_deferred_memory_commit_respects_epoch():
     """暂存负载带纪元：迟到的上一轮回调不能提交新一轮的负载。"""
     memory = _StubMemory()

@@ -878,6 +878,11 @@ class OrchestrationAgent(AgentBase):
 
         async def _commit() -> bool:
             await asyncio.to_thread(self._update_memory, intention_data, results)
+            # 复查与写入之间会话仍可能被删除（TOCTOU）：删除方清空的行程
+            # 链接会被本次晚到的写入重新指回已删除会话。写后再查一次墓碑，
+            # 命中时定向清空链接（只清链接、不删行程）。复查/清理失败按
+            # 「未删除」处理，不把已成功写入的记忆报成失败
+            await asyncio.to_thread(self._clear_deleted_session_trip_links)
             return True
 
         task = asyncio.ensure_future(_commit())
@@ -902,6 +907,51 @@ class OrchestrationAgent(AgentBase):
             return
         self._deferred_memory = None
         self._deferred_epoch = None
+
+    def _clear_deleted_session_trip_links(self) -> None:
+        """提交后复查墓碑：会话已被删除则清空本次晚到写入的行程会话链接。
+
+        删除方先落墓碑再清链接，但复查与 ``_update_memory`` 写入之间的
+        竞态会让新增 / 去重更新把链接重新指回已删除会话（面板出现永远
+        打不开的「查看对应对话」）。这里只做定向清理，不清会话消息、偏好
+        或其它行程；任何失败都按「未删除」处理，不影响已提交的记忆。
+        """
+        memory = getattr(self, "memory_manager", None)
+        if memory is None:
+            return
+        check = getattr(memory, "session_deleted", None)
+        if not callable(check):
+            return
+        try:
+            try:
+                deleted = bool(check(force=True))
+            except TypeError:
+                # 无 force 参数的测试替身 / 旧实现：退回无参调用
+                deleted = bool(check())
+        except Exception:  # noqa: BLE001 - 状态不明按未删除处理
+            return
+        if not deleted:
+            return
+        long_term = getattr(memory, "long_term", None)
+        clear_links = getattr(long_term, "clear_session_trip_links", None)
+        session_id = str(getattr(memory, "session_id", "") or "")
+        if not callable(clear_links) or not session_id:
+            return
+        try:
+            cleared = int(clear_links(session_id) or 0)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响已落库记忆
+            logger.warning(
+                "清空已删除会话的行程链接失败（会话 %s）：%s",
+                self._session_scope_text(),
+                redact_paths(exc),
+            )
+            return
+        if cleared:
+            logger.info(
+                "会话已删除：清空 %d 条行程的会话链接（会话 %s）",
+                cleared,
+                self._session_scope_text(),
+            )
 
     @staticmethod
     def _agent_dialogue_item(item: Any) -> Any:

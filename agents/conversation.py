@@ -899,12 +899,24 @@ class ConversationRuntime:
         self._schedule_deferred_commit(epoch=deferred_epoch)
 
     def _session_deleted_now(self) -> bool:
-        """提交延迟记忆前复查共享墓碑（读取失败按未删除处理，保真优先）。"""
+        """提交延迟记忆前复查共享墓碑（读取失败按未删除处理，保真优先）。
+
+        ``force=True`` 跳过墓碑模块的失败冷却：一次瞬时 Redis 故障后的
+        60 秒冷却期内，非 force 读取会直接返回「未删除」而不触达 Redis，
+        删除方稍后恢复的共享墓碑被静默放行，延迟写入仍会产出幽灵行程。
+        与 ``persist_guard`` / 检查点复查的既定口径一致。
+        """
         check = getattr(self.memory, "session_deleted", None)
         if not callable(check):
             return False
         try:
-            return bool(check())
+            return bool(check(force=True))
+        except TypeError:
+            # 无 force 参数的测试替身 / 旧实现：退回无参调用
+            try:
+                return bool(check())
+            except Exception:  # noqa: BLE001 - 状态不明按未删除处理
+                return False
         except Exception:  # noqa: BLE001 - 状态不明按未删除处理
             return False
 

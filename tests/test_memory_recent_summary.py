@@ -399,6 +399,42 @@ def test_summary_accepts_normal_json_like_text():
     print("✓ 正常摘要不被误判为错误体")
 
 
+def test_long_term_summary_cooldown_discards_cache_across_delete():
+    """冷却期回退缓存必须校验共享会话版本：删除后不能注入旧总结。"""
+    import time as _time
+
+    import pytest
+
+    from context import memory_manager as mm
+
+    mp = pytest.MonkeyPatch()
+    try:
+        manager = MemoryManager.__new__(MemoryManager)
+        manager.user_id = "u-ver"
+        manager.llm_model = object()
+        manager._summary_cache = ((1,), "SECRET-A")
+        manager._summary_cache_version = "0"
+        manager._summary_failure_until = _time.monotonic() + 60
+        manager.last_summary_unavailable = False
+
+        mp.setattr(mm, "read_session_cache_version", lambda user_id: "1")
+        assert asyncio.run(manager.get_long_term_summary_async()) == ""
+        assert manager.last_summary_unavailable is True, (
+            "跨越删除版本的缓存必须按不可用处理，不能继续注入意图上下文"
+        )
+
+        manager._summary_cache_version = "1"
+        manager.last_summary_unavailable = False
+        assert asyncio.run(manager.get_long_term_summary_async()) == "SECRET-A"
+
+        # 版本不可读（未配置 Redis / 读取失败）保持旧行为：仍回退缓存
+        mp.setattr(mm, "read_session_cache_version", lambda user_id: None)
+        assert asyncio.run(manager.get_long_term_summary_async()) == "SECRET-A"
+    finally:
+        mp.undo()
+    print("✓ 长期总结冷却期回退校验共享会话版本")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -416,4 +452,5 @@ if __name__ == "__main__":
     test_long_term_summary_flags_unavailable_on_store_failure()
     test_invalidate_all_summary_caches_clears_cooldown_cache()
     test_summary_trip_window_uses_dates_not_insertion_order()
+    test_long_term_summary_cooldown_discards_cache_across_delete()
     print("\n全部通过")

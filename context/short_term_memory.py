@@ -609,10 +609,19 @@ local applied = KEYS[2]
 local seen = KEYS[3]
 local tomb = KEYS[4]
 local seenq = KEYS[5]
+local deleted = KEYS[6]
 local window = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local tomb_ttl = tonumber(ARGV[3])
 local pushed = 0
+
+-- 会话删除墓碑与追加在同一脚本里原子检查：故障重放的「检查未删除 → 批量
+-- EVAL」之间删除方可能已清空会话键，晚到的重放会把已删除对话重新写回。
+-- 删除进行中（墓碑有效）一律拒绝追加，与 Python 侧的预检查同语义。
+-- KEYS[6] 缺省（旧调用方 / 测试直接传 5 个键）时保持旧行为
+if deleted and redis.call('EXISTS', deleted) == 1 then
+  return 0
+end
 
 -- 升级前的 seen 集合没有配套队列：一次性按任意顺序接管现有指纹（沿用
 -- seen 的剩余 TTL），此后每次追加都能按队列修剪。必须放在推送循环之前：
@@ -1073,6 +1082,54 @@ class ShortTermMemory:
         logger.info("Truncated last turn from short-term memory (%s messages)", count)
         return count
 
+    def remove_turn(self, expect: str | None, turn_id: str | None) -> int:
+        """按回合身份删除窗口中的一轮（无论它是否仍是末尾），返回删除条数。
+
+        「删除最后一轮」的长期删除与短期截断是两步：两步之间另一实例 /
+        标签页可能已追加新消息，末尾不再是被删轮次，``truncate_last_turn``
+        只按末尾匹配会放弃清理，已删除问答继续进入模型上下文。这里按
+        用户提问的内容 + 回合 id 定位具体一轮并精确删除（存在相邻助手时
+        一并删除）。回合 id 为空时不做任何删除，调用方退回末尾匹配。
+        """
+        if not isinstance(turn_id, str) or not turn_id or not self.messages:
+            return 0
+        target = expect.strip() if expect is not None else None
+        for index, message in enumerate(self.messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            if target is not None and str(message.get("content", "")).strip() != target:
+                continue
+            metadata = message.get("metadata")
+            got = (
+                str(metadata.get("client_turn_id") or "")
+                if isinstance(metadata, dict)
+                else ""
+            )
+            assistant = (
+                self.messages[index + 1]
+                if index + 1 < len(self.messages)
+                and isinstance(self.messages[index + 1], dict)
+                and self.messages[index + 1].get("role") == "assistant"
+                else None
+            )
+            assistant_id = ""
+            if assistant is not None:
+                meta = extract_turn_meta(assistant.get("content") or "")
+                if isinstance(meta, dict):
+                    assistant_id = str(meta.get("client_turn_id") or "")
+            # 用户消息通常在暂存时带回合 id；回填 / 旧数据只有助手 _meta。
+            # 两边都没有 id 时无法确认这一轮就是目标轮次，保守跳过
+            if got != turn_id and assistant_id != turn_id:
+                continue
+            count = 2 if assistant is not None else 1
+            del self.messages[index : index + count]
+            logger.info(
+                "Removed turn from short-term memory by turn id (%s messages)",
+                count,
+            )
+            return count
+        return 0
+
     def get_statistics(self) -> dict[str, Any]:
         """获取统计信息"""
         return {
@@ -1195,12 +1252,13 @@ class RedisShortTermMemory:
             # 不能镜像这条 Redis 明确没有接收的消息
             return self.client.eval(
                 _ADD_MESSAGES_LUA,
-                5,
+                6,
                 self.key,
                 applied_key(self.key),
                 seen_key(self.key),
                 tomb_key(self.key),
                 seen_queue_key(self.key),
+                self._session_deleted_key(),
                 str(self.max_turns * 2),
                 str(self.ttl_sec),
                 str(max(self.ttl_sec, int(DEFAULT_TOMBSTONE_TTL_SEC))),
@@ -1462,12 +1520,13 @@ class RedisShortTermMemory:
                 arguments.extend([op_id, content_id, mode, stored_payload])
             self.client.eval(
                 _ADD_MESSAGES_LUA,
-                5,
+                6,
                 self.key,
                 applied_key(self.key),
                 seen_key(self.key),
                 tomb_key(self.key),
                 seen_queue_key(self.key),
+                self._session_deleted_key(),
                 *arguments,
             )
             # 这些操作已成功出队、不会再重放，回收对应的去重记录；
@@ -1720,6 +1779,18 @@ class RedisShortTermMemory:
         except (TypeError, ValueError):
             return 0, []
 
+    def _session_deleted_key(self) -> str:
+        """会话删除墓碑键：ADD 脚本据此原子拒绝已删除会话的追加。
+
+        测试替身 / 未带用户身份的旧实例没有共享墓碑可查，使用会话键下
+        永不存在的占位键（EXISTS 恒为 0，保持旧行为）。
+        """
+        if self.user_id and self.session_id:
+            from utils.tombstones import deleted_key
+
+            return deleted_key(self.user_id, self.session_id)
+        return f"{self.key}:__no-session-deletion__"
+
     def _tombstone_ids(self, deleted: list[str]) -> list[str]:
         ids: list[str] = []
         for raw in deleted:
@@ -1883,6 +1954,65 @@ class RedisShortTermMemory:
         # 已清空的对话会从内存里“复活”
         self._fallback.clear()
         logger.info("Redis short-term memory cleared: %s", self.key)
+
+    def remove_turn(self, expect: str | None, turn_id: str | None) -> int:
+        """按回合身份精确删除 Redis 窗口中的一轮（无视其是否为末尾）。
+
+        「删除最后一轮」先删长期记忆、再清短期窗口：两步之间另一实例 /
+        标签页可能已追加新消息，``truncate_last_turn`` 只匹配末尾会放弃
+        清理，已删除的问答继续进入模型上下文。这里在窗口内按「用户提问
+        内容 + 回合 id」定位具体一轮，交给 ``_remember_deleted`` 的
+        Lua 脚本按原文精确 LREM 并写 ``:tomb`` 指纹——原子且不会触碰
+        并发追加的新轮次。回合 id 为空时不做任何删除（调用方退回末尾
+        匹配）；Redis 读失败返回 0（调用方退回 truncate 的故障降级）。
+        """
+        if not isinstance(turn_id, str) or not turn_id:
+            return 0
+        try:
+            raw = self.client.lrange(self.key, 0, -1)
+        except Exception as exc:  # noqa: BLE001 - 退回 truncate 的故障降级
+            logger.warning("读取短期窗口以精确删除回合失败：%s", exc)
+            return 0
+
+        def _decode(item: Any) -> dict[str, Any] | None:
+            try:
+                value = json.loads(item)
+            except (TypeError, ValueError):
+                return None
+            return value if isinstance(value, dict) else None
+
+        target = expect.strip() if expect is not None else None
+        for index, item in enumerate(raw):
+            message = _decode(item)
+            if message is None or message.get("role") != "user":
+                continue
+            if target is not None and str(message.get("content", "")).strip() != target:
+                continue
+            metadata = message.get("metadata")
+            got = (
+                str(metadata.get("client_turn_id") or "")
+                if isinstance(metadata, dict)
+                else ""
+            )
+            assistant = _decode(raw[index + 1]) if index + 1 < len(raw) else None
+            if assistant is not None and assistant.get("role") != "assistant":
+                assistant = None
+            assistant_id = ""
+            if assistant is not None:
+                meta = extract_turn_meta(assistant.get("content") or "")
+                if isinstance(meta, dict):
+                    assistant_id = str(meta.get("client_turn_id") or "")
+            # 用户消息通常在暂存时带回合 id；回填 / 旧数据只有助手 _meta。
+            # 两边都没有 id 时无法确认这一轮就是目标轮次，保守跳过
+            if got != turn_id and assistant_id != turn_id:
+                continue
+            deleted = raw[index : index + (2 if assistant is not None else 1)]
+            # 写墓碑与按原文 LREM 在同一脚本里完成；失败时在线路径会登记
+            # 补写（重放时补删），不会把删除静默丢掉
+            self._remember_deleted([str(entry) for entry in deleted])
+            self._refresh_fallback(self.max_turns * 2)
+            return len(deleted)
+        return 0
 
     def truncate_last_turn(
         self, expect: str | None = None, turn_id: str | None = None

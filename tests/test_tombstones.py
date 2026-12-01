@@ -443,6 +443,48 @@ def test_unmark_without_source_is_single_atomic_delete(monkeypatch):
     assert client.get_calls == [], "空 source 分支不得先 GET"
 
 
+class _EpochFailOnceRedis(_FakeRedis):
+    """SET 成功、纪元 EVAL 第一次抛错的客户端（模拟主从切换 / 瞬断）。"""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_epoch_once = True
+
+    def eval(self, script, numkeys, *keys_and_args):
+        if (
+            self.fail_epoch_once
+            and "DEL" not in script
+            and "ZREMRANGEBYRANK" not in script
+        ):
+            self.fail_epoch_once = False
+            raise ConnectionError("transient connection reset")
+        return super().eval(script, numkeys, *keys_and_args)
+
+
+def test_mark_retries_epoch_after_transient_failure(monkeypatch):
+    """SET 成功、INCR 瞬时失败：跳过冷却重试一次，纪元保护不静默缺失。"""
+    client = _EpochFailOnceRedis()
+    _use_client(monkeypatch, client)
+    assert tombstones.mark_session_deleted("u1", "s1", force=True) is True
+    assert tombstones.get_session_epoch_state("u1", "s1", force=True) == (
+        True,
+        "1",
+    ), "纪元 INCR 失败后应重试一次并成功"
+    print("✓ 纪元写入瞬时失败会重试一次")
+
+
+def test_tombstone_checks_available_reports_channel(monkeypatch):
+    """CLI 备份恢复据此区分「检查过共享墓碑」与「通道不可用」。"""
+    _use_client(monkeypatch, _FakeRedis())
+    assert tombstones.tombstone_checks_available(force=True) is True
+    tombstones.reset_failure_cache()
+    monkeypatch.setattr(
+        storage, "get_shared_redis_client", lambda force=False: None
+    )
+    assert tombstones.tombstone_checks_available() is False
+    print("✓ 墓碑通道可用性可被调用方观测")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -471,6 +513,8 @@ if __name__ == "__main__":
         test_batch_check_honours_single_key_override,
         test_mark_set_failure_still_bumps_epoch,
         test_unmark_without_source_is_single_atomic_delete,
+        test_mark_retries_epoch_after_transient_failure,
+        test_tombstone_checks_available_reports_channel,
     ):
         mp = pytest.MonkeyPatch()
         try:
