@@ -43,6 +43,7 @@ from utils.preference_values import (
     visible_preferences,
 )
 from utils.timestamps import localize_naive, parse_iso_datetime
+from utils.trip_dedupe import trip_id_number
 from utils.trip_export import (
     _MAX_ICS_X_ATTR_CHARS,
     LEGACY_UID_KEY,
@@ -618,6 +619,23 @@ def _store_export_snapshot(store: Any) -> dict[str, Any] | None:
         return None
 
 
+def _require_import_baseline(store: Any) -> dict[str, Any] | None:
+    """导入基线快照；具备 export_snapshot 的 store 读取失败按可重试错误处理。
+
+    ``_store_export_snapshot`` 的 None 回退（只查备份自身）面向没有快照
+    接口的测试替身 / 第三方实现。真实后端读取失败时把存量当作 0，会让
+    合并体积复核低估「恢复后仍可导出」，可能把账号推过 50MB 后永久 413
+    ——这正是合并复核要避免的不可恢复状态。这里区分两者：有接口但读
+    失败 → ``MemoryPersistenceError``（Web 503 / CLI 提示稍后重试）。
+    """
+    snapshot = _store_export_snapshot(store)
+    if snapshot is None and callable(getattr(store, "export_snapshot", None)):
+        raise MemoryPersistenceError(
+            "无法读取账号现有数据，暂时无法核对恢复后导出体积，请稍后重试"
+        )
+    return snapshot
+
+
 def merged_backup_limit_problem(
     store: Any,
     sections: dict[str, Any],
@@ -816,13 +834,13 @@ def merged_backup_limit_problem(
     # 真实导出恒含该键（空 dict 也序列化），同形状计入体积
     statistics["frequent_destinations"] = merged_frequent
     trip_numbers = [
-        int(match.group(1))
-        for match in (
-            re.fullmatch(r"trip_(\d+)", str(trip.get("trip_id") or ""))
+        number
+        for number in (
+            trip_id_number(trip.get("trip_id"))
             for trip in merged_trips
             if isinstance(trip, dict)
         )
-        if match
+        if number is not None
     ]
     created_trip_count = max(0, len(merged_trips) - len(existing_trip_rows))
     # JSON 后端恒写该字段（空行程也序列化 0，与真实导出一致）；只在
@@ -1421,9 +1439,9 @@ def _merged_trip_rows(
             trip_id_text = str(row.get("trip_id") or "")
             if trip_id_text:
                 used_trip_ids.add(trip_id_text)
-            match = re.fullmatch(r"trip_(\d+)", trip_id_text)
-            if match:
-                max_number = max(max_number, int(match.group(1)))
+            number = trip_id_number(trip_id_text)
+            if number is not None:
+                max_number = max(max_number, number)
             key = _trip_merge_key(row)
             if key is not None:
                 index.setdefault(key, idx)
@@ -1455,9 +1473,9 @@ def _merged_trip_rows(
         record.pop(_DROPPED_SESSION_KEY, None)
         max_number += 1
         backup_id = str(record.get("trip_id") or "")
-        match = re.fullmatch(r"trip_(\d+)", backup_id)
-        if match and backup_id not in used_trip_ids:
-            max_number = max(max_number, int(match.group(1)))
+        number = trip_id_number(backup_id)
+        if number is not None and backup_id not in used_trip_ids:
+            max_number = max(max_number, number)
         else:
             record["trip_id"] = f"trip_{max_number}"
         used_trip_ids.add(str(record["trip_id"]))
@@ -1647,13 +1665,13 @@ def sections_limit_problem(
         frequent[key] = frequent.get(key, 0) + 1
     statistics["frequent_destinations"] = frequent
     numbers = [
-        int(match.group(1))
-        for match in (
-            re.fullmatch(r"trip_(\d+)", str(trip.get("trip_id") or ""))
+        number
+        for number in (
+            trip_id_number(trip.get("trip_id"))
             for trip in trip_rows
             if isinstance(trip, dict)
         )
-        if match
+        if number is not None
     ]
     if not pg_shape:
         # JSON 后端的统计恒含该键（空账号也序列化）；PG 的 get_statistics
@@ -3037,15 +3055,19 @@ def _import_user_data_locked(
     # 之后写入，合计体积越限会让账号此后永久无法导出全量备份。体积按
     # 导出落盘的 LF 口径（CLI / Web 导出都写 LF，与调用方预检一致）
     late_unverified: dict[str, str] = {}
+    # 锁内权威复核的基线必须是真实快照：读失败时按可重试持久化失败中止，
+    # 不能退化为只查备份自身（会把存量体积当作 0、推过导出上限）
+    late_snapshot = _require_import_baseline(store)
     late_problem = merged_backup_limit_problem(
         store,
         sections,
+        existing=late_snapshot,
         crlf=False,
         knowledge_unverified=late_unverified,
     )
     if late_problem:
         hint = knowledge_only_limit_hint(
-            store, sections, channel=hint_channel
+            store, sections, existing=late_snapshot, channel=hint_channel
         )
         if hint:
             raise ImportVolumeError(f"恢复中止：{late_problem}{hint}")

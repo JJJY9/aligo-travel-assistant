@@ -55,6 +55,33 @@ def test_export_writes_json(monkeypatch):
     print("✓ kb-export 写入 JSON（自动创建目录）")
 
 
+def test_export_writes_lf_newlines(monkeypatch):
+    """kb-export 固定 LF：与 Web / 其它 CLI 导出的字节口径一致。"""
+    monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
+    monkeypatch.setattr(
+        knowledge_admin,
+        "export_documents",
+        lambda: [{"content": "住宿标准", "metadata": {"category": "住宿"}}],
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "kb.json"
+        code, _out = _capture(cli.run_knowledge_export_standalone, str(target))
+        assert code == 0
+        raw = target.read_bytes()
+        assert b"\r\n" not in raw, "导出文件不能使用平台 CRLF"
+        expected = json.dumps(
+            json.loads(raw.decode("utf-8")), ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        assert raw == expected
+        # --force 覆盖写同样保持 LF 字节口径
+        code, _out = _capture(
+            cli.run_knowledge_export_standalone, str(target), True
+        )
+        assert code == 0
+        assert target.read_bytes() == expected
+    print("✓ kb-export 固定 LF 行尾")
+
+
 def test_export_strips_nul_for_round_trip(monkeypatch):
     """kb-export 与 Web 同口径剥离 NUL：导出产物可被 kb-import 完整恢复。"""
     monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
@@ -689,7 +716,7 @@ def test_export_sanitizes_surrogate_and_write_failure_preserves_file(monkeypatch
 
         target.write_text('{"keep": true}', encoding="utf-8")
 
-        def boom(path, text):
+        def boom(path, text, newline=None):
             raise OSError("disk full")
 
         monkeypatch.setattr(cli, "write_text_atomic", boom)
@@ -708,6 +735,7 @@ if __name__ == "__main__":
     _tmp_registry.install()
     for case in (
         test_export_writes_json,
+        test_export_writes_lf_newlines,
         test_export_strips_nul_for_round_trip,
         test_export_sanitizes_non_finite,
         test_export_refuses_overwrite_without_force,

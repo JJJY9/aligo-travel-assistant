@@ -488,6 +488,110 @@ def test_orphan_atomic_temp_files_cleaned_on_write(tmp_path):
     assert foreign.exists(), "其它账号前缀的临时文件不能删"
 
 
+def test_orphan_atomic_temp_files_cleaned_in_write_batch(tmp_path):
+    """批量写（聊天主路径）同样触发崩溃残留清理。"""
+    user = "orphan-batch"
+    memory = LongTermMemory(user, str(tmp_path))
+    stale = tmp_path / f".{user}.deadbeef.tmp"
+    stale.write_text("old snapshot", encoding="utf-8")
+    os.utime(stale, (1_000_000.0, 1_000_000.0))
+    # 构造期已扫过一次；这里模拟扫描失败后的重试窗口
+    memory._orphan_temps_checked = False
+
+    with memory.write_batch():
+        memory.save_preference("home_location", "上海")
+
+    assert not stale.exists(), "批量写路径也必须清理陈旧临时文件"
+
+
+def test_orphan_temp_cleanup_on_read_path_is_throttled(tmp_path):
+    """只读账号按目录节流清扫：首次读路径清理，节流窗口内不重复扫描。"""
+    import context.long_term_memory as ltm
+
+    user = "orphan-read"
+    memory = LongTermMemory(user, str(tmp_path))
+    ltm._ORPHAN_SCAN_LAST.clear()
+    # 模拟构造期清扫尚未执行（扫描失败或旧实例）的读路径实例
+    memory._orphan_temps_checked = False
+
+    stale = tmp_path / f".{user}.deadbeef.tmp"
+    stale.write_text("old snapshot", encoding="utf-8")
+    os.utime(stale, (1_000_000.0, 1_000_000.0))
+    memory.export_snapshot()
+    assert not stale.exists(), "只读路径应清理陈旧临时文件"
+
+    again = tmp_path / f".{user}.feedface.tmp"
+    again.write_text("old snapshot", encoding="utf-8")
+    os.utime(again, (1_000_000.0, 1_000_000.0))
+    memory.export_snapshot()
+    assert again.exists(), "同一节流窗口内不应重复扫描"
+    print("✓ 只读路径的残留清理按目录节流")
+
+
+def test_orphan_scan_retries_after_transient_oserror(tmp_path, monkeypatch):
+    """扫描瞬时失败后复位标志，下一次写入可重试并完成清理。"""
+    import context.long_term_memory as ltm
+
+    user = "orphan-retry"
+    real_scandir = os.scandir
+    monkeypatch.setattr(
+        ltm.os, "scandir", lambda *a, **k: (_ for _ in ()).throw(OSError("busy"))
+    )
+    memory = LongTermMemory(user, str(tmp_path))
+    assert memory._orphan_temps_checked is False, "扫描失败必须允许重试"
+    monkeypatch.setattr(ltm.os, "scandir", real_scandir)
+
+    stale = tmp_path / f".{user}.deadbeef.tmp"
+    stale.write_text("old snapshot", encoding="utf-8")
+    os.utime(stale, (1_000_000.0, 1_000_000.0))
+    memory.save_preference("home_location", "深圳")
+    assert not stale.exists()
+
+
+def test_migration_backup_retried_on_write_after_load_lock_timeout(
+    tmp_path, monkeypatch
+):
+    """加载期跨进程锁超时跳过的破坏性迁移备份，首次写盘时补做。"""
+    import json
+
+    import context.long_term_memory as ltm
+
+    user = "mig-pending"
+    db_path = tmp_path / f"{user}.json"
+    original = {
+        "user_id": user,
+        "preferences": [
+            {"type": "airlines", "value": "东航"},
+            {"type": "airlines", "value": "国航"},
+        ],
+    }
+    db_path.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+    real_file_lock = ltm.file_lock
+
+    class _BusyLock:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            raise TimeoutError("lock busy")
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(ltm, "file_lock", _BusyLock)
+    memory = LongTermMemory(user, str(tmp_path))
+    backup = Path(str(db_path) + ".migrate-backup")
+    assert not backup.exists(), "锁超时期间不得写出备份"
+    assert memory._migration_backup_pending is True
+
+    monkeypatch.setattr(ltm, "file_lock", real_file_lock)
+    memory.save_preference("home_location", "北京")
+
+    assert backup.exists(), "写路径（已持锁）必须补做迁移备份"
+    assert json.loads(backup.read_text(encoding="utf-8")) == original
+    assert memory._migration_backup_pending is False
+
+
 def test_file_lock_empty_lock_file_concurrent_first_open(tmp_path):
     """空锁文件可直接加锁；并发首次打开不会把预置字节写进别人的锁区。"""
     import threading
@@ -675,6 +779,10 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_save_retries_transient_replace_errors": "需要 tmp_path 夹具",
     "test_in_process_lock_wait_is_bounded": "需要 tmp_path / monkeypatch 夹具",
     "test_orphan_atomic_temp_files_cleaned_on_write": "需要 tmp_path 夹具",
+    "test_orphan_atomic_temp_files_cleaned_in_write_batch": "需要 tmp_path 夹具",
+    "test_orphan_temp_cleanup_on_read_path_is_throttled": "需要 tmp_path 夹具",
+    "test_orphan_scan_retries_after_transient_oserror": "需要 tmp_path / monkeypatch 夹具",
+    "test_migration_backup_retried_on_write_after_load_lock_timeout": "需要 tmp_path / monkeypatch 夹具",
     "test_file_lock_empty_lock_file_concurrent_first_open": "需要 tmp_path 夹具",
     "test_load_retries_transient_read_permission_error": "需要 tmp_path / monkeypatch 夹具",
     "test_load_read_retry_budget_exhausted_is_persistence_error": "需要 tmp_path / monkeypatch 夹具",

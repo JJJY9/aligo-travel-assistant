@@ -4145,6 +4145,142 @@ def test_migrate_backup_truncated_is_rebuilt():
     print("✓ 半截迁移备份被重建为完整快照")
 
 
+def test_migrate_backup_deeply_nested_is_rebuilt():
+    """深嵌套（RecursionError）的迁移备份同样按不可解析重建，不能隔离主文件。"""
+    storage_dir = tempfile.mkdtemp()
+    original = {"preferences": [{"type": ["bad"], "value": "x"}]}
+    db_path = Path(storage_dir) / "u-deep.json"
+    db_path.write_text(json.dumps(original), encoding="utf-8")
+    backup = Path(storage_dir) / "u-deep.json.migrate-backup"
+    # 语法合法但嵌套深度超限：json.load 抛 RecursionError（非 ValueError）
+    backup.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+
+    memory = LongTermMemory("u-deep", storage_dir)
+    memory.get_preference()
+
+    assert db_path.exists(), "健康主文件不能被改名隔离"
+    assert not list(Path(storage_dir).glob("u-deep.json.corrupt-*"))
+    assert not (Path(storage_dir) / "u-deep.json.quarantine").exists()
+    rebuilt = json.loads(backup.read_text(encoding="utf-8"))
+    assert rebuilt == original, "备份必须被重建为迁移前的完整快照"
+    print("✓ 深嵌套迁移备份被重建，主文件不被隔离")
+
+
+def test_memory_file_with_utf8_bom_loads():
+    """外部工具重存产生的 UTF-8 BOM 合法存档：正常加载、不隔离，写入自愈。"""
+    storage_dir = tempfile.mkdtemp()
+    db_path = Path(storage_dir) / "u-bom8.json"
+    payload = {
+        "trip_history": [
+            {
+                "trip_id": "trip_1",
+                "destination": "北京",
+                "start_date": "2026-01-02",
+            }
+        ]
+    }
+    db_path.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+
+    memory = LongTermMemory("u-bom8", storage_dir)
+    assert memory.get_trip_history(limit=None)[0]["destination"] == "北京"
+    assert not list(Path(storage_dir).glob("u-bom8.json.corrupt-*"))
+    assert not (Path(storage_dir) / "u-bom8.json.quarantine").exists()
+    # 下一次写入落盘为无 BOM 的规范 UTF-8
+    memory.save_preference("home_location", "上海")
+    assert not db_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    print("✓ UTF-8 BOM 存档正常加载并自愈为无 BOM")
+
+
+def test_memory_file_with_utf16_bom_loads():
+    """Windows 记事本「另存为 Unicode」的 UTF-16 合法存档：正常加载。"""
+    storage_dir = tempfile.mkdtemp()
+    db_path = Path(storage_dir) / "u-bom16.json"
+    payload = {
+        "trip_history": [
+            {
+                "trip_id": "trip_1",
+                "destination": "上海",
+                "start_date": "2026-03-01",
+            }
+        ]
+    }
+    db_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-16")
+
+    memory = LongTermMemory("u-bom16", storage_dir)
+    assert memory.get_trip_history(limit=None)[0]["destination"] == "上海"
+    assert not list(Path(storage_dir).glob("u-bom16.json.corrupt-*"))
+    assert not (Path(storage_dir) / "u-bom16.json.quarantine").exists()
+    print("✓ UTF-16 BOM 存档正常加载")
+
+
+def test_oversized_trip_id_does_not_quarantine_memory():
+    """超长 trip_id 不参与编号水位，缺编号补发不再把整份合法存档隔离。"""
+    storage_dir = tempfile.mkdtemp()
+    huge_id = "trip_" + "9" * 5000
+    db_path = Path(storage_dir) / "u-huge-trip.json"
+    db_path.write_text(
+        json.dumps(
+            {
+                "trip_history": [
+                    {
+                        "trip_id": huge_id,
+                        "destination": "北京",
+                        "start_date": "2026-01-02",
+                    },
+                    {"destination": "上海", "start_date": "2026-01-03"},
+                ],
+                "statistics": {"last_trip_number": 0},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    memory = LongTermMemory("u-huge-trip", storage_dir)
+    trips = memory.get_trip_history(limit=None)
+    assert len(trips) == 2, trips
+    assert trips[0]["trip_id"] == huge_id, "超长原编号原样保留"
+    assert trips[1]["trip_id"] == "trip_1", "缺编号按合法水位补发"
+    assert db_path.exists()
+    assert not list(Path(storage_dir).glob("u-huge-trip.json.corrupt-*"))
+    assert not (Path(storage_dir) / "u-huge-trip.json.quarantine").exists()
+    assert memory._next_trip_id() == "trip_2"
+    print("✓ 超长 trip_id 不再触发整份存档隔离")
+
+
+def test_oversized_trip_id_does_not_break_trip_writes():
+    """全部行都有（超长）编号时，新增 / 删除行程仍可用。"""
+    storage_dir = tempfile.mkdtemp()
+    huge_id = "trip_" + "9" * 5000
+    (Path(storage_dir) / "u-huge-trip-w.json").write_text(
+        json.dumps(
+            {
+                "trip_history": [
+                    {
+                        "trip_id": huge_id,
+                        "destination": "北京",
+                        "start_date": "2026-01-02",
+                    }
+                ],
+                "statistics": {"last_trip_number": 0},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    memory = LongTermMemory("u-huge-trip-w", storage_dir)
+    new_id = memory.save_trip_history(
+        {"destination": "广州", "origin": "北京", "start_date": "2026-02-01"}
+    )
+    assert new_id == "trip_1", new_id
+    assert memory.delete_trip(huge_id) is True
+    print("✓ 超长 trip_id 不影响后续行程写入 / 删除")
+
+
+
 def test_migrate_backup_valid_is_not_overwritten():
     """已有可解析备份仍保留首份（迁移备份不反复覆盖）。"""
     from context.long_term_memory import LongTermMemory
