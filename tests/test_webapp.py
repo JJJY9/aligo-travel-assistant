@@ -21923,6 +21923,295 @@ def test_import_volume_hint_matches_channel(monkeypatch):
     print("✓ 知识轴超限提示按入口区分（预览与真实一致）")
 
 
+def test_vary_and_head_encoding_metadata():
+    """304 / HEAD 也带 Vary: Accept-Encoding；HEAD 不报与 GET 矛盾的长度。"""
+    client = _client()
+    for path in ("/", "/static/app.js"):
+        gz = client.get(path, headers={"Accept-Encoding": "gzip"})
+        assert gz.status_code == 200, path
+        assert "accept-encoding" in (gz.headers.get("vary") or "").lower(), (
+            path,
+            gz.headers,
+        )
+        etag = gz.headers.get("etag")
+        assert etag, (path, gz.headers)
+        cond = client.get(
+            path,
+            headers={"Accept-Encoding": "gzip", "If-None-Match": etag},
+        )
+        assert cond.status_code == 304, (path, cond.status_code)
+        assert "accept-encoding" in (
+            cond.headers.get("vary") or ""
+        ).lower(), (path, cond.headers)
+        head = client.head(path, headers={"Accept-Encoding": "gzip"})
+        assert head.status_code == 200, path
+        assert "accept-encoding" in (
+            head.headers.get("vary") or ""
+        ).lower(), (path, head.headers)
+        # GET 在同样协商下会压缩 / 分块：HEAD 不得声称 identity 原始长度
+        if gz.headers.get("content-encoding") == "gzip" or (
+            gz.headers.get("content-length") is None
+        ):
+            assert head.headers.get("content-length") is None, (
+                path,
+                head.headers,
+            )
+        identity = client.get(path, headers={"Accept-Encoding": "identity"})
+        assert "accept-encoding" in (
+            identity.headers.get("vary") or ""
+        ).lower(), (path, identity.headers)
+    # 小于压缩阈值的小资源仍保留正确的 identity Content-Length
+    small = client.head(
+        "/static/theme.js", headers={"Accept-Encoding": "gzip"}
+    )
+    assert small.status_code == 200
+    assert small.headers.get("content-length") is not None, small.headers
+    print("✓ 304 / HEAD 的 Vary 与编码元数据一致")
+
+
+def test_export_with_knowledge_refunds_kb_on_read_429(monkeypatch):
+    """with_knowledge 导出：读桶 429 时归还刚扣的知识库额度。"""
+    from utils.rate_limit import RateLimiter
+    from webapp import server as server_module
+
+    client = _client()
+    state = client.app.state.aligo
+    state.kb_limiter = RateLimiter(limit=5, window_sec=60)
+    state.read_limiter = RateLimiter(limit=1000, window_sec=60)
+    user = _unique_user("web_export_kb_refund")
+    key = "testclient"
+
+    def deny_read(*args, **kwargs):
+        raise server_module.HTTPException(
+            status_code=429, detail="数据读取过于频繁"
+        )
+
+    monkeypatch.setattr(server_module, "_enforce_read_rate_limit", deny_read)
+    monkeypatch.setattr(server_module, "export_documents", lambda: [])
+    try:
+        before = state.kb_limiter.status(key)
+        response = client.get(
+            "/api/export", params={"user_id": user, "with_knowledge": "1"}
+        )
+        assert response.status_code == 429, response.text[:200]
+        assert state.kb_limiter.status(key) == before, (
+            "读桶拒绝发生在导出工作之前，不能白占知识库额度"
+        )
+        # 不带 with_knowledge 的导出本来就不触碰 KB 桶
+        client.get("/api/export", params={"user_id": user})
+        assert state.kb_limiter.status(key) == before
+    finally:
+        _cleanup(user)
+    print("✓ with_knowledge 导出失败时归还知识库额度")
+
+
+def test_doctor_slot_busy_refunds_kb_bucket():
+    """自检槽位繁忙的 503 不消耗共享知识库桶。"""
+    client = _client()
+    state = client.app.state.aligo
+    key = "testclient"
+    before = state.kb_limiter.status(key)
+    assert state.doctor_slots.acquire(blocking=False)
+    assert state.doctor_slots.acquire(blocking=False)
+    try:
+        response = client.get("/api/doctor")
+        assert response.status_code == 503, response.text[:200]
+        assert response.headers.get("Retry-After") == "5"
+        assert state.kb_limiter.status(key) == before
+    finally:
+        state.doctor_slots.release()
+        state.doctor_slots.release()
+    print("✓ 自检槽位繁忙不消耗知识库桶")
+
+
+def test_knowledge_cleanup_uses_read_slots(monkeypatch):
+    """默认 dry_run 的全库重复扫描与读接口共用 4 个读槽。"""
+    from webapp import server as server_module
+
+    calls: list[bool] = []
+
+    def fake_cleanup(dry_run=True):
+        calls.append(dry_run)
+        return {"dry_run": dry_run, "deleted": 0, "skipped": [], "failed": []}
+
+    monkeypatch.setattr(
+        server_module, "cleanup_duplicate_contents", fake_cleanup
+    )
+    client = _client()
+    state = client.app.state.aligo
+    held = 0
+    try:
+        for _ in range(4):
+            assert state.kb_read_slots.acquire(blocking=False)
+            held += 1
+        blocked = client.post("/api/knowledge/duplicates/cleanup", json={})
+        assert blocked.status_code == 503, blocked.text[:200]
+        assert "知识库读取任务过多" in blocked.json()["detail"]
+        assert calls == [], "槽位已满时不能开始全库扫描"
+    finally:
+        for _ in range(held):
+            state.kb_read_slots.release()
+    ok = client.post("/api/knowledge/duplicates/cleanup", json={})
+    assert ok.status_code == 200, ok.text[:200]
+    assert calls == [True]
+    print("✓ 重复片段清理与读接口共用并发槽")
+
+
+def test_trusted_proxy_unix_socket_and_mapped_cidrs(monkeypatch):
+    """Unix socket 信任开关、映射形式 CIDR 双向匹配与端口解析健壮性。"""
+    from starlette.requests import Request
+
+    from config import RATE_LIMIT_CONFIG
+    from webapp import server as server_module
+
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "trust_proxy_headers", True)
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "trust_proxy_hops", 1)
+
+    def _request(xff: bytes) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/",
+                "raw_path": b"/",
+                "query_string": b"",
+                "headers": [(b"x-forwarded-for", xff)],
+                # uvicorn 对 AF_UNIX 监听把 scope["client"] 置为 None
+                "client": None,
+                "server": ("/run/aligo.sock", None),
+            }
+        )
+
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "trust_proxy_unix_socket", False)
+    assert server_module._client_host(_request(b"203.0.113.9")) == "unknown"
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "trust_proxy_unix_socket", True)
+    assert (
+        server_module._client_host(_request(b"203.0.113.9")) == "203.0.113.9"
+    )
+    assert (
+        server_module._client_host(_request(b"198.51.100.7"))
+        == "198.51.100.7"
+    )
+
+    # 映射形式配置也要命中普通 IPv4 对端（反代以 IPv4 连入）
+    monkeypatch.setitem(
+        RATE_LIMIT_CONFIG, "trusted_proxy_cidrs", "::ffff:203.0.113.0/120"
+    )
+    assert server_module._is_trusted_proxy_peer("203.0.113.50") is True
+    assert server_module._is_trusted_proxy_peer("203.0.114.50") is False
+    # 宽 IPv6 网段不能被规范化成信任全部 IPv4
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "trusted_proxy_cidrs", "::/0")
+    assert server_module._is_trusted_proxy_peer("203.0.113.50") is False
+
+    # obs-text 数字字符不能让限流路径抛未捕获 ValueError
+    assert server_module._valid_port("²") is False
+    assert server_module._valid_port("443") is True
+    print("✓ UDS 信任开关 / 映射 CIDR / 端口解析")
+
+
+def test_http2_body_limit_counts_without_framing_headers():
+    """HTTP/2 无 Content-Length / Transfer-Encoding 的 body 同样受上限约束。"""
+    from webapp.server import BodySizeLimitMiddleware
+
+    async def inner_app(scope, receive, send):
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            if not message.get("more_body"):
+                break
+        await send(
+            {"type": "http.response.start", "status": 200, "headers": []}
+        )
+        await send({"type": "http.response.body", "body": b""})
+
+    middleware = BodySizeLimitMiddleware(inner_app, max_bytes=1024)
+    queue = [
+        {"type": "http.request", "body": b"x" * 600, "more_body": True},
+        {"type": "http.request", "body": b"x" * 600, "more_body": False},
+    ]
+    sent: list[dict] = []
+
+    async def receive():
+        if queue:
+            return queue.pop(0)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "2",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/chat",
+        "raw_path": b"/api/chat",
+        "query_string": b"",
+        "headers": [(b"host", b"testserver")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(asyncio.wait_for(middleware(scope, receive, send), timeout=5))
+    starts = [
+        message["status"]
+        for message in sent
+        if message.get("type") == "http.response.start"
+    ]
+    assert starts == [413], (starts, sent)
+    print("✓ HTTP/2 无 framing 头的请求体仍受大小上限")
+
+
+def test_validation_error_response_is_bounded():
+    """字典型字段的超大批量校验错误：响应条数有上限，不放大成 MB 级。"""
+    client = _client()
+    metadata = {f"k{index:05d}": 0 for index in range(3000)}
+    response = client.put(
+        "/api/knowledge/documents/1",
+        json={"content": "x", "metadata": metadata},
+    )
+    assert response.status_code == 422, response.text[:200]
+    body = response.json()
+    assert len(body["detail"]) <= 50
+    assert body.get("truncated") is True
+    assert body.get("total", 0) >= 3000
+    assert len(response.content) < 200_000, len(response.content)
+    print("✓ 422 校验错误响应有条数上限")
+
+
+def test_web_backup_import_skipped_list_is_bounded():
+    """/api/import 的 skipped 说明最多 50 条并带总数。"""
+    client = _client()
+    user = _unique_user("web_import_skipped")
+    backup = {
+        "preferences": {"home_location": "北京"},
+        "chat_history": [
+            {
+                "role": "bad",
+                "content": f"x{index}",
+                "timestamp": "2026-11-01T09:00:00",
+                "session_id": "s1",
+            }
+            for index in range(60)
+        ],
+    }
+    try:
+        response = client.post(
+            "/api/import", params={"user_id": user}, json={"backup": backup}
+        )
+        assert response.status_code == 200, response.text[:500]
+        data = response.json()
+        assert len(data["skipped"]) <= 50, len(data["skipped"])
+        assert data.get("skipped_total", 0) >= 60
+        assert len(response.content) < 100_000, len(response.content)
+    finally:
+        _cleanup(user)
+    print("✓ /api/import 的 skipped 说明有条数上限")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理

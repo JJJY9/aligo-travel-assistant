@@ -21,6 +21,7 @@
   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
   ```
   **多层代理**（如 CDN → nginx → 应用）时每一层都会追加，应用「取最后一项」得到的是内层代理看到的对端（通常是 CDN 出口地址），不是终端客户端——所有客户端会共用同一个限流桶，一个客户端就能打满全站额度。此时把 `TRUST_PROXY_HOPS` 设为实际的代理层数（如 CDN→nginx→应用为 `2`），应用取 XFF 的倒数第 N 跳作为客户端地址（1..8，默认 1 = 旧行为）；链长不足时回退 TCP 对端并告警。也可让最靠近应用的代理用 realip 模块把 `X-Forwarded-For` 改写为真实客户端后再交给应用。直接暴露服务时保持默认关闭。
+  **Unix socket 反代**（`uvicorn --uds` / `proxy_pass http://unix:...`）时对端地址无法用 CIDR 表达，需额外设置 `TRUST_PROXY_UNIX_SOCKET=1`（且保持 `TRUST_PROXY_HEADERS=1`）才会采信 XFF；访问控制由 socket 文件权限负责，请把 socket 设为仅反向代理用户 / 组可连接（如 `chmod 660`）。未开启时所有客户端会合入同一个 `unknown` 限流桶并打印告警。
 - TLS 由反向代理终止时，**代理需对全部 HTTPS 响应下发 `Strict-Transport-Security`**（例如 `max-age=31536000`；不建议加 `includeSubDomains` / `preload`，避免锁死同主机名的其它服务），否则用户首次/书签以 `http://` 访问时存在 SSL-strip 降级风险。应用自身不终止 TLS，默认不下发 HSTS；确有需要可设置 `ALIGO_HSTS_MAX_AGE=31536000` 让应用在全部响应（含错误页）附加该头——它只在 HTTPS 响应上生效，同时也会把同主机名其它明文端口一起锁出浏览器，请确认没有共存服务。
 - 通过域名访问（反向代理 / 内网 DNS）时设置 `ALIGO_ALLOWED_HOSTS=aligo.example.com`（逗号分隔，支持 `*.example.com`、`域名:端口`、尾点与 Unicode 域名）：未配置时只有回环 / IP 字面量 / `*.localhost` 的 Host 被接受，其余（含畸形与重复 Host）一律 400。`ALIGO_TEST_CLIENT=1` 仅为测试缝（放行 `Host: testserver` 并跳过同源标记检查），误设会在启动日志打印显著告警，生产请勿设置。
 - 限制知识库维护接口（写入 / 导入 / 导出）的访问范围，并按部署规模调整 `CHAT_RATE_LIMIT` / `CHAT_RATE_LIMIT_IP` / `KB_RATE_LIMIT` / `KB_IMPORT_RATE_LIMIT`（导入与预览使用独立桶）；面板数据读接口（会话列表 / 状态 / 导出 / 台账）按 `READ_RATE_LIMIT`（默认 600 次 / 分钟）限流；并发会话数受进程内会话缓存上限约束（全部在用时的超额对话返回 503，避免打爆数据库连接数）

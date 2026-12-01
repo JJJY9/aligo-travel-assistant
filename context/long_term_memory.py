@@ -706,6 +706,15 @@ class LongTermMemory:
                     if stamp < cutoff
                 ]:
                     del _ORPHAN_SCAN_LAST[key]
+                # 过期优先淘汰后仍超限：再按最旧时间强制淘汰到上限以内。
+                # 只淘汰过期条目时，轮换 user_id 的新鲜键永远不删，上限
+                # 形同虚设（每个新账号都触发一次整目录 scandir）
+                overflow = len(_ORPHAN_SCAN_LAST) - _ORPHAN_SCAN_LAST_MAX
+                if overflow > 0:
+                    for key, _stamp in sorted(
+                        _ORPHAN_SCAN_LAST.items(), key=lambda kv: kv[1]
+                    )[:overflow]:
+                        del _ORPHAN_SCAN_LAST[key]
 
     def _load(self) -> dict[str, Any]:
         """从文件加载数据。

@@ -48,7 +48,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BeforeValidator, BaseModel, Field, ValidationError, field_validator
-from starlette.middleware.gzip import GZipMiddleware
+from starlette.middleware.gzip import (
+    DEFAULT_EXCLUDED_CONTENT_TYPES,
+    GZipMiddleware,
+)
 from starlette.requests import ClientDisconnect
 
 from agents.conversation import ConversationRuntime
@@ -251,6 +254,10 @@ BODY_READ_TIMEOUT_SEC = 60.0
 # /api/import 要一次性接收整份备份（面板文件上限 50 MB，JSON 包装 / 转义
 # 还有额外开销）；其它路径维持 2 MB
 IMPORT_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+# /api/import 响应里的 skipped 说明最多返回条数（与行程导入的 _MAX_SKIPPED
+# 同口径）：消息预算 20 万条时逐条说明可把 200 响应放大到 10MB，并在事件
+# 循环上整份序列化；总数用 skipped_total 给出
+_MAX_WEB_IMPORT_SKIPPED = 50
 _BODY_LIMIT_OVERRIDES = {"/api/import": IMPORT_REQUEST_BODY_BYTES}
 
 
@@ -1067,6 +1074,8 @@ class BodySizeLimitMiddleware:
     ``RequestContextMiddleware`` 只检查 ``Content-Length``；分块传输
     （``Transfer-Encoding: chunked``）或 HTTP/2 请求没有该头，若不在这里
     按实际读取量截断，超大请求体会被完整读入内存，绕过 2 MB 上限。
+    HTTP/2 禁止 Transfer-Encoding 且 Content-Length 可选，不能把「缺少
+    framing 头」当成「没有 body」：h2 请求一律走逐字节计数分支。
     """
 
     def __init__(self, app: Any, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
@@ -1093,8 +1102,13 @@ class BodySizeLimitMiddleware:
         # 反复调用 receive() 等待 http.disconnect。
         headers = {k.lower(): v for k, v in scope.get("headers") or []}
         content_length = headers.get(b"content-length") or b""
-        declared_body = bool(headers.get(b"transfer-encoding")) or (
-            content_length.strip() not in (b"", b"0")
+        declared_body = (
+            # HTTP/2 请求合法地可以没有 Content-Length / Transfer-Encoding，
+            # 只以 DATA 帧送 body：按「无 framing 头 = 无 body」放行会让
+            # 2MB / 64MB 上限与读体时限整体失效
+            str(scope.get("http_version", "")).startswith("2")
+            or bool(headers.get(b"transfer-encoding"))
+            or content_length.strip() not in (b"", b"0")
         )
         body_complete = not declared_body
         # /api/import 有端点级的 300 秒读体预算（大备份慢上行）；其余接口用
@@ -1280,11 +1294,80 @@ class SelectiveGZipMiddleware:
     Accept-Encoding 显式拒绝 gzip（``gzip;q=0``、``identity``、缺失）时
     直接走未压缩路径，但仍经过 ``GZipMiddleware`` 以便保留
     ``Vary: Accept-Encoding``（缓存代理按它区分编码）。
+
+    出口统一补 ``Vary: Accept-Encoding``（含 304 / HEAD / 小响应），并让
+    HEAD 不再报与同 Accept-Encoding 的 GET 不一致的 identity
+    ``Content-Length``。
     """
 
     def __init__(self, app: Any, minimum_size: int = 1024) -> None:
         self.app = app
+        self.minimum_size = minimum_size
         self.compressed_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    @staticmethod
+    def _header_value(headers: list[tuple[bytes, bytes]], name: bytes) -> bytes:
+        for key, value in headers:
+            if key.lower() == name:
+                return value
+        return b""
+
+    def _encoding_response_start(
+        self, message: dict[str, Any], canonical: bytes, method: str
+    ) -> dict[str, Any]:
+        """给 response.start 补 Vary，并修正协商 gzip 时的 HEAD 长度。
+
+        Starlette 的 GZipResponder 只在真正压缩 body 时补 ``Vary``；304 /
+        HEAD / 小于阈值的响应走未压缩分支，不会带该头（RFC 9110 §15.4.5
+        要求 304 生成 200 本会发送的 Vary）。HEAD 与 GET 共用 ETag 时，
+        FileResponse 还会报 identity 原始长度；GET 在同样协商下会压缩，
+        RFC 9110 §8.6 禁止 HEAD 声称不同的 Content-Length，这里省略。
+        """
+        headers = list(message.get("headers") or [])
+        vary_index = None
+        for index, (key, value) in enumerate(headers):
+            if key.lower() != b"vary":
+                continue
+            vary_index = index
+            if b"accept-encoding" not in value.lower():
+                headers[index] = (key, value + b", Accept-Encoding")
+        if vary_index is None:
+            headers.append((b"vary", b"Accept-Encoding"))
+        if method == "HEAD" and canonical == b"gzip":
+            content_type = (
+                self._header_value(headers, b"content-type")
+                .split(b";", 1)[0]
+                .strip()
+                .lower()
+            )
+            excluded_type = content_type in DEFAULT_EXCLUDED_CONTENT_TYPES or (
+                content_type.startswith((b"audio/", b"image/", b"video/"))
+            )
+            try:
+                length_value = int(
+                    self._header_value(headers, b"content-length").strip()
+                )
+            except (TypeError, ValueError):
+                length_value = None
+            has_encoding = bool(
+                self._header_value(headers, b"content-encoding")
+            )
+            if (
+                not has_encoding
+                and not excluded_type
+                and length_value is not None
+                and length_value >= self.minimum_size
+            ):
+                # GET 在同样协商下会压缩（或分块传输）；HEAD 报 identity
+                # 原始长度违反 RFC 9110 §8.6，省略是合法且兼容的选择
+                headers = [
+                    (key, value)
+                    for key, value in headers
+                    if key.lower() != b"content-length"
+                ]
+        updated = dict(message)
+        updated["headers"] = headers
+        return updated
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -1309,7 +1392,16 @@ class SelectiveGZipMiddleware:
             for key, value in scope.get("headers") or []
             if key.lower() != b"accept-encoding"
         ] + [(b"accept-encoding", canonical)]
-        await self.compressed_app(scope, receive, send)
+        method = str(scope.get("method") or "").upper()
+
+        async def send_with_encoding_headers(message: Any) -> None:
+            if message.get("type") == "http.response.start":
+                message = self._encoding_response_start(
+                    message, canonical, method
+                )
+            await send(message)
+
+        await self.compressed_app(scope, receive, send_with_encoding_headers)
 
 
 def _text_write_problem(value: object, depth: int = 0) -> str | None:
@@ -3308,9 +3400,20 @@ def _trusted_proxy_networks(raw: str) -> tuple[Any, ...]:
         if not item:
             continue
         try:
-            networks.append(ipaddress.ip_network(item, strict=False))
+            network = ipaddress.ip_network(item, strict=False)
         except ValueError:
             logger.warning("TRUSTED_PROXY_CIDRS 项 %r 非法，已忽略", item)
+            continue
+        # 映射形式（::ffff:a.b.c.d/N，N>=96）规范化为等价 IPv4 网段：
+        # 否则只有映射形式对端能命中，普通 IPv4 对端（反代以 IPv4 连入）
+        # 永远判为不可信，XFF 被静默忽略
+        if network.version == 6 and network.prefixlen >= 96:
+            mapped = getattr(network.network_address, "ipv4_mapped", None)
+            if mapped is not None:
+                network = ipaddress.ip_network(
+                    f"{mapped}/{network.prefixlen - 96}", strict=False
+                )
+        networks.append(network)
     return tuple(networks)
 
 
@@ -3374,7 +3477,9 @@ def _last_hop_address(value: str) -> str:
 
 
 def _valid_port(text: str) -> bool:
-    return text.isdigit() and 1 <= int(text) <= 65535
+    # isascii 先挡住 '²' 等 isdigit() 为真但 int() 抛 ValueError 的字符：
+    # 头值按 latin-1 解码后 obs-text 字节（0x80-0xFF）会变成这类字符
+    return text.isascii() and text.isdigit() and 1 <= int(text) <= 65535
 
 
 _xff_warn_lock = threading.Lock()
@@ -3458,7 +3563,14 @@ def _client_host(request: Request) -> str:
             values = [request.headers.get("x-forwarded-for") or ""]
         forwarded = ",".join(str(value) for value in values if value)
         if forwarded:
-            if not _is_trusted_proxy_peer(peer):
+            # Unix socket 监听时 uvicorn 把 scope["client"] 置为 None，
+            # 对端无法用 CIDR 表达：由 TRUST_PROXY_UNIX_SOCKET 显式开启
+            # （socket 文件权限负责限制谁可连接）
+            trusted_peer = (
+                not peer
+                and bool(RATE_LIMIT_CONFIG.get("trust_proxy_unix_socket"))
+            ) or _is_trusted_proxy_peer(peer)
+            if not trusted_peer:
                 # 非可信对端的 XFF 一律忽略：任意可达客户端不能自选身份
                 _warn_untrusted_forwarded(request, peer)
             else:
@@ -3489,6 +3601,17 @@ def _warn_untrusted_forwarded(request: Request, peer: str) -> None:
         if now - _xff_peer_warn_last < _XFF_WARN_INTERVAL_SEC:
             return
         _xff_peer_warn_last = now
+    if not peer:
+        # Unix socket 对端的 scope["client"] 为 None，无法用 CIDR 表达；
+        # 继续提示「在 TRUSTED_PROXY_CIDRS 中声明」会把运维引向永不命中
+        # 的配置
+        logger.warning(
+            "TRUST_PROXY_HEADERS=1 但对端是 Unix socket（无法用 "
+            "TRUSTED_PROXY_CIDRS 表达），已忽略其 X-Forwarded-For；"
+            "UDS 反代请设置 TRUST_PROXY_UNIX_SOCKET=1，并用 socket 文件"
+            "权限限制为仅反向代理可连接"
+        )
+        return
     logger.warning(
         "TRUST_PROXY_HEADERS=1 但对端 %s 不在 TRUSTED_PROXY_CIDRS 内，"
         "已忽略其 X-Forwarded-For；如确为代理请在 TRUSTED_PROXY_CIDRS 中声明",
@@ -3713,6 +3836,37 @@ def _rate_limit_info(state: AligoWebApp) -> dict[str, Any]:
     }
 
 
+def _remember_rate_ticket(
+    request: Request, bucket: str, ticket: Any
+) -> None:
+    """记录本次请求在某个限流桶的记账票据（供后续精确退款）。"""
+    if ticket is None:
+        return
+    tickets = getattr(request.state, "aligo_rate_tickets", None)
+    if tickets is None:
+        tickets = {}
+        request.state.aligo_rate_tickets = tickets
+    tickets[bucket] = ticket
+
+
+def _take_rate_ticket(request: Request, bucket: str) -> Any:
+    """取出并移除本次请求在某个限流桶的票据（没有则 None）。"""
+    tickets = getattr(request.state, "aligo_rate_tickets", None)
+    if not tickets:
+        return None
+    return tickets.pop(bucket, None)
+
+
+def _check_rate_with_ticket(
+    limiter: Any, key: str
+) -> tuple[float | None, Any]:
+    """记录一次限流并返回（Retry-After, 票据）；老实现无票据时退化为 None。"""
+    check_ticket = getattr(limiter, "check_ticket", None)
+    if callable(check_ticket):
+        return check_ticket(key)
+    return limiter.check(key), None
+
+
 def _enforce_rate_limit(
     state: AligoWebApp, user_id: str, request: Request
 ) -> dict[str, str]:
@@ -3770,19 +3924,23 @@ def _enforce_rate_limit(
     # 超额，必须按它的结果拒绝，否则会放行超出额度的请求。先记 IP 桶再记
     # 用户桶：IP 桶拒绝时不消耗用户额度（并发下也不会）；反过来用户桶迟到
     # 拒绝只会浪费共享 IP 桶的一个名额，影响面更小
-    ip_retry = state.ip_limiter.check(client)
+    ip_retry, ip_ticket = _check_rate_with_ticket(state.ip_limiter, client)
     if ip_retry is not None:
         raise _over_limit(
             state.ip_limiter.limit,
             ip_retry,
             capacity=isinstance(ip_retry, CapacityRetry),
         )
-    user_retry = state.rate_limiter.check(user_key)
+    _remember_rate_ticket(request, "ip", ip_ticket)
+    user_retry, user_ticket = _check_rate_with_ticket(
+        state.rate_limiter, user_key
+    )
     if user_retry is not None:
         # 并发下多个请求都能通过 peek、逐个记录 IP 桶后才在用户桶被拒：
-        # 归还刚记的 IP 名额，避免被 429 的请求连坐同 IP 的其它用户
+        # 归还刚记的 IP 名额（按本次 check 的票据精确归还），避免被 429
+        # 的请求连坐同 IP 的其它用户
         try:
-            state.ip_limiter.refund(client)
+            state.ip_limiter.refund(client, _take_rate_ticket(request, "ip"))
         except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
             logger.warning(
                 "归还 IP 限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3792,6 +3950,7 @@ def _enforce_rate_limit(
             user_retry,
             capacity=isinstance(user_retry, CapacityRetry),
         )
+    _remember_rate_ticket(request, "user", user_ticket)
     remaining_user, reset_user = state.rate_limiter.status(user_key)
     remaining_ip, reset_ip = state.ip_limiter.status(client)
     # 额度头取自当前更紧的桶（剩余更少；剩余相同时取重置更晚的），
@@ -3818,8 +3977,10 @@ def _refund_rate_limit(
     """
     client = _rate_identity(_client_host(request))
     try:
-        state.rate_limiter.refund(f"{client}:{user_id}")
-        state.ip_limiter.refund(client)
+        state.rate_limiter.refund(
+            f"{client}:{user_id}", _take_rate_ticket(request, "user")
+        )
+        state.ip_limiter.refund(client, _take_rate_ticket(request, "ip"))
     except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
         logger.warning(
             "归还对话限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3842,7 +4003,7 @@ def _refund_kb_rate_limit(state: AligoWebApp, request: Request) -> None:
     """
     client = _rate_identity(_client_host(request))
     try:
-        state.kb_limiter.refund(client)
+        state.kb_limiter.refund(client, _take_rate_ticket(request, "kb"))
     except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
         logger.warning(
             "归还知识库限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3858,7 +4019,9 @@ def _refund_import_rate_limit(state: AligoWebApp, request: Request) -> None:
     """
     client = _rate_identity(_client_host(request))
     try:
-        state.import_limiter.refund(client)
+        state.import_limiter.refund(
+            client, _take_rate_ticket(request, "import")
+        )
     except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
         logger.warning(
             "归还导入限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3869,7 +4032,7 @@ def _refund_read_rate_limit(state: AligoWebApp, request: Request) -> None:
     """归还一次读限流额度（写接口取锁失败等零成本拒绝时使用）。"""
     client = _rate_identity(_client_host(request))
     try:
-        state.read_limiter.refund(client)
+        state.read_limiter.refund(client, _take_rate_ticket(request, "read"))
     except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
         logger.warning(
             "归还读取限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3880,7 +4043,9 @@ def _refund_write_rate_limit(state: AligoWebApp, request: Request) -> None:
     """归还一次写限流额度（写接口取锁失败等零成本拒绝时使用）。"""
     client = _rate_identity(_client_host(request))
     try:
-        state.write_limiter.refund(client)
+        state.write_limiter.refund(
+            client, _take_rate_ticket(request, "write")
+        )
     except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
         logger.warning(
             "归还写入限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3895,7 +4060,9 @@ def _refund_weather_rate_limit(state: AligoWebApp, request: Request) -> None:
     """
     client = _rate_identity(_client_host(request))
     try:
-        state.weather_limiter.refund(client)
+        state.weather_limiter.refund(
+            client, _take_rate_ticket(request, "weather")
+        )
     except Exception as exc:  # noqa: BLE001 - 归还是尽力而为
         logger.warning(
             "归还天气限流额度失败: %s", _redacted_exc_log_text(exc)
@@ -3975,11 +4142,14 @@ def _enforce_import_rate_limit(state: AligoWebApp, request: Request) -> dict[str
     :func:`_enforce_kb_rate_limit` 的「备份恢复操作」调用点）。
     """
     client = _rate_identity(_client_host(request))
-    retry_after = state.import_limiter.check(client)
+    retry_after, ticket = _check_rate_with_ticket(
+        state.import_limiter, client
+    )
     if retry_after is not None:
         raise _rate_limited_exception(
             request, "导入过于频繁", state.import_limiter.limit, retry_after
         )
+    _remember_rate_ticket(request, "import", ticket)
     remaining, reset = state.import_limiter.status(client)
     return {
         "X-RateLimit-Limit": str(state.import_limiter.limit),
@@ -4049,7 +4219,7 @@ def _enforce_kb_rate_limit(
     client = _rate_identity(_client_host(request))
     # 单桶直接 check：内存实现内部加锁、Redis 实现 Lua 原子，避免 peek/check
     # 之间被并发请求插队导致超发；check 超限时本身不会记录事件
-    retry_after = state.kb_limiter.check(client)
+    retry_after, ticket = _check_rate_with_ticket(state.kb_limiter, client)
     if retry_after is not None:
         raise _rate_limited_exception(
             request,
@@ -4057,6 +4227,7 @@ def _enforce_kb_rate_limit(
             state.kb_limiter.limit,
             retry_after,
         )
+    _remember_rate_ticket(request, "kb", ticket)
     remaining, reset = state.kb_limiter.status(client)
     return {
         "X-RateLimit-Limit": str(state.kb_limiter.limit),
@@ -4087,11 +4258,14 @@ def _enforce_weather_rate_limit(
         供响应附带的额度头（X-RateLimit-Limit / Remaining / Reset）。
     """
     client = _rate_identity(_client_host(request))
-    retry_after = state.weather_limiter.check(client)
+    retry_after, ticket = _check_rate_with_ticket(
+        state.weather_limiter, client
+    )
     if retry_after is not None:
         raise _rate_limited_exception(
             request, "天气查询过于频繁", state.weather_limiter.limit, retry_after
         )
+    _remember_rate_ticket(request, "weather", ticket)
     return _weather_rate_headers(state, request)
 
 
@@ -4104,11 +4278,12 @@ def _enforce_read_rate_limit(
     远高于正常面板刷新频率，只用于挡住并发拉满线程池的脚本行为。
     """
     client = _rate_identity(_client_host(request))
-    retry_after = state.read_limiter.check(client)
+    retry_after, ticket = _check_rate_with_ticket(state.read_limiter, client)
     if retry_after is not None:
         raise _rate_limited_exception(
             request, "数据读取过于频繁", state.read_limiter.limit, retry_after
         )
+    _remember_rate_ticket(request, "read", ticket)
     remaining, reset = state.read_limiter.status(client)
     return {
         "X-RateLimit-Limit": str(state.read_limiter.limit),
@@ -4129,11 +4304,12 @@ def _enforce_write_rate_limit(state: AligoWebApp, request: Request) -> None:
     ``status()``——那会在 Redis 部署下为每个写请求多付一次网络往返。
     """
     client = _rate_identity(_client_host(request))
-    retry_after = state.write_limiter.check(client)
+    retry_after, ticket = _check_rate_with_ticket(state.write_limiter, client)
     if retry_after is not None:
         raise _rate_limited_exception(
             request, "写入过于频繁", state.write_limiter.limit, retry_after
         )
+    _remember_rate_ticket(request, "write", ticket)
 
 
 _WEATHER_EXECUTOR_MAX_WORKERS = 8
@@ -4702,6 +4878,8 @@ def _trim_validation_item(item: dict[str, Any]) -> dict[str, Any]:
     /api/import 的 64MB 上限下，完整回显 input 会把 422 响应放大到同尺寸
     （内存 / 响应体积双放大）；孤立代理项会让响应自身编码失败（500）。
     全局 RequestValidationError 处理器与 /api/import 的手工解析错误都走它。
+    loc 的字符串段同样截断：dict 型字段可为任意多个键，每条错误都带完整
+    键名，十几万条错误会把响应再放大一轮。
     """
     trimmed = dict(item)
     raw = trimmed.get("input")
@@ -4718,7 +4896,34 @@ def _trim_validation_item(item: dict[str, Any]) -> dict[str, Any]:
         except UnicodeEncodeError:
             text = text.encode("utf-8", "backslashreplace").decode("utf-8")
         trimmed["input"] = text
+    loc = trimmed.get("loc")
+    if isinstance(loc, (list, tuple)):
+        trimmed["loc"] = [
+            part[:64] if isinstance(part, str) else part for part in loc
+        ]
     return trimmed
+
+
+# 422 错误条目上限：无上限时，2MB 请求体内可构造十几万条校验错误，逐条
+# 深拷贝 + 序列化会在事件循环上独占数秒并返回数十 MB 响应
+_MAX_VALIDATION_ERRORS = 50
+
+
+def _bounded_validation_errors(
+    exc: Any,
+) -> tuple[list[dict[str, Any]], int]:
+    """返回（截断后的错误条目, 总条数）。
+
+    必须在 trim / jsonable_encoder 之前切片：对全部错误逐条深拷贝正是
+    响应放大与事件循环阻塞的来源。
+    """
+    raw = exc.errors()
+    total = len(raw)
+    errors = [
+        _trim_validation_item(dict(item))
+        for item in raw[:_MAX_VALIDATION_ERRORS]
+    ]
+    return errors, total
 
 
 def _ambiguous_trip_id(trips: list[dict[str, Any]], trip_id: str) -> bool:
@@ -6204,12 +6409,17 @@ def create_app(model: Any = None) -> FastAPI:
         # 校验错误的 input 可能包含 NaN（JSON 解析允许），直接返回会序列化失败；
         # /api/import 的 64MB 上限下还会把整份备份回显进 422 响应（内存与
         # 响应体积都被放大）——input 统一截断为 200 字符（见
-        # _trim_validation_item，/api/import 的手工解析错误共用同一实现）
-        errors = [_trim_validation_item(dict(item)) for item in exc.errors()]
-        return JSONResponse(
-            status_code=422,
-            content={"detail": _json_safe_value(jsonable_encoder(errors))},
-        )
+        # _trim_validation_item，/api/import 的手工解析错误共用同一实现）；
+        # 错误条数上限 50：超大 dict 字段可产出十几万条错误，逐条深拷贝 +
+        # 序列化会独占事件循环数秒并返回数十 MB 响应
+        errors, total = _bounded_validation_errors(exc)
+        content: dict[str, Any] = {
+            "detail": _json_safe_value(jsonable_encoder(errors))
+        }
+        if total > len(errors):
+            content["total"] = total
+            content["truncated"] = True
+        return JSONResponse(status_code=422, content=content)
 
     static_files: StaticFiles | None = None
     if STATIC_DIR.is_dir():
@@ -6776,6 +6986,9 @@ def create_app(model: Any = None) -> FastAPI:
             )
         )
         if not state.doctor_slots.acquire(blocking=False):
+            # 槽位被占是零成本拒绝：归还刚扣的知识库额度，重试不会耗尽
+            # 共享桶（与导入槽 / 备份恢复同一口径）
+            await asyncio.to_thread(_refund_kb_rate_limit, state, request)
             raise HTTPException(
                 status_code=503,
                 detail="自检任务过多，请稍后再试",
@@ -7135,6 +7348,7 @@ def create_app(model: Any = None) -> FastAPI:
         )
 
     @app.post("/api/knowledge/duplicates/cleanup")
+    @_kb_read_guard
     def knowledge_duplicates_cleanup(
         payload: KnowledgeDedupePayload,
         request: Request,
@@ -10387,7 +10601,14 @@ def create_app(model: Any = None) -> FastAPI:
         kb_headers: dict[str, str] | None = None
         if with_knowledge and format == "json":
             kb_headers = _enforce_kb_rate_limit(state, request, "知识库导出操作")
-        rate_headers = _enforce_read_rate_limit(state, request)
+        try:
+            rate_headers = _enforce_read_rate_limit(state, request)
+        except HTTPException:
+            # 读桶拒绝发生在任何导出工作之前：归还刚记的知识库额度，
+            # 与 /api/trips/dedupe 的「被另一个桶 429 不消耗本桶」同口径
+            if kb_headers is not None:
+                _refund_kb_rate_limit(state, request)
+            raise
         if kb_headers is not None:
             rate_headers = _tighter_rate_headers(rate_headers, kb_headers)
         entry_epoch = _export_start_epoch(request, user_id)
@@ -10741,14 +10962,11 @@ def create_app(model: Any = None) -> FastAPI:
                 # 与全局 RequestValidationError 处理器同一口径：input 截断为
                 # 200 字符并归一 NaN——手工解析路径直接回显整份 body 会把 64MB
                 # 备份放大进 422 响应（内存 / 响应体积双放大），NaN 还会让响应
-                # 序列化失败变 500
+                # 序列化失败变 500；错误条数同样先切片（见 _bounded_validation_errors）
+                validation_errors, _total = _bounded_validation_errors(exc)
                 raise HTTPException(
                     status_code=422,
-                    detail=_json_safe_value(
-                        jsonable_encoder(
-                            [_trim_validation_item(dict(item)) for item in exc.errors()]
-                        )
-                    ),
+                    detail=_json_safe_value(jsonable_encoder(validation_errors)),
                 ) from exc
             # 解析阶段被整组丢弃的残缺知识分片不会进入 import_documents，
             # 其 knowledge_skipped 恒为 0；解析器回填丢弃行数，响应里并入
@@ -11208,7 +11426,19 @@ def create_app(model: Any = None) -> FastAPI:
             # 知识片段恢复失败 / 隔离账号未写回任何用户数据（主文件未
             # 重建）/ 备份条目全部被墓碑期或保留字会话跳过 / 迟到删除的
             # 会话回滚失败（消息已复活）都视为恢复未完成（与 CLI
-            # ok=false/退出码 1 同口径）
+            # ok=false/退出码 1 同口径）。skipped 只返回前 50 条说明 +
+            # skipped_total：20 万条消息预算下逐条说明会把响应放大到 10MB
+            shown_errors = errors[:_MAX_WEB_IMPORT_SKIPPED]
+            if (
+                emptied_after_skip
+                and errors
+                and errors[-1] not in shown_errors
+            ):
+                # 「没有可恢复的数据」原因必须保留：面板按它展示失败原因
+                shown_errors = [
+                    *shown_errors[: _MAX_WEB_IMPORT_SKIPPED - 1],
+                    errors[-1],
+                ]
             return {
                 "ok": not emptied_after_skip
                 and not counts.get("knowledge_error")
@@ -11216,7 +11446,8 @@ def create_app(model: Any = None) -> FastAPI:
                 and not counts.get("rollback_failed"),
                 "dry_run": dry_run,
                 **counts,
-                "skipped": errors,
+                "skipped": shown_errors,
+                "skipped_total": len(errors),
             }
         finally:
             state.import_queue_slots.release()

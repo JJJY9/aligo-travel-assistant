@@ -2783,12 +2783,17 @@ async function _runUserBackupImport(file, targetUser) {
     const skipNotes = Array.isArray(result.skipped)
       ? result.skipped.filter((item) => typeof item === "string" && item.trim())
       : [];
+    // 服务端 skipped 最多返回 50 条、总数在 skipped_total：提示要用总数，
+    // 不能按截断后的数组长度报「等 50 条说明」
+    const skipTotal = Number(
+      result.skipped_total ?? skipNotes.length,
+    );
     if (!emptied && skipNotes.length) {
       // 中性的「注意」前缀：列表里也含未跳过的说明（截断 / 重新编号）；
       // 限 3 条 + 总数，避免 toast 被数十个墓碑会话撑爆
       restoreMessage +=
         `；注意：${skipNotes.slice(0, 3).join("；")}` +
-        (skipNotes.length > 3 ? ` 等 ${skipNotes.length} 条说明` : "");
+        (skipTotal > 3 ? ` 等 ${skipTotal} 条说明` : "");
     }
     if (result.knowledge_error) {
       // 与摘要合并成一条：同一 tick 的第二次 toast 会复用同一元素并重置

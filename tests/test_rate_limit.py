@@ -623,6 +623,81 @@ def test_refund_returns_one_slot():
     print("✓ refund 归还一单位限流额度")
 
 
+def test_refund_ticket_only_removes_own_event(monkeypatch):
+    """退款按票据精确归还：事件已过期时不能删同键其它请求的活事件。"""
+    import utils.rate_limit as rate_limit_module
+
+    times = {"now": 1000.0}
+    monkeypatch.setattr(
+        rate_limit_module.time, "monotonic", lambda: times["now"]
+    )
+
+    limiter = RateLimiter(limit=2, window_sec=10)
+    retry0, ticket0 = limiter.check_ticket("k")
+    assert retry0 is None and ticket0
+    assert limiter.check_ticket("k")[0] is None
+
+    # 事件过期后新窗口只有一条事件；迟到的 ticket0 退款必须空操作
+    times["now"] += 11.0
+    assert limiter.check("k") is None
+    limiter.refund("k", ticket0)
+    assert limiter.status("k")[0] == 1, "过期票据不能删除别人的活事件"
+    assert limiter.check("k") is None
+    assert limiter.check("k") is not None, "窗口内仍应恰好放行 limit 次"
+
+    # 即时退款仍然生效
+    limiter2 = RateLimiter(limit=1, window_sec=60)
+    retry, ticket = limiter2.check_ticket("u")
+    assert retry is None and ticket
+    limiter2.refund("u", ticket)
+    assert limiter2.status("u")[0] == 1
+    print("✓ 票据退款只删除本次请求的事件")
+
+
+def test_redis_refund_ticket_uses_check_backend(monkeypatch):
+    """Redis 票据退 Redis、内存票据退本地：降级切换不串账。"""
+    import utils.rate_limit as rate_limit_module
+
+    times = {"now": 1000.0}
+    monkeypatch.setattr(
+        rate_limit_module.time, "monotonic", lambda: times["now"]
+    )
+
+    redis_scripts: list[str] = []
+
+    class _Healthy:
+        def eval(self, script, numkeys, key, *args):
+            redis_scripts.append(script)
+            return "-1"
+
+    limiter = RedisRateLimiter(_Healthy(), "unit-ticket", 5, 60)
+    retry, ticket = limiter.check_ticket("k")
+    assert retry is None and ticket is not None and ticket[0] == "redis"
+    redis_scripts.clear()
+    limiter.refund("k", ticket)
+    assert any("ZREM" in script for script in redis_scripts), (
+        "Redis 票据应删除自己的成员"
+    )
+
+    class _Down:
+        def eval(self, *args, **kwargs):
+            raise ConnectionError("down")
+
+    sick = RedisRateLimiter(_Down(), "unit-ticket-down", 5, 60)
+    retry, ticket = sick.check_ticket("k")
+    assert retry is None and ticket is not None and ticket[0] == "memory"
+    # Redis 恢复后迟到的内存票据仍只退进程内桶
+    sick._client = _Healthy()
+    sick._degraded = False
+    sick._degraded_until = 0.0
+    redis_scripts.clear()
+    before = sick._fallback.status("k")[0]
+    sick.refund("k", ticket)
+    assert redis_scripts == [], "内存票据不能退到 Redis"
+    assert sick._fallback.status("k")[0] == before + 1
+    print("✓ 退款票据绑定 check 实际后端")
+
+
 def test_read_only_blip_does_not_degrade_or_reset_quota(monkeypatch):
     """只读探测（peek / status）瞬时失败不降级整桶、不清零已用额度。
 
@@ -889,6 +964,16 @@ if __name__ == "__main__":
     test_create_rate_limiter_passes_max_keys()
     test_create_rate_limiter_passes_probe_factory()
     test_refund_returns_one_slot()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_refund_ticket_only_removes_own_event(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_redis_refund_ticket_uses_check_backend(_mp)
+    finally:
+        _mp.undo()
     for _case in (
         test_refund_success_does_not_clear_degraded,
         test_probe_uses_probe_factory,
