@@ -374,7 +374,14 @@ class PostgresLongTermMemory:
         # 当前连接持有的会话级 advisory lock（锁名 -> 重入计数）。advisory lock
         # 随连接失效由服务端释放，重连后必须重新获取，否则读改写失去互斥。
         self._held_locks: dict[str, int] = {}
-        self._ensure_schema()
+        try:
+            self._ensure_schema()
+        except BaseException:
+            # 构造失败（DDL 权限不足 / 建表中途连接错误）：实例不会返回给
+            # 调用方，显式关闭已建连接，不依赖 GC 时机（psycopg 只在 GC
+            # 时才 PQfinish）。异常原样上抛，工厂的冷却 / 回退语义不变。
+            self.close()
+            raise
         logger.info("PostgreSQL long-term memory initialized for user: %s", user_id)
 
     # ---------- 内部工具 ----------
@@ -3367,6 +3374,29 @@ class PostgresLongTermMemory:
             result[name] = getter()
             check()
         return result
+
+    def export_size_lower_bound(self) -> int | None:
+        """导出 payload 的严格字节下界（只累计 sanitize 恒等的消息正文）。
+
+        ``/api/export`` 对每条消息做 sanitize：user 角色正文原样保留，
+        助手正文只有在以 ``{`` / ``[`` 开头时才会被解析重写；这些行之外的
+        正文在清洗与 indent=2 序列化后只会变长，因此本查询是导出体积的
+        严格下界。命中 50MB 上限时端点可以在全量快照 / 深拷贝之前 413，
+        避免对已超限账号反复付整账号内存与秒级 CPU。查询失败由
+        ``_run_with_retry`` 包装为持久化失败，调用方不能把失败当 0。
+        """
+        row = self._fetchone(
+            "SELECT COALESCE(SUM(octet_length(content)), 0) "
+            "FROM aligo_chat_messages WHERE user_id = %s "
+            "AND (role = 'user' OR left(ltrim(content), 1) NOT IN ('{', '['))",
+            (self.user_id,),
+        )
+        if not row:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return None
 
     # ---------- 清理 ----------
 

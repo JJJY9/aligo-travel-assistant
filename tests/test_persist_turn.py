@@ -364,6 +364,52 @@ def test_persist_turn_default_guard_commits_when_not_deleted(monkeypatch):
     print("✓ 默认守卫在未删除时正常写入")
 
 
+def test_memory_manager_deleted_guard_runs_before_shared_tombstone(monkeypatch):
+    """进程内墓碑（Web）先于共享检查：无 Redis 部署的迟到写入也能被否决。
+
+    守卫抛异常时回退共享检查（不能因守卫故障整批否决未删除回合）。
+    """
+    from utils import tombstones
+
+    monkeypatch.setattr(
+        tombstones, "is_session_deleted", lambda u, s, force=False: False
+    )
+    tmp = tempfile.mkdtemp(prefix="chailv_guard_")
+    manager = MemoryManager(
+        "u-local-guard", "s-1", storage_path=tmp, deleted_guard=lambda: True
+    )
+    assert manager.session_deleted() is True
+
+    def _boom():
+        raise RuntimeError("guard down")
+
+    manager2 = MemoryManager(
+        "u-local-guard2", "s-1", storage_path=tmp, deleted_guard=_boom
+    )
+    assert manager2.session_deleted() is False
+    print("✓ 进程内墓碑守卫先于共享检查且异常回退")
+
+
+def test_conversation_runtime_wires_local_tombstone_guard(monkeypatch):
+    """ConversationRuntime 把 persist_guard 接入 MemoryManager.deleted_guard。"""
+    import agents.conversation as conversation_module
+
+    captured: dict = {}
+
+    class _CaptureMemory:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(conversation_module, "MemoryManager", _CaptureMemory)
+    runtime = ConversationRuntime(
+        "u-wire", "s-wire", model=object(), persist_guard=lambda: False
+    )
+    assert runtime.memory is not None
+    guard = captured.get("deleted_guard")
+    assert callable(guard) and guard() is True
+    print("✓ 运行时把进程内墓碑接入 MemoryManager")
+
+
 def test_drain_without_pending_returns_immediately():
     memory = _BlockingMemory()
     runtime = _make_runtime(memory)
@@ -574,6 +620,16 @@ if __name__ == "__main__":
     _mp = pytest.MonkeyPatch()
     try:
         test_persist_turn_default_guard_commits_when_not_deleted(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_memory_manager_deleted_guard_runs_before_shared_tombstone(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_conversation_runtime_wires_local_tombstone_guard(_mp)
     finally:
         _mp.undo()
     _mp = pytest.MonkeyPatch()

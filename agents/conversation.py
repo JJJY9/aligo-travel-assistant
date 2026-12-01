@@ -135,11 +135,25 @@ class ConversationRuntime:
         # "data/memory" 会锚定到包根（wheel 下是 site-packages），与
         # default_data_root()/memory 分叉——对话写入的会话 / 偏好 / 行程
         # 在面板、导出与删除里全部不可见，重装还会静默丢失
+        #
+        # 检查点 / 延迟记忆提交的后台线程也走 memory.session_deleted：
+        # 把 Web 的进程内墓碑（persist_guard）接进去，未配置 Redis 的
+        # 单进程部署里迟到写入也能看到删除。先取出非 None 的调用本体，
+        # lambda 内部不再访问 Optional 属性（mypy 不做跨表达式收窄）
+        deleted_guard: Callable[[], bool] | None = None
+        persist_guard = self._persist_guard
+        if callable(persist_guard):
+
+            def _deleted_guard() -> bool:
+                return not persist_guard()
+
+            deleted_guard = _deleted_guard
         self.memory = MemoryManager(
             user_id=user_id,
             session_id=session_id,
             storage_path=str(default_data_root() / "memory"),
             llm_model=model,
+            deleted_guard=deleted_guard,
         )
         self.intention_agent = IntentionAgent(name="IntentionAgent", model=model)
         self.agent_cache: dict[str, Any] = {}

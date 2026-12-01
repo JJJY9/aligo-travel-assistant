@@ -315,6 +315,9 @@ class RAGConfig(TypedDict):
     bm25_max_docs: int
     bm25_ttl_sec: int
     bm25_over_limit_ttl_sec: int
+    # BM25 重建键锁的等待上限（秒）：无界等待会让并发检索线程全部堵在
+    # 同一把键锁上并占满进程共享的默认执行器（其它 to_thread 一起停摆）
+    bm25_lock_wait_sec: float
 
 
 class PlanConfig(TypedDict):
@@ -446,6 +449,14 @@ RAG_CONFIG: RAGConfig = {
     # 0 / 负数留到下面统一钳制：消费方按 (now - cached) <= ttl 判定，
     # 0 会让缓存永不命中、每次问答都在请求线程重建索引（数万片段）
     "bm25_ttl_sec": _env_int("RAG_BM25_TTL_SEC", 60),
+    # 键锁有界等待：超时即让本次请求退回纯向量（与拿不到读锁同口径），
+    # 避免并发检索把共享默认执行器的 worker 全部堵在锁上
+    "bm25_lock_wait_sec": _clamp_warn(
+        "RAG_BM25_LOCK_WAIT_SEC",
+        _env_float("RAG_BM25_LOCK_WAIT_SEC", 2.0),
+        0.05,
+        10.0,
+    ),
 }
 
 # BM25 缓存 TTL 的 0 / 负值语义与 REDIS_TTL_SEC 不同（消费方不是
