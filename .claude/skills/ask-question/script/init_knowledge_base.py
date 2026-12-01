@@ -95,8 +95,18 @@ def load_documents_from_directory(directory_path: str) -> tuple[list[dict], list
         print(f"❌ 文档目录不存在: {directory_path}")
         return documents, [directory_path]
 
-    # 获取所有.txt文件并排序
-    doc_files = sorted(doc_dir.glob("*.txt"))
+    # 获取所有 .txt 文件并排序；扩展名按小写匹配：pathlib.glob 在 POSIX 上
+    # 大小写敏感、在 Windows 上不敏感，同一目录在 Linux 部署会静默漏掉
+    # FAQ.TXT（只有大写扩展名时还会误报「未找到任何文档文件」）。
+    # 不用 glob(case_sensitive=...)：该参数 3.12 才加入，项目仍支持 3.10。
+    if doc_dir.is_dir():
+        doc_files = sorted(
+            path
+            for path in doc_dir.iterdir()
+            if path.is_file() and path.suffix.lower() == ".txt"
+        )
+    else:
+        doc_files = []
 
     if not doc_files:
         print("❌ 未找到任何文档文件 (.txt)")

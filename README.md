@@ -387,7 +387,7 @@ aligo            # 启动交互式 CLI
 
 从 main 构建的 wheel 版本号带 `.devN` 开发后缀（如 `aligo_travel_assistant-2.0.0.dev0-py3-none-any.whl`），与 Releases 上的正式版可区分，请勿与正式版混用同一 wheel 缓存 / 分发目录。
 
-wheel 安装后**数据目录不再写入安装前缀**（site-packages 会随 venv 重建 / `pipx reinstall` 整体消失）：默认使用用户数据目录（Windows `%LOCALAPPDATA%/aligo/data`，其它 `$XDG_DATA_HOME/aligo/data` 或 `~/.local/share/aligo/data`），可用 `ALIGO_DATA_DIR` 指定；源码目录运行时仍为 `<仓库>/data`。`config_local.py` 按**当前运行目录**加载，console script（`aligo-web`）启动也能生效：源码运行时该文件按 Python 文件执行；wheel 安装形态只读取 `API_KEY = "..."` 字面量（不会执行文件内其它代码，复杂配置请改用环境变量）。
+wheel 安装后**数据目录不再写入安装前缀**（site-packages 会随 venv 重建 / `pipx reinstall` 整体消失）：默认使用用户数据目录（Windows `%LOCALAPPDATA%/aligo/data`，其它 `$XDG_DATA_HOME/aligo/data` 或 `~/.local/share/aligo/data`），可用 `ALIGO_DATA_DIR` 指定；源码目录运行时仍为 `<仓库>/data`。`config_local.py` 按**当前运行目录**加载，console script（`aligo-web`）启动也能生效：源码运行时该文件按 Python 文件执行；wheel 安装形态只读取 `API_KEY = "..."` 字面量（不会执行文件内其它代码，复杂配置请改用环境变量；编码按 Python 源码规则识别，UTF-8 BOM（记事本「UTF-8 with BOM」/ PowerShell 5.1 `Set-Content -Encoding UTF8`）与 `# -*- coding: gbk -*-` 声明均可正常读取）。
 
 安装后可访问 `/api/health` 确认 `skills.count` 与 `aligo skills` 列出的技能数一致（当前源码目录 / 由本仓库源码构建的 wheel 为 12 个；Releases 上的 v1.6.0 wheel 为 6 个）（或运行 `aligo skills` / `aligo doctor` 查看「技能目录」检查；源码目录下等价命令为 `python cli.py skills` / `python cli.py doctor`）；若为 0，用环境变量 `ALIGO_SKILLS_DIR` 指向技能目录。
 
@@ -424,7 +424,7 @@ $env:LLM_API_KEY="你的API密钥"
 - 网络代理：LLM / 天气 / 嵌入模型等 HTTP 客户端沿用标准 `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`；网络搜索（ddgs）额外支持 `DDGS_PROXY`（优先于 `HTTPS_PROXY` / `ALL_PROXY`），只设 `ALL_PROXY` 时搜索也会走代理
 - 切换其他服务商（豆包 / OpenAI 等）：覆盖上面两个变量，或修改 `config.py` 中的默认值（文件内有示例）
 - `temperature` / `max_tokens`: 生成参数（0.7 / 8192）
-- 主要环境变量清单与默认值见根目录 [`.env.example`](.env.example)（含 Redis / PostgreSQL、限流、RAG 调优、行程校验与数据目录等；项目不会自动加载 `.env`，请自行 export）。`config_local.py` 仅用于提供 `API_KEY`，其余环境变量写入该文件不会生效
+- 主要环境变量清单与默认值见根目录 [`.env.example`](.env.example)（含 Redis / PostgreSQL、限流、RAG 调优、行程校验与数据目录等；项目不会自动加载 `.env`，请自行设置环境变量：POSIX 用 `export VAR=...`，Windows PowerShell 用 `$env:VAR="..."`）。`config_local.py` 仅用于提供 `API_KEY`，其余环境变量写入该文件不会生效
 
 ### 3. 初始化知识库
 
@@ -742,6 +742,15 @@ TEST_POSTGRES_DSN=postgresql://aligo:aligo@localhost:5432/aligo \
 pytest tests/test_storage_integration.py -q
 ```
 
+Windows PowerShell（PowerShell 没有 `VAR=... 命令` 前置赋值与反斜杠续行，需先设变量再执行）：
+
+```powershell
+docker compose up -d --wait
+$env:TEST_REDIS_URL = "redis://localhost:6379/0"
+$env:TEST_POSTGRES_DSN = "postgresql://aligo:aligo@localhost:5432/aligo"
+pytest tests/test_storage_integration.py -q
+```
+
 CI 中通过 service 容器自动启用；未配置环境变量时相关用例自动跳过。
 
 ### 代码检查
@@ -894,6 +903,22 @@ aligo-travel-assistant/
   python cli.py        # 或 python -m webapp.server
   ```
 
+  Windows PowerShell（`export` 在 PowerShell 里不存在，照抄会报「无法将 export 项识别为 cmdlet」，环境变量没设上会静默回退 JSON / 进程内记忆）：
+
+  ```powershell
+  $env:REDIS_URL = "redis://localhost:6379/0"
+  $env:DATABASE_URL = "postgresql://aligo:aligo@localhost:5432/aligo"
+  python cli.py        # 或 python -m webapp.server
+  ```
+
+  cmd.exe（逐行执行；同一行里先写 `set` 再引用 `%VAR%` 会取到旧值）：
+
+  ```bat
+  set "REDIS_URL=redis://localhost:6379/0"
+  set "DATABASE_URL=postgresql://aligo:aligo@localhost:5432/aligo"
+  python cli.py
+  ```
+
   `docker-compose.yml` 中 Redis 已开启 AOF 并挂载 `aligo_redisdata` 卷：删除墓碑（TTL 1h）、会话纪元（TTL 24h）等跨实例保护在容器重启后仍然有效（`docker compose down -v` 会连同数据一起清空）；Redis **运行中**故障期间的删除仍只记录在进程内，恢复前进程退出则不再执行（见「已知限制」）。PostgreSQL 的 `POSTGRES_USER/PASSWORD/DB` 只在首次 initdb 生效，且健康检查（`pg_isready`）只验证 TCP 监听与服务器接受连接、**不校验账号 / 密码 / 库是否存在**：修改过这组变量或复用旧 `aligo_pgdata` 卷后，请 `docker compose down -v` 重新初始化，否则应用会连不上并静默回退 JSON（回退期写入恢复后不合并）。
 
 ### 多实例部署（可选）
@@ -903,6 +928,15 @@ aligo-travel-assistant/
 ```bash
 export REDIS_URL=redis://localhost:6379/0
 export DATABASE_URL=postgresql://aligo:aligo@localhost:5432/aligo
+python -m webapp.server --port 8001
+python -m webapp.server --port 8002   # 另一个进程 / 机器
+```
+
+Windows PowerShell：
+
+```powershell
+$env:REDIS_URL = "redis://localhost:6379/0"
+$env:DATABASE_URL = "postgresql://aligo:aligo@localhost:5432/aligo"
 python -m webapp.server --port 8001
 python -m webapp.server --port 8002   # 另一个进程 / 机器
 ```

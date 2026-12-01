@@ -169,6 +169,15 @@ def test_readme_ops_instructions_are_current():
     )
     assert "HTTP 状态恒为 200" in readme, "降级探测必须提示读取 body 的 status"
     assert "aligo kb-init --documents" in readme, "wheel 用户需要可执行的初始化入口"
+    # Windows 没有 export：Redis / PostgreSQL 与集成测试的变量必须同时给出
+    # PowerShell 写法（按变量名断言，不能只查 $env:）
+    for name in (
+        "REDIS_URL",
+        "DATABASE_URL",
+        "TEST_REDIS_URL",
+        "TEST_POSTGRES_DSN",
+    ):
+        assert f"$env:{name}" in readme, f"README 缺少 {name} 的 PowerShell 写法"
     print("✓ README 部署 / 健康检查 / 初始化口径一致")
 
 

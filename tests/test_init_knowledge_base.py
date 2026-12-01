@@ -297,6 +297,29 @@ def test_multi_chunk_documents_carry_group_metadata():
         assert single and "group" not in single[0]["metadata"]
     print("✓ 多分片文档带 group 元数据")
 
+
+def test_document_glob_matches_uppercase_extension():
+    """扩展名匹配不区分大小写：Linux 不能漏掉 FAQ.TXT（Windows 本来就匹配）。
+
+    pathlib.glob("*.txt") 的大小写行为取自文件系统 flavour：POSIX 敏感、
+    Windows 不敏感，同一份文档集会在不同平台构建出不同知识库，只有大写
+    扩展名时 Linux 还会误报「未找到任何文档文件」。
+    """
+    module = _load_init_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        documents = Path(tmp) / "documents"
+        documents.mkdir()
+        module.current_dir = Path(tmp) / "script"
+        module.knowledge_path_encoding_hint = lambda path: None
+        (documents / "01_lower.txt").write_text("小写扩展名文档", encoding="utf-8")
+        (documents / "02_UPPER.TXT").write_text("大写扩展名文档", encoding="utf-8")
+        (documents / "03_mixed.TxT").write_text("混合扩展名文档", encoding="utf-8")
+        docs, failures = module.load_documents_from_directory(str(documents))
+        assert not failures, failures
+        parents = {d["metadata"]["parent_doc"] for d in docs}
+        assert parents == {"01_lower.txt", "02_UPPER.TXT", "03_mixed.TxT"}, parents
+    print("✓ 文档扩展名匹配不区分大小写")
+
 def test_preserved_semantics_by_source(monkeypatch):
     """保留片段按来源判定：受管旧分片丢弃、用户组整组保留、残缺组丢弃。"""
     module = _load_init_module()
@@ -1552,6 +1575,7 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_multi_chunk_documents_carry_group_metadata()
+    test_document_glob_matches_uppercase_extension()
     test_batch_by_group_keeps_groups_together()
     _mp = pytest.MonkeyPatch()
     try:

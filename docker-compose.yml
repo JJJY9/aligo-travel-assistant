@@ -6,6 +6,12 @@
 #   export DATABASE_URL=postgresql://aligo:aligo@localhost:5432/aligo
 #   python cli.py            # 或 python -m webapp.server
 #
+# Windows PowerShell（没有 export，照抄会报 CommandNotFoundException）：
+#   docker compose up -d --wait
+#   $env:REDIS_URL = "redis://localhost:6379/0"
+#   $env:DATABASE_URL = "postgresql://aligo:aligo@localhost:5432/aligo"
+#   python cli.py
+#
 # 说明：未配置这两个环境变量时，项目仍使用进程内短期记忆 + JSON 文件长期记忆。
 # 健康检查走 127.0.0.1 的 TCP，只验证「5432 正在监听、服务器接受连接」——pg_isready
 # 不校验账号 / 密码，也不验证 aligo 库是否存在（服务器活着就返回 0）。POSTGRES_*

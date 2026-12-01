@@ -145,6 +145,66 @@ def test_installed_form_reads_literal_api_key_without_executing():
     print("✓ 安装形态只读取字面量 API_KEY，不执行 config_local.py")
 
 
+def test_installed_form_accepts_utf8_bom_and_coding_cookie():
+    """安装形态按 PEP 263 解码 config_local.py：BOM / coding cookie 均合法。
+
+    Windows 记事本与 PowerShell 5.1 ``Set-Content -Encoding UTF8`` 默认写
+    UTF-8 BOM；固定 ``encoding="utf-8"`` 时 BOM 留在首字符，``ast.parse``
+    抛 invalid non-printable character U+FEFF，同一文件源码运行正常（import
+    机制自动剥 BOM）、装成 wheel 后却启动失败。
+    """
+    import shutil
+
+    isolated = tempfile.mkdtemp(prefix="chailv_cfg_iso_bom_")
+    shutil.copyfile(Path(project_root, "config.py"), Path(isolated, "config.py"))
+    run_dir = tempfile.mkdtemp(prefix="chailv_cfg_run_bom_")
+    env = dict(os.environ)
+    env.pop("LLM_API_KEY", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    script = (
+        "import sys;"
+        f"sys.path.insert(0, r'{isolated}');"
+        "import config;"
+        "print(repr(config.LLM_CONFIG['api_key']))"
+    )
+
+    def _run() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=run_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+    # UTF-8 BOM（PowerShell 5.1 / 记事本「UTF-8 with BOM」的默认产物）
+    Path(run_dir, "config_local.py").write_bytes(
+        b"\xef\xbb\xbf" + b'API_KEY = "sk-bom-installed"\n'
+    )
+    result = _run()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr("sk-bom-installed"), result.stdout
+
+    # 非 UTF-8 的 coding cookie（中文 Windows 记事本另存 ANSI = GBK）
+    Path(run_dir, "config_local.py").write_bytes(
+        "# -*- coding: gbk -*-\n# 中文注释\n".encode("gbk")
+        + b'API_KEY = "sk-gbk-installed"\n'
+    )
+    result = _run()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr("sk-gbk-installed"), result.stdout
+
+    # 非法编码仍按一行提示失败，不回显源码行
+    Path(run_dir, "config_local.py").write_bytes(b'API_KEY = "\xff\xfe broken"\n')
+    result = _run()
+    assert result.returncode != 0
+    assert "config_local.py" in result.stderr, result.stderr
+    print("✓ 安装形态 config_local.py 接受 UTF-8 BOM 与 coding cookie")
+
+
 def test_empty_env_model_and_base_url_fall_back():
     script = (
         "import sys;"
@@ -934,6 +994,7 @@ if __name__ == "__main__":
     test_config_local_loaded_without_cwd_on_sys_path()
     test_broken_config_local_import_is_not_swallowed()
     test_installed_form_reads_literal_api_key_without_executing()
+    test_installed_form_accepts_utf8_bom_and_coding_cookie()
     test_empty_env_model_and_base_url_fall_back()
     test_create_chat_model_max_retries_param()
     test_kb_import_rate_limit_env()

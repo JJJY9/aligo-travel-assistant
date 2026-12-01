@@ -4704,9 +4704,17 @@ def _oversized_storage_size(user_id: str) -> int | None:
 
     if STORAGE_CONFIG.get("postgres_dsn"):
         return None
-    path = memory_dir() / f"{user_id}.json"
+    base = memory_dir()
+    expected = f"{user_id}.json"
     try:
-        size = path.stat().st_size
+        # 先要求目录里有与请求 user_id 完全同拼写的条目：Windows / macOS
+        # 默认卷大小写不敏感，直接 stat 会把 ``alice`` 命中的 ``Alice.json``
+        # 当成本账号的体积——在归属校验之前就以对方尺寸回 413，既误导又
+        # 泄露对方数据量；精名不命中时交回 _open_long_term 的既有
+        # 「仅大小写/规范化不同」冲突提示。POSIX 下精名判定恒等于 stat 成功
+        if not any(entry.name == expected for entry in os.scandir(base)):
+            return None
+        size = (base / expected).stat().st_size
     except OSError:
         return None
     return size if size > MAX_BACKUP_BYTES else None
@@ -11113,6 +11121,11 @@ def main() -> None:
         version=f"Aligo Web {APP_VERSION}",
         help="显示版本号并退出",
     )
+    # --help / --version / 用法错误都由 argparse 直接写 stdout/stderr：Windows
+    # 非 CJK 代码页（cp1252 等）下中文帮助会抛 UnicodeEncodeError，必须在
+    # parse_args 之前把输出切到 UTF-8；下面的 configure_stdio() 仍要保留以
+    # 处理 stdin
+    configure_stdio(probe_stdin=False)
     args = parser.parse_args()
 
     configure_stdio()

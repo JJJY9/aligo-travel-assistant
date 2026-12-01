@@ -10399,6 +10399,40 @@ def test_export_early_rejects_oversized_json_account(monkeypatch):
     print("✓ 超限 JSON 账号的导出在读取前拒绝")
 
 
+def test_oversized_storage_size_requires_exact_filename(tmp_path, monkeypatch):
+    """大小写变体账号不得 stat 到对方的记忆文件（Windows/macOS 卷不区分大小写）。
+
+    Windows 上 ``alice.json`` 会命中 ``Alice.json``：导出预检在归属校验之前
+    就以对方文件体积回 413，既误导又泄露对方数据量。预检必须先确认目录里
+    有与请求 user_id 完全同拼写的条目；POSIX 下精名判定恒等于 stat 成功。
+
+    CI 的 ext4 区分大小写，这里用「alice.json 的 stat 落到 Alice.json」的
+    替身模拟大小写不敏感卷，保证回归在 Linux 上也能被抓住。
+    """
+    from pathlib import Path as _Path
+
+    from utils import user_import
+    from webapp import server as server_module
+
+    monkeypatch.setattr(server_module, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(user_import, "MAX_BACKUP_BYTES", 1024)
+    (tmp_path / "Alice.json").write_bytes(b"x" * 2048)
+
+    real_stat = _Path.stat
+
+    def _case_insensitive_stat(self, *args, **kwargs):
+        if self.name == "alice.json":
+            return real_stat(tmp_path / "Alice.json")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "stat", _case_insensitive_stat)
+
+    assert server_module._oversized_storage_size("alice") is None
+    assert server_module._oversized_storage_size("Alice") == 2048
+    assert server_module._oversized_storage_size("nobody") is None
+    print("✓ 导出体积预检只认精确文件名的账号")
+
+
 def test_import_dry_run_counts_dropped_knowledge():
     """解析阶段整组丢弃的残缺知识行计入 knowledge_skipped（README 口径）。"""
     client = _client()

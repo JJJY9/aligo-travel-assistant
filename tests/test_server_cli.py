@@ -5,6 +5,7 @@ Web 服务启动参数测试（无需 API Key、不启动服务器）
 """
 import logging
 import os
+import subprocess
 import sys
 import types
 
@@ -59,6 +60,30 @@ def test_public_bind_warns(monkeypatch, caplog):
     print("✓ 非环回监听地址给出安全警告")
 
 
+def test_help_output_survives_non_utf8_code_page():
+    """--help 必须早于 argparse 之前切 UTF-8：非 CJK 代码页下中文帮助曾崩溃。
+
+    Windows 英文/日文等默认代码页（cp1252 等）下，stdout 被重定向时
+    argparse 用该代码页编码中文帮助 → UnicodeEncodeError，帮助以 traceback
+    结束且 stdout 为空。用 PYTHONIOENCODING 模拟，与宿主平台无关。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+    env["PYTHONPATH"] = project_root + os.pathsep + env.get("PYTHONPATH", "")
+    result = subprocess.run(
+        [sys.executable, "-m", "webapp.server", "--help"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    text = result.stdout.decode("utf-8", "replace")
+    assert "usage:" in text, text[:200]
+    assert "启动 Aligo Web 服务" in text, text[:200]
+    print("✓ --help 在非 UTF-8 代码页下正常输出")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_version_flag": "需要 capsys 夹具",
 }
@@ -70,6 +95,7 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     _tmp_registry.install()
     test_loopback_host_detection()
+    test_help_output_survives_non_utf8_code_page()
     # caplog 用例用共享替身真实执行（监听告警断言不能跳过，假绿）
     import _caplog_shim
 
