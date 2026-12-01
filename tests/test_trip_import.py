@@ -2117,6 +2117,41 @@ def test_ics_duration_supported():
     print("✓ ICS DURATION 解析（P3D / P1W / 含时 / 非法告警）")
 
 
+def test_ics_duration_overlong_or_overflowing_falls_back():
+    """超长 / 越界 DURATION 只降级该事件时长，不能中断整份日历导入。
+
+    CPython 对 ``int(str)`` 有 4300 位转换上限（ValueError），timedelta
+    构造又要求分量在 C long 范围（OverflowError）：不可信日历里的
+    ``DURATION:P<4301 个 9>D`` 曾让 parse_trips_ics 直接抛出，同文件其它
+    合法事件全部不导入。
+    """
+    from utils.trip_import import parse_trips_ics
+
+    def build(duration_line: str) -> str:
+        return (
+            "BEGIN:VCALENDAR\nVERSION:2.0\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261110\nDURATION:P3D\n"
+            "SUMMARY:北京 → 上海（出差）\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261120\n"
+            + duration_line
+            + "SUMMARY:上海 → 北京（返程）\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+
+    for duration_line in (
+        "DURATION:P" + "9" * 4301 + "D\n",  # 超过 int 字符串转换上限
+        "DURATION:P" + "9" * 10 + "W\n",  # 周分量超出 C long
+        "DURATION:P" + "9" * 10 + "D\n",
+        "DURATION:PT" + "9" * 5000 + "H\n",
+    ):
+        rows, errors = parse_trips_ics(build(duration_line))
+        assert len(rows) == 2, (duration_line[:20], rows)
+        assert rows[0]["end_date"] == "2026-11-12", rows[0]
+        assert rows[1]["end_date"] == "", rows[1]
+        reasons = [reason for _, reason in getattr(errors, "warnings", [])]
+        assert any("时长" in reason for reason in reasons), reasons
+    print("✓ 超长 / 越界 DURATION 逐事件降级，不中断整份 ICS 导入")
+
+
 def test_machine_segment_beyond_scan_window():
     """首尾空白很长的字段（机器段超 2000 字符）回导不丢、身份闭合。"""
     from utils.trip_export import render_trips_ics
@@ -2250,6 +2285,7 @@ if __name__ == "__main__":
     test_ics_uid_survives_reimport_real_store()
     test_ics_uid_conflict_falls_back_to_random_token()
     test_ics_duration_supported()
+    test_ics_duration_overlong_or_overflowing_falls_back()
     test_machine_segment_beyond_scan_window()
     test_trip_export_import_limit_rows()
     print("\n全部通过")
