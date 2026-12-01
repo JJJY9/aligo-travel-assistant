@@ -563,14 +563,22 @@ _DURATION_RE = re.compile(
     r"(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?)",
 )
 
+# 与 utils/trip_dedupe.MAX_TRIP_ID_DIGITS 同一防御口径：CPython 3.11+ 对
+# int(str) 有 4300 位转换上限（ValueError），timedelta 构造又要求各分量
+# 在 C long 范围（OverflowError）。不可信日历里的超长 DURATION 不能把
+# 整个事件解析炸掉——任何分量超过 9 位都按非法时长返回 None，由调用方
+# 走「返程日期按单日导入」的既有告警路径。9 位的周 / 日分量仍可能超出
+# timedelta 范围，构造处保留 try/except 兜底。
+_MAX_DURATION_DIGITS = 9
+
 
 def _ics_duration(value: str) -> tuple[timedelta, bool] | None:
     """按 RFC 5545 dur-value 解析时长：返回 ``(时长, 是否含时间分量)``。
 
     支持 ``P3D`` / ``P1W`` / ``PT72H`` / ``P2DT5H``（可带 ± 号）。纯周 /
     日的全天事件按排他日期口径换算（与 ``DTEND;VALUE=DATE`` 等价），
-    含时分量按「结束时刻含在内」口径。非法值（``P3X`` / 空分量）返回
-    None；负时长与换算越界由调用方按单日处理。
+    含时分量按「结束时刻含在内」口径。非法值（``P3X`` / 空分量 / 超长
+    或越界分量）返回 None；负时长与换算越界由调用方按单日处理。
     """
     text = str(value or "").strip().upper()
     match = _DURATION_RE.fullmatch(text)
@@ -583,13 +591,21 @@ def _ics_duration(value: str) -> tuple[timedelta, bool] | None:
         return None
     if "T" in text and all(part is None for part in (hours, minutes, seconds)):
         return None
-    delta = timedelta(
-        weeks=int(weeks or 0),
-        days=int(days or 0),
-        hours=int(hours or 0),
-        minutes=int(minutes or 0),
-        seconds=int(seconds or 0),
-    )
+    if any(
+        part is not None and len(part) > _MAX_DURATION_DIGITS
+        for part in (weeks, days, hours, minutes, seconds)
+    ):
+        return None
+    try:
+        delta = timedelta(
+            weeks=int(weeks or 0),
+            days=int(days or 0),
+            hours=int(hours or 0),
+            minutes=int(minutes or 0),
+            seconds=int(seconds or 0),
+        )
+    except (OverflowError, ValueError):
+        return None
     if sign == "-":
         delta = -delta
     return delta, any(
