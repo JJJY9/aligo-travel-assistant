@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pathlib import Path
@@ -4283,6 +4283,40 @@ def test_import_marks_user_while_restoring(monkeypatch):
     finally:
         _cleanup(user_id)
     print("✓ 恢复写入期间标记用户，dry-run 不标记，失败清除标记")
+
+
+def test_import_marker_covers_late_rollback(monkeypatch):
+    """迟到删除回滚仍在写库时「正在恢复」标记必须有效（导出不得通过）。"""
+    client = _client()
+    state = client.app.state.aligo
+    user_id = _unique_user("web_import_marker_rollback")
+    seen: list[bool] = []
+    real_many = state.recently_deleted_many
+
+    def wrapped(uid, ids):
+        if uid == user_id:
+            seen.append(state.is_user_import_active(user_id))
+        return real_many(uid, ids)
+
+    monkeypatch.setattr(state, "recently_deleted_many", wrapped)
+    backup = {
+        "chat_history": [
+            {"role": "user", "content": "恢复数据", "session_id": "s-keep"}
+        ],
+        "session_titles": {"s-keep": "恢复数据"},
+    }
+    try:
+        response = client.post(
+            "/api/import", params={"user_id": user_id}, json={"backup": backup}
+        )
+        assert response.status_code == 200, response.text
+        assert seen, "导入流程应查询墓碑"
+        assert seen[-1] is True, (
+            "迟到删除回滚期间必须仍标记为正在恢复，导出不能读到半截快照"
+        )
+    finally:
+        _cleanup(user_id)
+    print("✓ 恢复标记覆盖迟到删除回滚阶段")
 
 
 def test_export_rejects_snapshot_when_restore_starts_mid_read(monkeypatch):
@@ -13590,6 +13624,54 @@ def test_pending_replay_skips_rolled_back_delete():
     print("✓ 补写前复查 + 写后补偿：回滚的删除不被固化")
 
 
+def test_tombstone_heal_rechecks_after_rollback():
+    """单键自愈补写与回滚交错：迟到 SET 必须按 token 写后复查并补偿删除。"""
+
+    class _HealRedis:
+        def __init__(self):
+            self.data = {}
+            self.on_set = None
+
+        def set(self, key, value, nx=False, ex=None):
+            hook, self.on_set = self.on_set, None
+            if hook is not None:
+                hook()
+            if nx and key in self.data:
+                return None
+            self.data[key] = value
+            return True
+
+        def exists(self, key):
+            return int(key in self.data)
+
+        def delete(self, key):
+            self.data.pop(key, None)
+            return 1
+
+        def eval(self, script, numkeys, *args):
+            key, expected = args[0], args[1]
+            if self.data.get(key) == expected:
+                self.data.pop(key, None)
+                return 1
+            return 0
+
+    shared = _HealRedis()
+    state = create_app(model=UsageTrackingModel(_FakeModel())).state.aligo
+    state._redis_client = shared
+    state._tombstones_shared = True
+
+    token = state.mark_deleted("u-heal", "s-heal")
+    key = "aligo:deleted:u-heal:s-heal"
+    assert shared.data[key] == token
+
+    # 自愈 SET 执行期间删除被回滚：unmark 撤销本地条目并按 token 删共享键
+    shared.on_set = lambda: state.unmark_deleted("u-heal", "s-heal", token)
+    assert state.is_recently_deleted("u-heal", "s-heal") is True
+    assert key not in shared.data, "回滚后迟到的自愈补写必须被补偿删除"
+    assert state.is_recently_deleted("u-heal", "s-heal") is False
+    print("✓ 单键墓碑自愈写后复查：回滚的删除不被固化")
+
+
 def test_delete_failures_roll_back_shared_tombstone(monkeypatch):
     """共享墓碑模式下删除失败 / 从未存在时也要回滚本请求的墓碑。"""
     from webapp import server as server_module
@@ -22592,6 +22674,138 @@ def test_sessions_cache_discards_writeback_after_invalidate(monkeypatch):
         server_module._SESSIONS_BASE_CACHE.clear()
         monkeypatch.setattr(server_module, "_group_sessions", real_group)
     print("✓ 失效代数阻止旧快照回填会话聚合缓存")
+
+
+def test_sessions_cache_generation_sampled_before_snapshot():
+    """快照读取后才发生的导入失效不能被同代数回写抵消（会话聚合）。"""
+    from webapp import server as server_module
+
+    user = "u-sessions-generation-window"
+    data = _sessions_cache_test_data("s1", archived=False)
+    server_module._SESSIONS_BASE_CACHE.clear()
+    try:
+        with server_module._sessions_base_cache_lock:
+            generation = server_module._sessions_base_cache_generation
+        # 数据快照已读好之后、进入缓存函数之前，导入线程完成并失效
+        server_module._invalidate_sessions_base_cache(user)
+        sessions, _count = server_module._sessions_base_for_user(
+            user, data, "exclude", generation_at_read=generation
+        )
+        assert sessions, "聚合结果仍必须返回"
+        assert (user, "exclude") not in server_module._SESSIONS_BASE_CACHE, (
+            "旧快照不得以失效后的代数回写缓存"
+        )
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    print("✓ 会话聚合缓存失效代数先于数据快照采样")
+
+
+def test_usage_cache_generation_sampled_before_snapshot(monkeypatch):
+    """快照读取后才发生的导入失效不能被同代数回写抵消（用量汇总）。"""
+    from webapp import server as server_module
+
+    user = "u-usage-generation-window"
+    history = _cache_hist("乙")
+    server_module._USAGE_SUMMARY_CACHE.clear()
+    calls: list[int] = []
+    real_summary = server_module._usage_summary
+
+    def counting(hist, tz):
+        calls.append(1)
+        return real_summary(hist, tz)
+
+    monkeypatch.setattr(server_module, "_usage_summary", counting)
+    try:
+        with server_module._usage_summary_cache_lock:
+            generation = server_module._usage_summary_cache_generation
+        server_module._invalidate_usage_summary_cache(user)
+        summary = server_module._usage_summary_for_user(
+            user, history, None, None, generation_at_read=generation
+        )
+        assert summary, "汇总仍必须实时计算并返回"
+        assert calls, "缓存拒绝回写时也必须实时计算"
+        assert user not in server_module._USAGE_SUMMARY_CACHE, (
+            "旧快照不得以失效后的代数回写缓存"
+        )
+        with server_module._usage_summary_cache_lock:
+            fresh_generation = server_module._usage_summary_cache_generation
+        server_module._usage_summary_for_user(
+            user, history, None, None, generation_at_read=fresh_generation
+        )
+        assert user in server_module._USAGE_SUMMARY_CACHE, (
+            "代数一致时应正常回写"
+        )
+    finally:
+        server_module._USAGE_SUMMARY_CACHE.clear()
+    print("✓ 用量汇总缓存失效代数先于数据快照采样")
+
+
+def test_sessions_cache_expires_at_future_timestamp_boundary(monkeypatch):
+    """时钟跨过「now+1h 上界」的未来时间戳边界时聚合缓存必须重算。"""
+    from webapp import server as server_module
+    from utils.timestamps import future_cutoff_key
+
+    wall = {"now": datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)}
+    mono = {"now": 1000.0}
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall["now"]
+            if tz is None:
+                return value.replace(tzinfo=None)
+            return value.astimezone(tz)
+
+    monkeypatch.setattr(server_module, "datetime", _FakeDateTime)
+    monkeypatch.setattr(
+        server_module,
+        "future_cutoff_key",
+        lambda: future_cutoff_key(wall["now"]),
+    )
+    monkeypatch.setattr(server_module.time, "monotonic", lambda: mono["now"])
+    user = "u-future-boundary"
+    past = (wall["now"] - timedelta(days=1)).isoformat()
+    # 未来时间戳只领先 1 小时 10 分：边界（now+10 分钟）落在 30 分钟 TTL 内，
+    # 从而能单独验证「边界重算」而不是靠 TTL 过期
+    ahead = (wall["now"] + timedelta(hours=1, minutes=10)).isoformat()
+    data = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "旧消息",
+                "timestamp": past,
+                "session_id": "s1",
+            },
+            {
+                "role": "user",
+                "content": "未来消息",
+                "timestamp": ahead,
+                "session_id": "s1",
+            },
+        ],
+        "session_titles": {},
+        "pinned_sessions": [],
+        "archived_sessions": [],
+    }
+    server_module._SESSIONS_BASE_CACHE.clear()
+    try:
+        first, _ = server_module._sessions_base_for_user(user, data, "exclude")
+        assert first[0]["updated_at"].startswith("2026-05-31"), first[0]
+        # 边界之前仍正常命中（TTL 与边界都未到）
+        wall["now"] = wall["now"] + timedelta(minutes=5)
+        mono["now"] += 5 * 60
+        again, _ = server_module._sessions_base_for_user(user, data, "exclude")
+        assert again is first
+        # 越过边界（now+10 分钟）但仍在 30 分钟 TTL 内：必须重算并采用
+        # 未来时间戳作为 updated_at
+        wall["now"] = datetime(2026, 6, 1, 0, 20, tzinfo=timezone.utc)
+        mono["now"] += 15 * 60
+        fresh, _ = server_module._sessions_base_for_user(user, data, "exclude")
+        assert fresh is not first, "边界到期后必须重新聚合"
+        assert fresh[0]["updated_at"].startswith("2026-06-01T01:10:00"), fresh[0]
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    print("✓ 会话聚合缓存在未来时间戳边界到期")
 
 
 def test_sessions_cache_keyed_by_session_version():

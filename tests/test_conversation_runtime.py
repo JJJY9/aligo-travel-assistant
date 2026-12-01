@@ -166,6 +166,38 @@ def test_ask_runs_memory_io_off_event_loop():
     print("✓ ask 的记忆读写全部离开事件循环线程")
 
 
+def test_checkpoint_clear_wait_is_bounded(monkeypatch):
+    """被放弃的检查点写线程仍持锁时，成功回合的清理等待必须有界。"""
+    import agents.conversation as conversation_module
+
+    runtime, _memory = _make_runtime()
+    monkeypatch.setattr(
+        conversation_module, "_CHECKPOINT_CLEAR_TIMEOUT_SEC", 0.1
+    )
+    release = threading.Event()
+
+    def blocked_clear():
+        release.wait(5)
+
+    runtime._clear_checkpoint = blocked_clear  # type: ignore[method-assign]
+
+    async def _run():
+        result = await asyncio.wait_for(runtime.ask("你好"), timeout=2.0)
+        # 放行被阻塞的清理线程，避免 asyncio.run 退场时等待默认线程池
+        release.set()
+        return result
+
+    started = time.monotonic()
+    try:
+        result = asyncio.run(_run())
+    finally:
+        release.set()
+    elapsed = time.monotonic() - started
+    assert result["persisted"] is True
+    assert elapsed < 2.0, "清理超时不能挂起已落库的回合"
+    print("✓ 成功的回合不被检查点清理无界阻塞")
+
+
 def test_failed_orchestration_leaves_no_long_term_user_turn():
     """编排失败时长期记忆不留孤儿用户提问，短期暂存提问同步回滚。"""
     runtime, memory = _make_runtime()
@@ -2511,6 +2543,11 @@ if __name__ == "__main__":
         mp.undo()
     test_parse_failure_is_user_facing_error()
     test_persist_guard_reaches_memory_write()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_checkpoint_clear_wait_is_bounded(mp)
+    finally:
+        mp.undo()
     import _caplog_shim
 
     _shim = _caplog_shim.CaplogShim()

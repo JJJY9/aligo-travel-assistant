@@ -186,7 +186,12 @@ from utils.trip_import import (
 )
 from utils.trip_sort import trip_sort_key
 from utils.travel_stats import summarize_travel
-from utils.timestamps import chronological_key, future_cutoff_key, to_aware
+from utils.timestamps import (
+    FUTURE_SKEW,
+    chronological_key,
+    future_cutoff_key,
+    to_aware,
+)
 from utils.turn_meta import extract_turn_meta
 from utils.usage import add_usage
 from utils.version import APP_VERSION
@@ -3026,6 +3031,19 @@ class AligoWebApp:
                         nx=True,
                         ex=max(1, int(remaining)),
                     )
+                    # 写后复查：并发回滚可能已在本次 SET 之前按 token 撤销
+                    # 本地条目（并删掉共享墓碑），迟到的补写会把回滚固化成
+                    # 真实删除。token 匹配保证不会误删其它请求新写的墓碑
+                    with self._tombstone_lock:
+                        current = self._deleted_sessions.get(key)
+                        kept = current is not None and current[1] == token
+                    if not kept:
+                        client.eval(
+                            _UNMARK_TOMBSTONE_LUA,
+                            1,
+                            self._deleted_key(user_id, session_id),
+                            token,
+                        )
                     self._tombstones_shared = True
                     self._tombstone_retry_at = 0.0
                     return True
@@ -3094,6 +3112,20 @@ class AligoWebApp:
                     nx=True,
                     ex=max(1, int(remaining)),
                 )
+                # 写后复查（同单键路径）：并发回滚撤销本地条目后，迟到的
+                # 补写必须按 token CAS 撤回，否则已回滚的删除被固化
+                with self._tombstone_lock:
+                    current = self._deleted_sessions.get(
+                        self._session_key(user_id, session_id)
+                    )
+                    kept = current is not None and current[1] == token
+                if not kept:
+                    client.eval(
+                        _UNMARK_TOMBSTONE_LUA,
+                        1,
+                        self._deleted_key(user_id, session_id),
+                        token,
+                    )
             if pending:
                 pipeline_factory = getattr(client, "pipeline", None)
                 if callable(pipeline_factory):
@@ -5040,6 +5072,7 @@ def _group_sessions(
     archived: list[str] | None = None,
     archived_mode: str = "exclude",
     live_session_ids: set[str] | None = None,
+    future_boundary: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """按会话聚合消息；提供 query 时只返回命中该关键字的会话，并附带命中片段。
 
@@ -5047,6 +5080,9 @@ def _group_sessions(
     ``live_session_ids``：可选出参，回填聚合后列表可见的会话 ID 集合
     （与 ``_archived_count`` 的存活会话口径一致），供列表端点省掉第二次
     全量扫描。
+    ``future_boundary``：可选出参，回填本次被「now + 1h」上界排除的最早
+    未来时间戳排序键（没有则为空）。聚合缓存据此在时钟跨过该边界时
+    重算，而不是等到 TTL 过期。
     """
     # 片段 / 标题匹配都用原文查询：_ci_find 自己处理大小写（lower() 改变
     # 长度时改在原文上用正则定位）。先把查询 lower 会让含 İ 的关键字在
@@ -5089,7 +5125,15 @@ def _group_sessions(
         if timestamp:
             parsed_key = _cached_chronological_key(tz_epoch, timestamp)
             # 未来异常时间戳不参与最近更新（非法 / 空键仍按原行为参与）
-            if not (parsed_key and parsed_key > future_cutoff):
+            if parsed_key and parsed_key > future_cutoff:
+                # 记录最早被排除的时间戳：时钟推进到 future_cutoff 达到
+                # 它时聚合结果会变，缓存必须在那之前失效
+                if future_boundary is not None and (
+                    not future_boundary
+                    or parsed_key < future_boundary[0]
+                ):
+                    future_boundary[:] = [parsed_key]
+            else:
                 current_key = updated_keys.get(str(session_id))
                 if current_key is None or parsed_key > current_key:
                     # 取会话内最大时间戳：恢复早于现有会话的备份后，消息按导出
@@ -5484,8 +5528,17 @@ def _usage_summary_for_user(
     history: list[dict[str, Any]],
     tz: str | None = None,
     session_version: str | None = None,
+    *,
+    generation_at_read: int | None = None,
 ) -> dict[str, Any]:
-    """带缓存的用量汇总（/api/status 专用；导出路径仍走实时计算）。"""
+    """带缓存的用量汇总（/api/status 专用；导出路径仍走实时计算）。
+
+    ``generation_at_read``：调用方在读取数据快照**之前**采样的失效代数
+    （须在 ``_usage_summary_cache_lock`` 内取）。函数入口再采样会把
+    「快照读取 → 函数入口」之间的导入失效漏掉：基于旧快照的汇总会以
+    新代数通过回写校验，在净零指纹下复活刚被失效的条目。缺省 None
+    保持直接调用方（测试 / 内部复用）的旧行为。
+    """
     fingerprint = _usage_history_fingerprint(history, tz, session_version)
     zone = _usage_zone(tz)
     tz_key = zone.key if zone is not None else ""
@@ -5503,7 +5556,11 @@ def _usage_summary_for_user(
                 _USAGE_SUMMARY_CACHE.move_to_end(user_id)
                 per_user.move_to_end(tz_key)
                 return cached[1]
-        generation = _usage_summary_cache_generation
+        generation = (
+            _usage_summary_cache_generation
+            if generation_at_read is None
+            else generation_at_read
+        )
     summary = _usage_summary(history, tz)
     with _usage_summary_cache_lock:
         if _usage_summary_cache_generation != generation:
@@ -5546,13 +5603,16 @@ def _invalidate_usage_summary_cache(user_id: str) -> None:
 # O(1) 的首尾消息与元数据——会话标题 / 置顶 / 归档 / 历史条数或末条变化
 # 都会自然失效（编辑与删除只发生在末轮或改变条数）。缓存值为纯数据，
 # 出参仍经 sanitize_json 深拷贝，不会被下游改写。
-# 条目值：(指纹, 会话列表, 归档计数, 写入时刻 monotonic, 估算字节)。键为
-# (user_id, archived_mode)：普通视图与归档视图各占一条，来回切换不再互相
+# 条目值：(指纹, 会话列表, 归档计数, 写入时刻 monotonic, 估算字节,
+# 未来时间戳边界 deadline)。deadline 为 None 表示没有「now + 1h 上界」
+# 之外的未来时间戳；否则到达墙钟边界后聚合输出会变（会话的 updated_at
+# / 排序切换），命中必须提前失效——指纹只含数据，看不到时间推进。
+# 键为 (user_id, archived_mode)：普通视图与归档视图各占一条，来回切换不再互相
 # 顶掉（此前 archived_mode 在指纹里、单槽位按键删除，切一次视图就全量重算
 # 两次）。按总字节预算 + 空闲 TTL + LRU 逐出：只按用户数封顶时，32 个大型
 # 账号的聚合结果可常驻 GB 级内存（单个 4 万会话账号约 16-60MB），长期闲置
 # 账号也永不回收
-_SESSIONS_BASE_CACHE: "OrderedDict[tuple[str, str], tuple[tuple[Any, ...], list[dict[str, Any]], int, float, int]]" = (
+_SESSIONS_BASE_CACHE: "OrderedDict[tuple[str, str], tuple[tuple[Any, ...], list[dict[str, Any]], int, float, int, float | None]]" = (
     OrderedDict()
 )
 _SESSIONS_BASE_CACHE_MAX = 32
@@ -5623,6 +5683,8 @@ def _sessions_base_for_user(
     archived_mode: str,
     session_version: str | None = None,
     query: str = "",
+    *,
+    generation_at_read: int | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """带缓存的会话聚合（/api/sessions 列表专用）。
 
@@ -5630,6 +5692,11 @@ def _sessions_base_for_user(
     按键 ``(user_id, archived_mode + NUL + q)`` 另存一槽——前端每次键入
     停顿 / 翻页 / 归档探针都以同一 q 重发，此前每次都全量重扫历史并逐条
     做可见文本匹配（60k 消息实测命中约 0.6s、未命中约 1.8s）。
+
+    ``generation_at_read``：调用方在读取数据快照之前采样的失效代数
+    （须在 ``_sessions_base_cache_lock`` 内取）；缺省 None 时在函数入口
+    采样（直接调用方的旧行为）。前移采样的原因同
+    :func:`_usage_summary_for_user`：避免旧快照以新代数回写复活缓存。
     """
     cache_key = _sessions_cache_key(user_id, archived_mode, query)
     fingerprint = _sessions_base_fingerprint(data, archived_mode, session_version)
@@ -5640,14 +5707,20 @@ def _sessions_base_for_user(
             cached is not None
             and cached[0] == fingerprint
             and now - cached[3] <= _SESSIONS_BASE_CACHE_TTL_SEC
+            and (cached[5] is None or now <= cached[5])
         ):
             _SESSIONS_BASE_CACHE.move_to_end(cache_key)
             return cached[1], cached[2]
         if cached is not None:
             # 指纹不符 / 空闲过期：旧条目随本次重算替换
             del _SESSIONS_BASE_CACHE[cache_key]
-        generation = _sessions_base_cache_generation
+        generation = (
+            _sessions_base_cache_generation
+            if generation_at_read is None
+            else generation_at_read
+        )
     live_ids: set[str] = set()
+    future_boundary: list[str] = []
     sessions = _group_sessions(
         data["chat_history"],
         1_000_000,
@@ -5657,7 +5730,25 @@ def _sessions_base_for_user(
         data.get("archived_sessions") or [],
         archived_mode,
         live_session_ids=live_ids,
+        future_boundary=future_boundary,
     )
+    # 「now + 1h」上界越过最早被排除的时间戳时，同一份数据的聚合输出会
+    # 改变（updated_at 与排序）。把这一刻换算成 monotonic deadline，与
+    # TTL 一起决定命中；解析失败 / 极远未来退回纯 TTL
+    boundary_deadline: float | None = None
+    if future_boundary:
+        try:
+            boundary_time = datetime.fromisoformat(future_boundary[0])
+            boundary_deadline = time.monotonic() + max(
+                0.0,
+                (
+                    boundary_time
+                    - FUTURE_SKEW
+                    - datetime.now(timezone.utc)
+                ).total_seconds(),
+            )
+        except (ValueError, OverflowError):
+            boundary_deadline = None
     archived_count = _archived_count(data, live_ids)
     entry_bytes = _sessions_base_entry_bytes(sessions)
     with _sessions_base_cache_lock:
@@ -5672,6 +5763,7 @@ def _sessions_base_for_user(
             archived_count,
             time.monotonic(),
             entry_bytes,
+            boundary_deadline,
         )
         # 总预算 / 用户数封顶，从最久未访问（LRU 头）逐出；至少保留刚写入
         # 的条目（单条超过总预算时宁可短暂超预算，也避免每次请求都重算
@@ -7415,6 +7507,11 @@ def create_app(model: Any = None) -> FastAPI:
         # 导入后版本」的回填进缓存（与偏好快照的读序一致）。无 Redis /
         # 读取失败返回 None，退回进程内指纹语义
         session_version = read_session_cache_version(user_id)
+        # 失效代数必须在数据快照之前采样（与版本同序）：快照读取到缓存
+        # 函数入口之间若发生导入失效，函数入口再采样会拿到新代数，让基于
+        # 旧快照的汇总通过回写校验并在净零指纹下复活
+        with _usage_summary_cache_lock:
+            usage_generation = _usage_summary_cache_generation
         # strict：配置 PostgreSQL 但当前不可用时返回可重试 503，不能把
         # 回退 JSON（陈旧甚至为空）当账号现状展示——详情、元数据写接口与
         # CLI 已是 strict 口径，列表 / 概览曾静默展示降级数据、口径分叉
@@ -7491,7 +7588,11 @@ def create_app(model: Any = None) -> FastAPI:
                 "statistics": data["statistics"],
                 "storage": describe_backends(wait_for_create=False),
                 "usage": _usage_summary_for_user(
-                    user_id, data["chat_history"], tz, session_version
+                    user_id,
+                    data["chat_history"],
+                    tz,
+                    session_version,
+                    generation_at_read=usage_generation,
                 ),
             }
         )
@@ -7737,6 +7838,10 @@ def create_app(model: Any = None) -> FastAPI:
         # 跨进程版本先于数据读取（同 /api/status）：净零导入后其它 worker
         # 的旧聚合缓存因版本变化立即失效
         session_version = read_session_cache_version(user_id)
+        # 失效代数先于数据快照采样（同 /api/status）：否则快照读取到缓存
+        # 函数入口之间的导入失效会被漏掉，旧聚合以新代数写回复活
+        with _sessions_base_cache_lock:
+            sessions_generation = _sessions_base_cache_generation
         # strict：与详情 / 写接口 / CLI 同口径——PG 故障期不能把回退 JSON
         # 的会话列表当「当前数据」展示（列表可点开的会话在详情却 503）
         data = _load_user_data(user_id, strict=True)
@@ -7744,7 +7849,12 @@ def create_app(model: Any = None) -> FastAPI:
         # 查询词与无查询词走同一条带缓存路径：同一 q 的键入停顿 / 翻页 /
         # 归档探针直接复用上次聚合，不再每次全量重扫并逐条匹配
         sessions, archived_count = _sessions_base_for_user(
-            user_id, data, archived_mode, session_version, query=q
+            user_id,
+            data,
+            archived_mode,
+            session_version,
+            query=q,
+            generation_at_read=sessions_generation,
         )
         total = len(sessions)
         # 旧记忆 / 手写文件里的标题与首条消息可能含孤立代理项：列表响应
@@ -10730,6 +10840,10 @@ def create_app(model: Any = None) -> FastAPI:
                 )
 
                 def _run_import() -> dict[str, Any]:
+                    # 恢复标记的生命周期必须覆盖整个 _run_import（含迟到
+                    # 删除回滚），由外层 finally 统一解除；异常 / 预览路径
+                    # 未开始导入时保持 False
+                    began_import = False
                     if not dry_run:
                         # 排队期间（单 worker 可能等数分钟）会话可能被其它
                         # 实例删除：快照与写库之间必须复查墓碑，避免把已删除
@@ -10850,8 +10964,11 @@ def create_app(model: Any = None) -> FastAPI:
                                 knowledge_unverified=knowledge_skip_reason,
                             )
                         # 写入前标记该用户：导出入口与读完快照时的检查都会
-                        # 拒绝并发导出，避免导出半截备份
+                        # 拒绝并发导出，避免导出半截备份。标记必须覆盖
+                        # 「写库 + 迟到删除回滚」的整个生命周期（见外层
+                        # finally），否则回滚写库期间导出会读到半截快照
                         state.begin_user_import(user_id)
+                        began_import = True
                         applied: dict[str, Any] = {}
 
                         def _rollback_late_deleted() -> tuple[set[str], list[str]]:
@@ -10914,8 +11031,6 @@ def create_app(model: Any = None) -> FastAPI:
                             if not dry_run:
                                 _rollback_late_deleted()
                             raise
-                        finally:
-                            state.end_user_import(user_id)
                         # 导入可能覆盖 / 删除偏好：清掉已建会话的 5 秒快照
                         _invalidate_preference_caches(user_id)
                         # 恢复可能覆盖 / 丢弃会话：旧长期总结不能再注入
@@ -10960,6 +11075,11 @@ def create_app(model: Any = None) -> FastAPI:
                         return counts
                     finally:
                         _close_long_term(store)
+                        # 解除「正在恢复」标记放在迟到删除回滚之后（成功
+                        # 路径的回滚在 return 前已执行，异常路径在 except
+                        # 中执行）：回滚仍在写库时导出必须继续被拒绝
+                        if began_import:
+                            state.end_user_import(user_id)
                         # dry_run 预览不改变任何数据：会话 / 用量缓存与
                         # 时间戳 memo 无需失效，共享版本也不应被推进
                         # （与 CLI 预览只读同口径）

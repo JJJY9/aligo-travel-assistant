@@ -57,6 +57,9 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 _STAGE_VISIBLE_WAIT_SEC = 5.0
+# 成功回合的检查点清理等待上限：被放弃的检查点写线程可能仍持 store 锁，
+# 无上限等待会把已落库的回合永久挂起（占住用户锁 / 半开试探名额）
+_CHECKPOINT_CLEAR_TIMEOUT_SEC = 5.0
 
 
 def _wait_stage_visible(
@@ -593,8 +596,21 @@ class ConversationRuntime:
             # 同一键请求必须重新执行，不能静默返回上一问缓存的子结果。
             # 清理走线程池：CheckpointStore.clear 取线程锁并 unlink，被
             # 放弃的检查点写线程可能仍持锁（prune / fsync 秒级），在事件
-            # 循环线程直接调用会冻结同进程全部请求
-            await asyncio.to_thread(self._clear_checkpoint)
+            # 循环线程直接调用会冻结同进程全部请求。等待同样必须有界：
+            # clear 一旦排在被放弃写线程的锁后面，无 wait_for 的 to_thread
+            # 会把已成功落库的回合永久挂起（占着用户锁）。超时只放弃等待，
+            # 线程仍会在锁释放后完成清理，残留由 TTL / 容量上限兜底
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(self._clear_checkpoint),
+                    timeout=_CHECKPOINT_CLEAR_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "清理执行检查点超时（会话 %s/%s），交 TTL / 容量上限兜底",
+                    self.user_id,
+                    self.session_id,
+                )
             if defer_supported:
                 # 现在才提交偏好 / 行程；取消与墓碑否决的回合不会执行到这里，
                 # 避免台账出现没有对话的事实记录。落库完成回调可能已调度提交
