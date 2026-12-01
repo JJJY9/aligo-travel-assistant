@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 import pytest
 
@@ -1033,6 +1034,10 @@ def test_late_callback_without_checkpoint_key_keeps_next_checkpoint():
         runtime._commit_deferred_after_persist(
             fut2, checkpoint_key="turn-9:hash", deferred_epoch=1
         )
+        # 检查点清理已移入线程池：等它落地再断言
+        deadline = time.monotonic() + 5.0
+        while not cleared and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
 
     asyncio.run(_scenario())
     assert cleared == ["turn-9:hash"], (
@@ -2448,6 +2453,46 @@ def test_intention_context_filters_blank_preference_items():
     print("✓ Web 意图上下文剔除偏好列表空项")
 
 
+def test_runtime_reports_pending_writes():
+    """drain 超时后残留的在途 Future 必须让 has_pending_writes 为真。"""
+    runtime, _ = _make_runtime()
+
+    async def _scenario():
+        loop = asyncio.get_running_loop()
+        assert runtime.has_pending_writes() is False
+        persist = loop.create_future()
+        runtime._pending_persist = persist
+        assert runtime.has_pending_writes() is True
+        persist.set_result(True)
+        assert runtime.has_pending_writes() is False
+        runtime._pending_memory_commit = loop.create_future()
+        assert runtime.has_pending_writes() is True
+        runtime._pending_memory_commit.set_result(True)
+        assert runtime.has_pending_writes() is False
+
+    asyncio.run(_scenario())
+    print("✓ has_pending_writes 反映后台在途写入")
+
+
+def test_checkpoint_clear_runs_off_event_loop():
+    """检查点清理取线程锁：成功落库后的 clear 不能阻塞事件循环线程。"""
+    runtime, _ = _make_runtime()
+    loop_thread = threading.get_ident()
+    cleared: list[int] = []
+
+    class _Orch(_FakeOrchestrator):
+        def clear_checkpoint(self):
+            cleared.append(threading.get_ident())
+
+    runtime.orchestrator = _Orch()
+    asyncio.run(runtime.ask("你好"))
+    assert cleared, "成功回合必须清理检查点"
+    assert cleared[0] != loop_thread, (
+        "检查点清理在事件循环线程同步执行会冻结其它请求"
+    )
+    print("✓ 检查点清理离开事件循环线程")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -2502,6 +2547,8 @@ if __name__ == "__main__":
     test_rollback_thread_waits_for_staged_write_visibility()
     test_drain_budget_covers_rollback_wait()
     test_late_callback_without_checkpoint_key_keeps_next_checkpoint()
+    test_runtime_reports_pending_writes()
+    test_checkpoint_clear_runs_off_event_loop()
     test_memory_without_rollback_hook_is_tolerated()
     test_cancel_during_deferred_commit_does_not_double_usage()
     test_rollback_slot_cleared_after_completion()

@@ -576,8 +576,11 @@ class ConversationRuntime:
             # 同一份用量再记入下一轮（与 CLI 的 usage_settled 时序一致）
             settlement["done"] = True
             # 整轮已落库：检查点只服务于同一轮的重试 / 重启，成功后再用
-            # 同一键请求必须重新执行，不能静默返回上一问缓存的子结果
-            self._clear_checkpoint()
+            # 同一键请求必须重新执行，不能静默返回上一问缓存的子结果。
+            # 清理走线程池：CheckpointStore.clear 取线程锁并 unlink，被
+            # 放弃的检查点写线程可能仍持锁（prune / fsync 秒级），在事件
+            # 循环线程直接调用会冻结同进程全部请求
+            await asyncio.to_thread(self._clear_checkpoint)
             if defer_supported:
                 # 现在才提交偏好 / 行程；取消与墓碑否决的回合不会执行到这里，
                 # 避免台账出现没有对话的事实记录。落库完成回调可能已调度提交
@@ -900,7 +903,15 @@ class ConversationRuntime:
         # 只按键清理：没有 checkpoint_key 的回合从未创建过检查点，不能
         # 退回「清理当前键」——迟到回调跨轮时那会删掉下一轮刚建立的检查点
         if checkpoint_key:
-            self._clear_checkpoint_key(checkpoint_key)
+            # 与成功路径同一论证：CheckpointStore.clear 取线程锁，迟到写
+            # 线程仍持锁时在事件循环线程同步清理会冻结全部请求，交线程池
+            try:
+                fut.get_loop().run_in_executor(
+                    None, self._clear_checkpoint_key, checkpoint_key
+                )
+            except RuntimeError:
+                # 事件循环已关闭（进程退出）：退回同步清理（内部已吞异常）
+                self._clear_checkpoint_key(checkpoint_key)
         # 延迟记忆按负载纪元提交：上一轮迟到的回调只能提交仍属于上一轮的
         # 负载（新一轮已暂存时由编排层按纪元拒绝，不会提前提交新负载）
         self._schedule_deferred_commit(epoch=deferred_epoch)
@@ -1137,6 +1148,23 @@ class ConversationRuntime:
             raise
         except Exception:  # noqa: BLE001 - 写入失败已逐条吞掉
             pass
+
+    def has_pending_writes(self) -> bool:
+        """是否有仍在后台执行的落库 / 回滚 / 延迟提交任务。
+
+        停机与 LRU 关闭会话前用于跳过「占用计数已归零但写入线程仍在跑」
+        的会话：drain 超时后租约仍会释放，此时关闭存储连接会让迟到写入
+        在已关闭的连接上重连继续写
+        """
+        for name in (
+            "_pending_persist",
+            "_pending_memory_commit",
+            "_pending_rollback",
+        ):
+            future = getattr(self, name, None)
+            if future is not None and not future.done():
+                return True
+        return False
 
     def close(self) -> None:
         """释放会话占用的资源（PostgreSQL 连接等）。"""

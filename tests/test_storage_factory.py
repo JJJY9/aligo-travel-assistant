@@ -4259,6 +4259,45 @@ def test_pg_reconnects_after_connection_error():
     print("✓ PostgreSQL 连接失效后重连重试")
 
 
+def test_pg_close_blocks_late_writes_and_reconnect():
+    """close 后迟到的写入按持久化失败拒绝，不得自动重连造出会话外的连接。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    class _Conn:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    store = object.__new__(PostgresLongTermMemory)
+    store._conn = _Conn()
+    store._closed = False
+    store._conn_lock = threading.RLock()
+    store._retry_errors = ()
+    store._schema_drift_errors = ()
+    store._non_retry_db_errors = ()
+    connects: list[bool] = []
+
+    def fake_connect():
+        connects.append(True)
+        return _Conn()
+
+    store._connect = fake_connect
+    store.close()
+    assert store._conn.closed is True
+    assert store._closed is True
+    with pytest.raises(MemoryPersistenceError):
+        store._execute("SELECT 1")
+    with pytest.raises(MemoryPersistenceError):
+        with store._advisory_lock("lock-name"):
+            pass
+    assert connects == [], "已关闭实例不得自动重连"
+    store.close()
+    assert store._closed is True, "close 必须幂等"
+    print("✓ close 后迟到写入拒绝且不重连")
+
+
 def _restore_local() -> None:
     """恢复默认本地后端配置（本文件的配置改动不能泄漏到后续测试）。"""
     _set("redis_url", "")

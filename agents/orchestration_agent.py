@@ -899,6 +899,17 @@ class OrchestrationAgent(AgentBase):
         def _clear(done: asyncio.Future[bool]) -> None:
             if getattr(self, "_deferred_commit_task", None) is done:
                 self._deferred_commit_task = None
+            # 等待方被取消 / 超时放弃时无人再取这个任务的异常，事件循环
+            # 只会打印未脱敏的 "Task exception was never retrieved"。这里
+            # 取走并脱敏记录；正常等待路径会由调用方再记一条（可接受的
+            # 重复日志），关键是不再静默丢失失败信息
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.warning(
+                    "延迟记忆提交失败（后台）：%s", redacted_exc_text(exc)
+                )
 
         task.add_done_callback(_clear)
         return await asyncio.shield(task)

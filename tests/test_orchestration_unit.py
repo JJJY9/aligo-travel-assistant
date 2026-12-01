@@ -4596,6 +4596,51 @@ def test_checkpoint_reruns_downstream_when_upstream_input_changes(tmp_path):
     assert third_a.calls == 0 and third_b.calls == 0, "同输入重试仍应复用检查点"
 
 
+def test_deferred_commit_consumes_exception_after_waiter_cancel():
+    """等待方被取消后内层提交异常必须被取走，不得留未检索 traceback。"""
+    import contextlib
+    import threading
+
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    started = threading.Event()
+    release = threading.Event()
+    unretrieved: list[str] = []
+
+    def failing_update(intention, results):
+        started.set()
+        release.wait(5)
+        raise RuntimeError("simulated disk full")
+
+    orchestrator._update_memory = failing_update  # type: ignore[method-assign]
+    orchestrator._deferred_memory = ({}, [])
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(
+            lambda _loop, ctx: unretrieved.append(str(ctx.get("message")))
+        )
+        waiter = asyncio.ensure_future(orchestrator.commit_deferred_memory())
+        assert await asyncio.to_thread(started.wait, 5), "内层提交未启动"
+        waiter.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await waiter
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while (
+            orchestrator._deferred_commit_task is not None
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert not any(
+        "never retrieved" in message for message in unretrieved
+    ), unretrieved
+    print("✓ 等待方取消后延迟提交异常被消费")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理
