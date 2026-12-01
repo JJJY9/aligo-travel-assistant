@@ -385,13 +385,15 @@ def test_parse_export_skips_invalid_rows():
     }
     sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
     assert sections["preferences"] == {"home_location": "北京"}
-    # 未补零的日期归一后保真保留（备份恢复优先于格式严格）；倒置区间
-    # 同样按原样保留（整条丢弃会让备份静默丢行程），错误列表给出提示
+    # 升级前备份（无 uid_token）的日期保留原文：恢复后旧日历 UID 仍按原文
+    # 计算，改写补零会让同一行程的日历事件身份漂移；倒置区间同样按原样
+    # 保留（整条丢弃会让备份静默丢行程），错误列表给出提示
     assert [t["start_date"] for t in sections["trips"]] == [
-        "2026-01-01",
+        "2026-1-1",
         "2026-12-05",
         "2026-12-01",
     ]
+    # 校验链路仍按归一后的日期工作：倒置区间以归一值比较
     inverted = [
         t for t in sections["trips"] if t["start_date"] == "2026-12-05"
     ]
@@ -628,6 +630,63 @@ def test_restore_pre_upgrade_backup_keeps_legacy_uid():
     finally:
         store._close() if hasattr(store, "_close") else None
     print("✓ 恢复升级前备份保持旧公式，改动日期后一次性切换")
+
+
+def test_restore_pre_upgrade_unpadded_dates_keep_legacy_uid():
+    """升级前备份的未补零 / 全角日期恢复后保留原文：旧公式 UID 不漂移。
+
+    旧版导出会把存储原文写进 ICS 的 UID 摘要；恢复端若把「2026-1-5」
+    改写为「2026-01-05」，同一行程换机后日历 UID 变化、客户端把整趟
+    行程当新事件重复追加。
+    """
+    from utils.trip_export import render_trip_ics
+
+    def _uid_of(text):
+        for line in text.replace("\r\n ", "").split("\r\n"):
+            if line.startswith("UID:"):
+                return line[4:]
+        raise AssertionError("缺少 UID 行")
+
+    for index, start in enumerate(["2026-1-5", "２０２６-１-５"]):
+        user_id = f"u-legacy-unpadded-{index}"
+        payload = {
+            "trip_history": [
+                {
+                    "trip_id": "trip_1",
+                    "destination": "上海",
+                    "start_date": start,
+                    "end_date": "",
+                }
+            ]
+        }
+        sections, errors = parse_user_export(
+            json.dumps(payload, ensure_ascii=False)
+        )
+        assert errors == [], errors
+        assert sections["trips"][0]["start_date"] == start, (
+            "升级前备份的日期原文必须保真"
+        )
+        uid_before = _uid_of(
+            render_trip_ics(
+                {
+                    "trip_id": "trip_1",
+                    "destination": "上海",
+                    "start_date": start,
+                    "end_date": "",
+                },
+                user_id,
+            )
+        )
+        store = _real_store(user_id)
+        try:
+            import_user_data(store, sections)
+            trips = store.get_trip_history(limit=None)
+            assert trips[0]["start_date"] == start
+            assert "uid_token" not in trips[0]
+            assert _uid_of(render_trip_ics(trips[0], user_id)) == uid_before
+        finally:
+            store._close() if hasattr(store, "_close") else None
+    print("✓ 升级前备份的未补零 / 全角日期恢复后日历 UID 不变")
 
 
 def test_import_roundtrip_and_idempotent():

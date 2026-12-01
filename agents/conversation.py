@@ -674,6 +674,13 @@ class ConversationRuntime:
             # 落库结果要透传给客户端：墓碑否决（committed=False）时回答
             # 并没有写入历史，调用方不能把它当成功（Web 会提示"本轮未保存"）
             "persisted": committed is not False,
+            # 本轮助手消息实际落库的时间戳（与刷新后历史显示同口径）；
+            # 未落库 / 旧版内存对象没有该属性时为 None
+            "assistant_timestamp": (
+                getattr(self.memory, "last_turn_assistant_timestamp", None)
+                if committed is not False
+                else None
+            ),
         }
 
     async def _request_staged_rollback(

@@ -10,14 +10,15 @@ import time
 from datetime import date
 
 from utils.timestamps import chronological_key
+from utils.trip_export import normalize_identity_date
 
 # 与 utils.trip_export 的身份日期形态完全同口径：分隔符兼容 /、点号与中文，
 # 允许结尾「日 / 号」。此前用前缀匹配会把 "2026-03-12T10:00:00" 截成日期，
 # 而状态筛选 / 统计 / 日历走 normalize_identity_date 的 fullmatch 视其为
 # 无日期——同一批行程在「最近 5 条」与状态徽标里互相矛盾。
-_DATE_TEXT_RE = re.compile(
-    r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$"
-)
+# 只做形态守卫；实际的归一复用 normalize_identity_date 的身份投影
+# （剥终端控制符 / CR 归一），排序与状态 / 统计对含控制符的日期同口径。
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def _tz_epoch() -> tuple[int, int, int, tuple[str, str]]:
@@ -38,12 +39,11 @@ def _cached_chronological_key(
 
 @functools.lru_cache(maxsize=1 << 14)
 def _normalized_date_key_text(text: str) -> str:
-    match = _DATE_TEXT_RE.match(text)
-    if not match:
+    normalized = normalize_identity_date(text)
+    if not _ISO_DATE_RE.fullmatch(normalized):
         return ""
-    year, month, day = (int(part) for part in match.groups())
     try:
-        return date(year, month, day).isoformat()
+        return date.fromisoformat(normalized).isoformat()
     except ValueError:
         return ""
 

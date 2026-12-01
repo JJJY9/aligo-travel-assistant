@@ -75,6 +75,12 @@ def test_trip_sort_uses_identity_date_shape():
     assert normalized_date_key("2026/3/12") == "2026-03-12"
     assert normalized_date_key("2026-03-12T10:00:00") == ""
     assert normalized_date_key("2026-03-12 10:00:00") == ""
+    # 含控制符的日期经身份投影后仍是有效日期：排序不能与状态 / 统计分叉
+    assert normalized_date_key("2026-03-12\x07") == "2026-03-12"
+    assert normalized_date_key("2026\x07-03-12") == "2026-03-12"
+    assert normalized_date_key("2026-03-12\x7f") == "2026-03-12"
+    assert normalized_date_key("2026-02-31") == ""
+    assert normalized_date_key("20260312") == ""
 
     timed = {"trip_id": "trip_1", "start_date": "2026-03-12T10:00:00"}
     dated = {"trip_id": "trip_2", "start_date": "2026-01-01"}

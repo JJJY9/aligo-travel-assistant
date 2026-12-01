@@ -255,6 +255,34 @@ def test_truncated_iso_dates_are_rejected_not_folded():
     print("✓ 截断造成的伪合法日期被拒绝")
 
 
+def test_normalize_date_defaults_to_request_clock():
+    """省略 today 的相对日期与同模块事项归一同一口径（请求时钟）。"""
+    from datetime import datetime, timedelta
+
+    import pytest
+
+    from utils import clock
+
+    fixed = datetime.now() + timedelta(days=1, hours=2)
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(clock, "now", lambda: fixed)
+        mp.setattr(clock, "today", lambda: fixed.date())
+        assert normalize_date("今天") == fixed.date().isoformat()
+        assert normalize_date("明天") == (
+            fixed.date() + timedelta(days=1)
+        ).isoformat()
+        assert normalize_date("明天") == normalize_date(
+            "明天", fixed.date()
+        )
+        assert normalize_event_data({"start_date": "明天"})["start_date"] == (
+            fixed.date() + timedelta(days=1)
+        ).isoformat()
+    finally:
+        mp.undo()
+    print("✓ normalize_date 缺省与请求时钟同口径")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -274,4 +302,5 @@ if __name__ == "__main__":
     test_event_date_range_is_consistent_across_year_boundary()
     test_event_range_containing_today_across_new_year()
     test_truncated_iso_dates_are_rejected_not_folded()
+    test_normalize_date_defaults_to_request_clock()
     print("\n全部通过")

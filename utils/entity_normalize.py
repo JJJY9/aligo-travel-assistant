@@ -85,7 +85,15 @@ def normalize_date(
     未写年份的日期按 ``today`` 所在年、已过去的月日顺延到明年；
     ``周X`` 未指明周次时取未来最近一天。
     """
-    base = today or date.today()
+    if today is None:
+        # 与同模块 normalize_event_range / normalize_event_data 的缺省同一
+        # 口径：Web 请求已绑定浏览器时区，省略 today 的调用（如自定义技能
+        # 复用本函数）不能按服务器日期解析「明天」，否则跨日时整体早一天
+        from utils.clock import today as clock_today
+
+        base = clock_today()
+    else:
+        base = today
     text = str(value or "").strip()
     if not text:
         return None

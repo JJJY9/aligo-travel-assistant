@@ -596,6 +596,30 @@ def test_csv_oversized_field_returns_error_and_keeps_rows():
     assert any("CSV 解析失败" in message for _, message in errors), errors
     print("✓ 超长 CSV 字段按解析错误返回（不再整条命令 traceback）")
 
+def test_csv_import_normalizes_historical_date_forms():
+    """历史 CSV 的未补零 / 全角 / 点号日期按身份口径归一后入库；真坏日期仍拒绝。"""
+    from utils.trip_import import parse_trips_csv
+
+    text = (
+        "出发地,目的地,出发日期,返程日期\n"
+        "北京,上海,2026-1-5,2026-1-7\n"
+        "北京,广州,２０２６-１２-０１,\n"
+        "北京,深圳,2026.3.12,\n"
+        "北京,杭州,2026-13-40,\n"
+        "北京,苏州,待定,\n"
+    )
+    rows, errors = parse_trips_csv(text)
+    assert [row["start_date"] for row in rows] == [
+        "2026-01-05",
+        "2026-12-01",
+        "2026-03-12",
+    ], rows
+    assert rows[0]["end_date"] == "2026-01-07"
+    assert len(errors) == 2, errors
+    assert all("日期格式" in message for _, message in errors), errors
+    print("✓ 历史 CSV 日期按身份口径归一（真坏日期仍拒绝）")
+
+
 def test_trip_identity_normalizes_unpadded_dates():
     """去重键对 YYYY-M-D 补零：历史未补零行程与补零后的导入视为同一行程。"""
     from utils.trip_import import trip_identity
@@ -2169,6 +2193,7 @@ if __name__ == "__main__":
     test_ics_empty_origin_roundtrip()
     test_ics_datetime_offset_converts_local_date()
     test_trip_identity_normalizes_unpadded_dates()
+    test_csv_import_normalizes_historical_date_forms()
     test_ics_invalid_utc_offset_does_not_abort()
     test_ics_tzid_parameter_matches_utc_representation()
     test_csv_oversized_field_returns_error_and_keeps_rows()

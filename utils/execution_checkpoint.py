@@ -254,10 +254,15 @@ class CheckpointStore:
 
     def _clean_temp_files(self) -> None:
         """清理崩溃 / 断电遗留的临时文件（调用方已持有 ``self._lock``）。"""
-        cutoff = time.time() - max(self.ttl_sec, 60.0)
+        now = time.time()
+        cutoff = now - max(self.ttl_sec, 60.0)
         for path in self.root.glob(".*.tmp"):
             try:
-                if path.stat().st_mtime < cutoff:
+                mtime = path.stat().st_mtime
+                # mtime 落在未来容差之外与 _checkpoint_expired 同口径：
+                # 时钟前跳 / 快照恢复 / 同步工具保留未来 mtime 时差值恒为
+                # 负，只按 `< cutoff` 永远不会清理，孤儿临时文件无限累积
+                if mtime < cutoff or mtime - now > FUTURE_MTIME_TOLERANCE_SEC:
                     path.unlink()
             except OSError:
                 continue
@@ -359,7 +364,8 @@ class CheckpointStore:
             Path.cwd() / "data" / "runtime" / "checkpoints",
             package_root() / "data" / "runtime" / "checkpoints",
         ]
-        cutoff = time.time() - max(self.ttl_sec, DEFAULT_TTL_SEC)
+        now = time.time()
+        cutoff = now - max(self.ttl_sec, DEFAULT_TTL_SEC)
         removed = 0
         for legacy in candidates:
             try:
@@ -370,7 +376,13 @@ class CheckpointStore:
                 continue
             for path in list(legacy.glob("*.json")) + list(legacy.glob(".*.tmp")):
                 try:
-                    if path.stat().st_mtime >= cutoff:
+                    mtime = path.stat().st_mtime
+                    # 未来 mtime 与刚写入同等不可信：按过期处理（与
+                    # _checkpoint_expired 的容差同口径），否则永不清理
+                    if (
+                        mtime >= cutoff
+                        and mtime - now <= FUTURE_MTIME_TOLERANCE_SEC
+                    ):
                         continue
                     # 只删本模块形态的文件：wheel 部署下 CWD 可能是任意
                     # 应用目录，宽匹配会删掉别人 data/runtime/checkpoints

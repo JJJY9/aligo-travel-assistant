@@ -186,7 +186,7 @@ from utils.trip_import import (
 )
 from utils.trip_sort import trip_sort_key
 from utils.travel_stats import summarize_travel
-from utils.timestamps import chronological_key, to_aware
+from utils.timestamps import chronological_key, future_cutoff_key, to_aware
 from utils.turn_meta import extract_turn_meta
 from utils.usage import add_usage
 from utils.version import APP_VERSION
@@ -4894,6 +4894,11 @@ def _group_sessions(
     # 历史，原实现对同一个最新时间戳反复 fromisoformat，几十万条消息时 CPU
     # 直接翻倍
     updated_keys: dict[str, Any] = {}
+    # 未来时间戳（导入 / 备份恢复允许超前，年份上限 2100）不参与「最近
+    # 更新」：与存储层「最近 N 条」窗口（now + 1h 上界）同一口径。否则
+    # 一条 2030 年的导入消息会让会话永久置顶，且此后真实消息永远无法把
+    # 它降下去；消息本身仍计入数量 / 标题 / 搜索片段，数据不丢。
+    future_cutoff = future_cutoff_key()
     # 同一会话 ID 在成千上万条消息上重复出现：请求内去重校验，聚合
     # 输出逐项不变（session_id 空间由 _SESSION_ID_VALIDATION_CACHE_LIMIT 封顶）
     addressable_by_id: dict[str, str | None] = {}
@@ -4913,12 +4918,14 @@ def _group_sessions(
         timestamp = str(message.get("timestamp") or "")
         if timestamp:
             parsed_key = _cached_chronological_key(tz_epoch, timestamp)
-            current_key = updated_keys.get(str(session_id))
-            if current_key is None or parsed_key > current_key:
-                # 取会话内最大时间戳：恢复早于现有会话的备份后，消息按导出
-                # 顺序（时间升序）追加，直接覆盖会让 updated_at 回拨、排序错位
-                updated_keys[str(session_id)] = parsed_key
-                entry["updated_at"] = timestamp
+            # 未来异常时间戳不参与最近更新（非法 / 空键仍按原行为参与）
+            if not (parsed_key and parsed_key > future_cutoff):
+                current_key = updated_keys.get(str(session_id))
+                if current_key is None or parsed_key > current_key:
+                    # 取会话内最大时间戳：恢复早于现有会话的备份后，消息按导出
+                    # 顺序（时间升序）追加，直接覆盖会让 updated_at 回拨、排序错位
+                    updated_keys[str(session_id)] = parsed_key
+                    entry["updated_at"] = timestamp
         if not entry["title"] and message.get("role") == "user":
             title = _session_title_from_content(message.get("content"))
             if title:
@@ -6163,7 +6170,10 @@ def create_app(model: Any = None) -> FastAPI:
                 "dir_found": skills_found,
                 "ok": skills_ok,
             },
-            "time": datetime.now().isoformat(timespec="seconds"),
+            # 带偏移的服务器本地 ISO：naive 串会被监控 / 诊断脚本按客户端
+            # 本地时区解释（UTC 容器 + 东八区客户端差 8 小时），与导出时间
+            # 等对外时间戳的「带偏移」口径也不一致
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
 
     @app.get("/api/weather")
@@ -7449,11 +7459,17 @@ def create_app(model: Any = None) -> FastAPI:
         request: Request,
         user_id: str = Query(..., pattern=_ID_PATTERN),
         format: Literal["md", "html"] = Query(default="md"),
+        tz: str | None = Query(default=None, max_length=64),
     ) -> Response:
         """导出全部会话为单个文件（按最近更新排序，含归档会话）。
 
         ``format=html`` 与 CLI ``sessions-export --html`` 同一渲染口径
         （单文件内嵌样式、全部内容单次转义）。
+
+        ``tz`` 为浏览器上报的 IANA 时区（与对话 / 用量面板同口径）：Markdown
+        的「最近更新」按该时区换算；缺省 / 非法时回退进程本地时区（旧客户端
+        与 CLI 行为不变）。容器 TZ=UTC 部署下缺省会把东八区用户的时间早 8
+        小时输出、可落到前一天。
 
         必须声明在 ``/api/sessions/{session_id}`` 之前，否则会被动态路由捕获。
         """
@@ -7535,7 +7551,11 @@ def create_app(model: Any = None) -> FastAPI:
                 },
             )
         markdown, count = render_all_sessions_markdown(
-            user_id, messages, titles, sessions=grouped
+            user_id,
+            messages,
+            titles,
+            sessions=grouped,
+            tz=_usage_zone(tz),
         )
         if not count:
             raise HTTPException(status_code=404, detail="没有可导出的会话")
@@ -8844,6 +8864,15 @@ def create_app(model: Any = None) -> FastAPI:
                             "session_id": session.session_id,
                             **result,
                         }
+                        # 助手回答落库时间归一为带偏移 ISO（与历史消息
+                        # timestamp 同口径）：前端用完成时刻更新气泡时钟，
+                        # 刷新前后不再显示两个时间
+                        if done_event.get("assistant_timestamp"):
+                            done_event["assistant_timestamp"] = (
+                                _aware_timestamp_text(
+                                    done_event["assistant_timestamp"]
+                                )
+                            )
                         if idem_key is not None:
                             _remember_idempotent(
                                 state.idempotency,

@@ -599,6 +599,19 @@ function clockTime(timestamp) {
   return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
 
+// 浏览器 IANA 时区（不可用 / 抛错时返回空串）：导出与用量面板把服务器
+// 容器时区（常为 UTC）换算成用户本地口径
+function browserTimeZone() {
+  try {
+    if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    }
+  } catch (error) {
+    /* 环境不支持 Intl：保持空串，服务端回退进程本地时区 */
+  }
+  return "";
+}
+
 let toastTimer = null;
 function toast(message) {
   // 先取消 hidden 再写文本：隐藏期间的内容变更不会被 role=status 播报
@@ -3051,6 +3064,7 @@ function createAssistantMessage(regenText = "") {
   const root = document.createElement("div");
   root.className = "msg assistant";
   const head = messageHead("");
+  const timeEl = head.querySelector("time");
   const trace = createTrace();
   const bubble = document.createElement("div");
   bubble.className = "bubble answer";
@@ -3061,6 +3075,15 @@ function createAssistantMessage(regenText = "") {
   root.append(head, trace.root, bubble, foot);
 
   function setReply(markdown, data) {
+    // 气泡创建于请求发出前（时钟是发送时刻），服务端落库的助手时间戳是
+    // 生成完成时刻：done 时用落库值更新气泡，刷新前后同一回答显示同一
+    // 时间；旧服务端不带该字段时退回完成时刻，不再停在发送时刻
+    if (data && data.assistant_timestamp) {
+      const text = clockTime(data.assistant_timestamp);
+      if (text) timeEl.textContent = text;
+    } else if (timeEl) {
+      timeEl.textContent = clockNow();
+    }
     bubble.innerHTML = renderMarkdown(markdown || "（无内容）");
     bubble.hidden = false;
     foot.hidden = false;
@@ -3100,7 +3123,7 @@ function createAssistantMessage(regenText = "") {
     }
   }
 
-  return { root, trace, setReply, fail };
+  return { root, trace, setReply, fail, timeEl };
 }
 
 /* ---------- 会话管理 ---------- */
@@ -3194,7 +3217,10 @@ function dateGroupLabel(timestamp) {
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const day = new Date(date.getFullYear(), date.getMonth(), date.getDate());
   const diff = Math.round((today - day) / 86400000);
-  if (diff <= 0) return "今天";
+  // 未来时间戳（备份恢复允许保留，年份上限 2100）单独成组：归入「今天」
+  // 会让用户以为未来日期的会话产生于今天，与后端按真实时刻倒序矛盾
+  if (diff < 0) return "未来";
+  if (diff === 0) return "今天";
   if (diff === 1) return "昨天";
   return "更早";
 }
@@ -9526,16 +9552,22 @@ function bindEvents() {
     );
   });
   els.exportSessions.addEventListener("click", (event) => {
+    // tz：Markdown 的「最近更新」按浏览器时区换算（服务器容器常为 UTC，
+    // 东八区用户否则看到早 8 小时、可落到前一天的时间）
+    const tz = browserTimeZone();
+    const tzQuery = tz ? `&tz=${encodeURIComponent(tz)}` : "";
     downloadFromApi(
-      `/api/sessions/export?user_id=${encodeURIComponent(state.userId)}`,
+      `/api/sessions/export?user_id=${encodeURIComponent(state.userId)}${tzQuery}`,
       `aligo_sessions_${exportSafeName(state.userId)}.md`,
       event.currentTarget,
     );
   });
   els.exportSessionsHtml.addEventListener("click", (event) => {
     // 与 CLI sessions-export --html 同一渲染口径：单文件内嵌样式、可分享 / 打印
+    const tz = browserTimeZone();
+    const tzQuery = tz ? `&tz=${encodeURIComponent(tz)}` : "";
     downloadFromApi(
-      `/api/sessions/export?user_id=${encodeURIComponent(state.userId)}&format=html`,
+      `/api/sessions/export?user_id=${encodeURIComponent(state.userId)}&format=html${tzQuery}`,
       `aligo_sessions_${exportSafeName(state.userId)}.html`,
       event.currentTarget,
     );

@@ -6,7 +6,11 @@ from typing import Any
 from utils.console import strip_terminal_controls
 from utils.session_title import DEFAULT_SESSION_TITLE, session_title_from_content
 from utils.stored_message import render_stored_message
-from utils.timestamps import chronological_key, display_local_timestamp
+from utils.timestamps import (
+    chronological_key,
+    display_local_timestamp,
+    future_cutoff_key,
+)
 
 _FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 
@@ -295,15 +299,23 @@ def _session_title(
 
 
 def _latest_timestamp(messages: list[dict[str, Any]]) -> str:
-    """会话内最大消息时间戳（与 /api/sessions、cli sessions 同一口径）。"""
+    """会话内最大消息时间戳（与 /api/sessions、cli sessions 同一口径）。
+
+    未来异常时间戳（导入 / 备份恢复允许超前，年份上限 2100，上界为
+    now + 1 小时）不参与「最近更新」：一条 2030 年的消息否则会让会话
+    在合集导出里永久排第一，与存储层「最近 N 条」窗口的口径矛盾。
+    """
     latest = ""
     latest_key = ""
     seen = False
+    cutoff = future_cutoff_key()
     for message in messages:
         timestamp = str(message.get("timestamp") or "")
         if not timestamp:
             continue
         key = chronological_key(timestamp)
+        if key and key > cutoff:
+            continue
         # 严格 >：并列时刻保留先出现者；用 seen 判断首条而不是「key 为空」，
         # 全非法时间戳的会话不能从首条退化成末条
         if not seen or key > latest_key:
@@ -346,11 +358,16 @@ def render_all_sessions_markdown(
     titles: dict[str, str] | None = None,
     *,
     sessions: list[tuple[str, list[dict[str, Any]]]] | None = None,
+    tz: Any = None,
 ) -> tuple[str, int]:
     """把全部会话渲染为一份 Markdown，返回 (文本, 会话数)。
 
     ``sessions`` 传入调用方已算好的分组时直接复用（CLI 列表 / 导出同一份
     确定性分组），不再对全量消息做第二遍分组与最大时间戳解析。
+
+    ``tz`` 为展示时区（Web 导出接浏览器上报时区）：容器 TZ=UTC 部署时
+    进程本地等于 UTC，东八区用户看到的「最近更新」会早 8 小时；缺省
+    ``None`` 保持进程本地时区（CLI / 旧客户端行为不变）。
     """
     titles = titles or {}
     if sessions is None:
@@ -374,7 +391,7 @@ def render_all_sessions_markdown(
                 "",
                 f"- 会话：{sanitize_title(session_id)}",
                 f"- 消息数：{len(session_messages)}",
-                f"- 最近更新：{sanitize_title(display_local_timestamp(_latest_timestamp(session_messages)) or '—')}",
+                f"- 最近更新：{sanitize_title(display_local_timestamp(_latest_timestamp(session_messages), tz=tz) or '—')}",
                 "",
             ]
         )

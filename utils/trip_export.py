@@ -192,6 +192,11 @@ def _export_order_key(
     )
 
 
+# 供 Markdown 用户导出复用同一行序（user-export 的「历史行程」全表此前
+# 按存储插入序输出，与 CSV / HTML / ICS 的日期倒序相反）
+export_order_key = _export_order_key
+
+
 def render_trips_csv(trips: list[dict[str, Any]]) -> str:
     """把行程列表渲染为带 BOM 的 CSV 文本（含表头，按出发日期倒序）。"""
     buffer = io.StringIO()

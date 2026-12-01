@@ -818,6 +818,14 @@ def test_health_endpoint():
     data = _client().get("/api/health").json()
     assert data["status"] == "ok"
     assert data["version"]
+    # 对外时间必须带偏移：naive 串会被客户端按自身时区解释（差数小时）
+    from datetime import datetime
+
+    stamp = datetime.fromisoformat(data["time"])
+    assert stamp.tzinfo is not None, data["time"]
+    assert abs(
+        (stamp - datetime.now().astimezone()).total_seconds()
+    ) < 120
     assert data["storage"]["short_term"] in {"memory", "redis"}
     assert data["storage"]["long_term"] in {"json", "postgres"}
     assert data["rate_limit"] in {"memory", "redis"}
@@ -3158,6 +3166,53 @@ def test_session_updated_at_uses_max_timestamp():
     assert to_aware(updated).tzinfo is not None
     assert sessions[0]["session_id"] == "s1", "按最大时间戳倒序排列"
     print("✓ 会话 updated_at 取最大时间戳（恢复旧备份不回拨排序）")
+
+
+def test_session_updated_at_excludes_future_timestamps():
+    """未来异常时间戳不参与最近更新：会话不能永久置顶、消息仍完整保留。"""
+    from datetime import datetime, timedelta
+
+    from webapp.server import _group_sessions
+
+    now = datetime.now().replace(microsecond=0)
+    future = (now + timedelta(days=2)).isoformat()
+    farther = (now + timedelta(days=3)).isoformat()
+    older = (now - timedelta(days=3)).isoformat()
+    latest = (now - timedelta(hours=1)).isoformat()
+    history = [
+        {
+            "session_id": "s-fut",
+            "role": "user",
+            "content": "未来导入",
+            "timestamp": future,
+        },
+        {
+            "session_id": "s-fut",
+            "role": "user",
+            "content": "真实消息",
+            "timestamp": older,
+        },
+        {
+            "session_id": "s-now",
+            "role": "user",
+            "content": "最新会话",
+            "timestamp": latest,
+        },
+        {
+            "session_id": "s-only-fut",
+            "role": "user",
+            "content": "只有未来消息",
+            "timestamp": farther,
+        },
+    ]
+    sessions = _group_sessions(history, 1_000_000)
+    by_id = {item["session_id"]: item for item in sessions}
+    assert by_id["s-fut"]["updated_at"].startswith(older[:16]), by_id
+    assert by_id["s-only-fut"]["updated_at"] == "", "只有未来消息时无最近更新"
+    assert sessions[0]["session_id"] == "s-now", "真实最新会话排第一"
+    assert sessions[-1]["session_id"] == "s-only-fut", "无最近更新排最后"
+    assert by_id["s-fut"]["message_count"] == 2, "未来消息仍计入条数"
+    print("✓ 会话列表排除未来时间戳的最近更新")
 
 
 def test_limiter_degraded_uses_probe_for_idle_buckets():
@@ -6138,6 +6193,12 @@ def test_export_all_sessions_api():
         try:
             store.add_chat_message("user", "第一问", "s-a")
             store.add_chat_message("assistant", "回答一", "s-a")
+            store.add_chat_message(
+                "user",
+                "跨日时间",
+                "s-tz",
+                timestamp="2026-11-30T16:30:00+00:00",
+            )
             store.add_chat_message("user", "第二问", "s-b")
             store.set_session_title("s-b", "杭州行程")
         finally:
@@ -6153,6 +6214,26 @@ def test_export_all_sessions_api():
         assert exported.text.startswith("# Aligo 会话导出")
         assert "杭州行程" in exported.text and "第一问" in exported.text
         assert "### 用户" in exported.text and "### Aligo" in exported.text
+
+        # tz：Markdown 的「最近更新」按浏览器时区换算；缺省 / 非法回退进程本地
+        shanghai_export = client.get(
+            "/api/sessions/export",
+            params={"user_id": user_id, "tz": "Asia/Shanghai"},
+        )
+        assert "最近更新：2026-12-01 00:30:00" in shanghai_export.text
+        utc_export = client.get(
+            "/api/sessions/export", params={"user_id": user_id, "tz": "UTC"}
+        )
+        assert "最近更新：2026-11-30 16:30:00" in utc_export.text
+        bad_zone = client.get(
+            "/api/sessions/export",
+            params={"user_id": user_id, "tz": "Mars/Base"},
+        )
+        assert bad_zone.status_code == 200, "未知时区回退进程本地，不能 500"
+        too_long = client.get(
+            "/api/sessions/export", params={"user_id": user_id, "tz": "x" * 65}
+        )
+        assert too_long.status_code == 422
 
         # format=html：与 CLI sessions-export --html 同一渲染口径
         html_export = client.get(

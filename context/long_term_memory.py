@@ -31,7 +31,7 @@ from utils.chat_import import (
     prepare_import_messages,
     session_dedupe_key,
 )
-from utils.atomic_write import fsync_parent_dir
+from utils.atomic_write import FUTURE_MTIME_TOLERANCE_SEC, fsync_parent_dir
 from utils.errors import MemoryPersistenceError
 from utils.file_lock import file_lock
 from utils.log_redact import redacted_exc_text
@@ -576,7 +576,8 @@ class LongTermMemory:
         if self._orphan_temps_checked:
             return
         self._orphan_temps_checked = True
-        cutoff = time.time() - _ORPHAN_TEMP_MIN_AGE_SEC
+        now = time.time()
+        cutoff = now - _ORPHAN_TEMP_MIN_AGE_SEC
         prefix = f".{self.user_id}."
         try:
             with os.scandir(os.path.dirname(self.db_path) or ".") as entries:
@@ -587,7 +588,14 @@ class LongTermMemory:
                     ):
                         continue
                     try:
-                        if entry.stat().st_mtime < cutoff:
+                        mtime = entry.stat().st_mtime
+                        # mtime 落在未来容差之外与陈旧条目同等处理：时钟
+                        # 前跳 / 快照恢复 / 同步工具保留未来 mtime 时差值
+                        # 恒为负，整份记忆快照的临时文件会永不清理
+                        if (
+                            mtime < cutoff
+                            or mtime - now > FUTURE_MTIME_TOLERANCE_SEC
+                        ):
                             os.remove(entry.path)
                     except OSError:
                         continue

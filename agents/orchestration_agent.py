@@ -392,17 +392,25 @@ def _trip_date(value: Any) -> str:
 
 
 def _trip_identity_date(value: Any) -> str:
-    """历史行程行按身份口径归一日期（斜杠 / 未补零 / ISO 时间戳）。
+    """历史行程行按身份口径归一日期（斜杠 / 未补零 / 不全日期）。
 
     读侧 trip_interval 与存储去重都按 ``normalize_identity_date`` 解析
     （备份恢复保真保留的 ``2026/03/11`` 是合法历史形态）；用写入侧的
     严格 ``_trip_date`` 比较历史行会永远匹配不上斜杠行，补出发地 / 补
-    返程分支失效后同一趟行程被重复建档。当前轮输入仍走 ``_trip_date``
-    的严格归一（写入侧语义不变）。
+    返程分支失效后同一趟行程被重复建档。
+
+    身份日期只认完整的 ``YYYY-MM-DD``：带时间后缀 / 基本格式 / 待定的
+    值在状态、统计、排序里都视为无日期（README「带时间后缀按无日期」），
+    不能在这里用 ``_trip_date`` 截成日期——否则同一条历史行在编排的同趟
+    识别里是有效日期、在存储去重里不是，两边口径互相矛盾。当前轮输入
+    仍走 ``_trip_date`` 的严格归一（写入侧语义不变）。
     """
     from utils.trip_export import normalize_identity_date
 
-    return _trip_date(normalize_identity_date(value))
+    normalized = normalize_identity_date(value)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized):
+        return ""
+    return _trip_date(normalized)
 
 
 def _trip_id_occurs_once(history: list[dict[str, Any]], trip_id: Any) -> bool:

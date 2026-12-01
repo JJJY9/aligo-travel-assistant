@@ -3583,6 +3583,14 @@ def test_update_memory_matches_slash_date_history_row():
 
     assert _trip_identity_date("2026/03/11") == "2026-03-11"
     assert _trip_date("2026/03/11") == ""
+    # 身份日期只认完整 YYYY-MM-DD：带时间后缀 / 基本格式 / 非法日历日与
+    # 状态 / 统计 / 存储去重同口径按无日期处理
+    assert _trip_identity_date("2026-03-12T10:00:00") == ""
+    assert _trip_identity_date("2026-03-12T10:00:00+08:00") == ""
+    assert _trip_identity_date("2026-03-12 10:00:00") == ""
+    assert _trip_identity_date("2026-02-30") == ""
+    assert _trip_identity_date("2026-3-1") == "2026-03-01"
+    assert _trip_identity_date("2026.3.12") == "2026-03-12"
     print("✓ 历史斜杠日期参与同趟识别")
 
 

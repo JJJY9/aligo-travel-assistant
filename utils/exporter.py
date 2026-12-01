@@ -20,6 +20,7 @@ from utils.json_safe import sanitize_json, sanitize_message_content
 from utils.session_markdown import sanitize_body
 from utils.stored_message import render_stored_message
 from utils.timestamps import display_local_timestamp, to_aware
+from utils.trip_export import export_order_key
 
 _CELL_BREAK = re.compile(r"[\r\n]+")
 
@@ -115,11 +116,15 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.append("（暂无偏好）")
 
     lines += ["", "## 历史行程", ""]
-    trips = data.get("trip_history") or []
+    trip_history = data.get("trip_history") or []
+    # 与 CSV / HTML / ICS 共用同一导出排序键（出发日期倒序）：存储按插入序
+    # 返回，备份恢复会把旧行程追加到表尾，直接遍历会让「历史行程」与其它
+    # 所有行程视图的行序相反。非对象脏行一并过滤（trip.get 会崩）
+    trips = [item for item in trip_history if isinstance(item, dict)]
     if trips:
         lines.append("| ID | 出发地 | 目的地 | 出发日期 | 返程日期 | 目的 |")
         lines.append("| --- | --- | --- | --- | --- | --- |")
-        for trip in trips:
+        for trip in sorted(trips, key=export_order_key, reverse=True):
             lines.append(
                 f"| {_md_cell(trip.get('trip_id', ''))} | "
                 f"{_md_cell(trip.get('origin') or '-')} | "

@@ -119,6 +119,43 @@ def test_group_sessions_uses_max_timestamp_within_session():
     print("✓ 会话排序与最近更新取会话内最大时间戳")
 
 
+def test_future_timestamp_not_used_for_latest_update():
+    """未来异常时间戳不参与最近更新排序与合集导出（数据正文仍保留）。"""
+    from datetime import datetime, timedelta
+
+    now = datetime.now().replace(microsecond=0)
+    future = (now + timedelta(days=2)).isoformat()
+    older = (now - timedelta(days=3)).isoformat()
+    latest = (now - timedelta(hours=1)).isoformat()
+    messages = [
+        _msg("user", "未来导入消息", "s-fut", future),
+        _msg("user", "真实消息", "s-fut", older),
+        _msg("user", "最新会话", "s-now", latest),
+    ]
+    grouped = group_sessions(messages)
+    assert [session_id for session_id, _ in grouped] == ["s-now", "s-fut"]
+    text, _ = render_all_sessions_markdown("u1", messages)
+    assert f"- 最近更新：{older[:16].replace('T', ' ')}" in text
+    assert "未来导入消息" in text, "未来消息正文仍完整导出（保真）"
+    print("✓ 未来时间戳不参与合集导出最近更新")
+
+
+def test_render_all_sessions_markdown_honors_explicit_tz():
+    """Web 导出显式时区：容器 UTC 下东八区用户看到本地时间。"""
+    from zoneinfo import ZoneInfo
+
+    messages = [_msg("user", "hi", "s1", "2026-11-30T16:30:00+00:00")]
+    shanghai, _ = render_all_sessions_markdown(
+        "u1", messages, tz=ZoneInfo("Asia/Shanghai")
+    )
+    assert "- 最近更新：2026-12-01 00:30:00" in shanghai
+    utc, _ = render_all_sessions_markdown(
+        "u1", messages, tz=ZoneInfo("UTC")
+    )
+    assert "- 最近更新：2026-11-30 16:30:00" in utc
+    print("✓ 合集导出支持显式展示时区")
+
+
 def test_body_structure_cannot_spoof_sessions():
     """正文里的分隔线 / 二级标题 / 角色标题只能留在引用块内。"""
     lines = [
@@ -694,6 +731,8 @@ if __name__ == "__main__":
     test_custom_title_single_line_and_escaped()
     test_fallback_title_escaped_like_custom()
     test_group_sessions_uses_max_timestamp_within_session()
+    test_future_timestamp_not_used_for_latest_update()
+    test_render_all_sessions_markdown_honors_explicit_tz()
     test_body_structure_cannot_spoof_sessions()
     test_unclosed_fence_balanced_within_message()
     test_code_content_not_entity_escaped()

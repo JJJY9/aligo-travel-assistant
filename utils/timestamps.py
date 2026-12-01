@@ -10,8 +10,14 @@ naive 时间戳按「该时刻」的本机时区解释（含夏令时）：不�
 7 月运行时会用 +02:00 解释 1 月的墙钟时间，排序相差一小时。
 """
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
+
+# 「未来时间戳」容差：备份恢复 / 导入允许保留超前时间戳（年份上限 2100），
+# 存储层「最近 N 条」窗口以 now + 该容差为上界把它们当异常数据排除；会话
+# 列表 / CLI / 合集导出的「最近更新」必须用同一口径，否则一条 2030 年的
+# 导入消息会让会话永久置顶、前端按未来日期显示「今天」。
+FUTURE_SKEW = timedelta(hours=1)
 
 # ISO 8601 基本格式（``+0800`` / ``+08``）与逗号小数只在 3.11 起被
 # ``datetime.fromisoformat`` 接受；项目支持 3.10，同一份备份在 3.10 上
@@ -123,20 +129,26 @@ def to_aware(value: Any) -> "datetime | None":
 
 
 def display_local_timestamp(
-    value: Any, fmt: str = "%Y-%m-%d %H:%M:%S"
+    value: Any,
+    fmt: str = "%Y-%m-%d %H:%M:%S",
+    tz: tzinfo | None = None,
 ) -> str:
     """时间戳的本地展示文本（导出 / 列表同一口径）。
 
     PostgreSQL 读回带时区的 UTC、JSON 后端存 naive 本地时间：原样输出会让
     东八区用户在导出的 Markdown 里看到前一天的 UTC 钟点。这里统一换算到
     本机时区展示；非法 / 缺失值保留原文（不丢数据）。
+
+    ``tz`` 显式给出时按该时区换算（Web 导出接浏览器上报时区：容器 TZ=UTC
+    部署下进程本地等于 UTC，无参调用会整体早 8 小时、可落到前一天）；
+    ``tz=None`` 与 ``astimezone()`` 等价，即进程本地时区。
     """
     text = str(value if value is not None else "")
     aware = to_aware(text)
     if aware is None:
         return text
     try:
-        return aware.astimezone().strftime(fmt)
+        return aware.astimezone(tz).strftime(fmt)
     except (OverflowError, OSError, ValueError):
         # 极端年份（0001/9999 带偏移）换算本地时区会越界：保留原文
         return text
@@ -153,3 +165,21 @@ def chronological_key(value: Any) -> str:
         # 极端年份（如 0001-01-01+08:00）换算 UTC 会越出 datetime 范围：
         # 与解析失败同一口径排在最前，不能让排序键把整份导出 / 导入打崩
         return ""
+
+
+def future_cutoff_key(now: "datetime | None" = None) -> str:
+    """「最近更新」允许的最大时间戳排序键（现在 + :data:`FUTURE_SKEW`）。
+
+    与 :func:`chronological_key` 同形，调用方直接比较：
+    ``chronological_key(ts) > future_cutoff_key()`` 即视为未来异常数据。
+    ``now`` 缺省取当前 UTC 时刻；仅供测试注入，naive 值按 UTC 解释。
+    """
+    moment = now if now is not None else datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    try:
+        return (moment + FUTURE_SKEW).astimezone(timezone.utc).isoformat()
+    except (OverflowError, ValueError, OSError):
+        # 极端年份无法加容差（系统时钟已接近 9999 年）：等价于不排除任何值，
+        # 返回最大可比较键而不是空串（空串会把所有时间戳都判成未来）
+        return "9999-12-31T23:59:59.999999+00:00"

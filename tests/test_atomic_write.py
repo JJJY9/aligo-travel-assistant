@@ -199,6 +199,32 @@ def test_cleanup_orphan_temp_files_scans_one_shot_targets(tmp_path):
     assert foreign.exists(), "非本模块形状的文件不能删"
 
 
+def test_cleanup_removes_future_mtime_temp_files(tmp_path):
+    """mtime 落在未来的临时文件同样清理：按 age 差值判断永远不会命中。"""
+    import time as time_module
+
+    import utils.atomic_write as aw
+
+    future_ts = time_module.time() + 86400
+    future = tmp_path / ".backup.json.deadbeef.tmp"
+    future.write_text("crashed snapshot", encoding="utf-8")
+    os.utime(future, (future_ts, future_ts))
+    fresh = tmp_path / ".backup.json.cafebabe.tmp"
+    fresh.write_text("active writer", encoding="utf-8")
+
+    removed = aw.cleanup_stale_temp_files(tmp_path, ".backup.json")
+    assert removed == 1
+    assert not future.exists(), "未来 mtime 的同前缀临时文件不能绕过清理"
+    assert fresh.exists(), "新鲜临时文件不能误删"
+
+    orphan = tmp_path / f"{aw._temp_prefix(tmp_path / 'x.json')}abcdefgh.tmp"
+    orphan.write_text("crashed export", encoding="utf-8")
+    os.utime(orphan, (future_ts, future_ts))
+    removed = aw.cleanup_orphan_temp_files(tmp_path)
+    assert removed == 1
+    assert not orphan.exists(), "未来 mtime 的一次性目标残留不能绕过清扫"
+
+
 def test_temp_prefix_length_is_independent_of_target_name(tmp_path):
     """临时前缀用哈希：超长目标名不会把临时文件名推过 NAME_MAX。"""
     import utils.atomic_write as aw

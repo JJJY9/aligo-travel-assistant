@@ -117,28 +117,28 @@ result = asyncio.run(plan_trip("规划一下2月27日从上海到北京的路程
 【输出格式】(严格JSON)
 {
     "itinerary": {
-        "title": "北京3日游",
-        "duration": "3天",
-        "route": "北京 -> 北京",
+        "title": "目的地N日游",
+        "duration": "N天",
+        "route": "出发地 -> 目的地",
         "daily_plans": [
             {
                 "day": 1,
-                "date": "2024-02-27",
-                "city": "北京",
-                "theme": "历史文化之旅",
+                "date": "YYYY-MM-DD",
+                "city": "目的地",
+                "theme": "当日主题",
                 "activities": [
                     {
-                        "time": "09:00-12:00",
-                        "location": "故宫博物院",
-                        "description": "游览故宫，感受皇家建筑群的宏伟...",
-                        "transport": "地铁1号线天安门东站"
+                        "time": "HH:MM-HH:MM",
+                        "location": "景点名称",
+                        "description": "景点描述...",
+                        "transport": "交通方式"
                     }
                 ],
                 "meals": { "lunch": "...", "dinner": "..." }
             }
         ],
-        "notes": ["建议提前7天预约故宫门票..."],
-        "estimated_budget": "约2000元"
+        "notes": ["注意事项..."],
+        "estimated_budget": "约N元"
     },
     "planning_complete": true
 }
