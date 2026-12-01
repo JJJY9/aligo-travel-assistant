@@ -332,28 +332,43 @@ def _redact_error_text(error: BaseException) -> str:
 DEFAULT_INTENT_REASONING_PREFIX = "意图识别出错，使用默认策略"
 
 
-def _default_intent_result(user_query: str, error: str) -> dict:
-    """意图识别失败 / 结果形状非法时的降级结果：默认走信息查询。"""
+def _default_intent_result(
+    user_query: str, error: str, agent_name: str | None = "information_query"
+) -> dict:
+    """意图识别失败 / 结果形状非法时的降级结果。
+
+    默认走信息查询；自定义技能包缺少 query-info 时由调用方传入实际可
+    调度的兜底技能名（None 表示没有任何可调度技能，调度保持为空，编排
+    层按 no_agents 温和降级而不是把未注册技能记为执行失败）。
+    """
     return {
         "reasoning": f"{DEFAULT_INTENT_REASONING_PREFIX}。错误: {error}",
-        "intents": [
-            {
-                "type": "information_query",
-                "confidence": 0.5,
-                "description": "默认查询意图",
-                "reason": "无法解析用户意图，使用默认策略",
-            }
-        ],
+        "intents": (
+            [
+                {
+                    "type": agent_name,
+                    "confidence": 0.5,
+                    "description": "默认查询意图",
+                    "reason": "无法解析用户意图，使用默认策略",
+                }
+            ]
+            if agent_name
+            else []
+        ),
         "key_entities": {},
         "rewritten_query": user_query,
-        "agent_schedule": [
-            {
-                "agent_name": "information_query",
-                "priority": 1,
-                "reason": "默认查询",
-                "expected_output": "查询结果",
-            }
-        ],
+        "agent_schedule": (
+            [
+                {
+                    "agent_name": agent_name,
+                    "priority": 1,
+                    "reason": "默认查询",
+                    "expected_output": "查询结果",
+                }
+            ]
+            if agent_name
+            else []
+        ),
     }
 
 
@@ -428,6 +443,32 @@ class IntentionAgent(AgentBase):
         # 有真实 preference 技能时才登记别名，避免指向未注册智能体
         if "preference" in self._valid_agent_names:
             self._agent_name_lookup.setdefault("preference_collection", "preference")
+        # 意图失败时的兜底技能：历史行为固定走 information_query；自定义
+        # 技能包缺少 query-info 时，固定名会把未注册技能写进调度、整轮被
+        # 记为执行失败，而不是温和降级
+        self._fallback_agent_name = self._resolve_fallback_agent_name()
+
+    def _resolve_fallback_agent_name(self) -> str | None:
+        """意图失败时的兜底技能名；没有任何可调度技能时返回 None。"""
+        if "query-info" in self._available_skill_dirs:
+            return "information_query"
+        for directory in (
+            "ask-question",
+            "plan-trip",
+            "event-collection",
+            "memory-query",
+            "preference",
+        ):
+            if directory in self._available_skill_dirs:
+                return directory
+        return next(iter(sorted(self._available_skill_dirs)), None)
+
+    def _fallback_rule_text(self) -> str:
+        """prompt 里「无法判断时调度 X」的兜底规则（与降级调度同口径）。"""
+        fallback = getattr(self, "_fallback_agent_name", "information_query")
+        if fallback:
+            return f"无法判断时调度 {fallback}"
+        return "无法判断时不要调度智能体"
 
     def _valid_schedule(self, schedule: list) -> list[dict]:
         """过滤占位 / 未知智能体名的调度条目（大小写与旧名变体均接受）。"""
@@ -517,27 +558,46 @@ class IntentionAgent(AgentBase):
                 return []
             return [title, *rendered]
 
+        def display(directory: str, standard: str) -> str:
+            # 标准名被自定义目录 / frontmatter 名占用时退回目录名，与意图
+            # 清单（SkillLoader.get_skill_prompt）同口径：同一名字不能既
+            # 宣传内置技能又解析到自定义技能
+            loader = getattr(self, "skill_loader", None)
+            if loader is None:  # 轻量构造（__new__）的调用方按默认名宣传
+                return standard
+            return loader.effective_display_name(
+                directory, {directory: standard}
+            )
+
         group1 = render_group(
             "**Priority 1（并行执行）- 信息收集类：**",
             [
                 (
-                    "- memory_query: 记忆查询智能体"
+                    f"- {display('memory-query', 'memory_query')}: "
+                    "记忆查询智能体"
                     if "memory-query" in available
                     else ""
                 ),
                 (
-                    "- event_collection: 事项收集智能体"
+                    f"- {display('event-collection', 'event_collection')}: "
+                    "事项收集智能体"
                     if "event-collection" in available
                     else ""
                 ),
-                "- preference: 偏好管理智能体" if "preference" in available else "",
                 (
-                    "- information_query: 信息查询智能体（联网搜索）"
+                    f"- {display('preference', 'preference')}: 偏好管理智能体"
+                    if "preference" in available
+                    else ""
+                ),
+                (
+                    f"- {display('query-info', 'information_query')}: "
+                    "信息查询智能体（联网搜索）"
                     if "query-info" in available
                     else ""
                 ),
                 (
-                    "- rag_knowledge: RAG知识库智能体（查询企业知识库）"
+                    f"- {display('ask-question', 'rag_knowledge')}: "
+                    "RAG知识库智能体（查询企业知识库）"
                     if "ask-question" in available
                     else ""
                 ),
@@ -557,7 +617,8 @@ class IntentionAgent(AgentBase):
             "**Priority 2（依赖 Priority 1）- 行程规划与行前信息类：**",
             [
                 (
-                    "- itinerary_planning: 行程规划智能体（需要事项收集的结果）"
+                    f"- {display('plan-trip', 'itinerary_planning')}: "
+                    "行程规划智能体（需要事项收集的结果）"
                     if "plan-trip" in available
                     else ""
                 ),
@@ -794,7 +855,7 @@ class IntentionAgent(AgentBase):
 - key_entities 中没有的字段必须填 null（不要填「出发地（如果有）」之类的说明文字）；date 必须是 YYYY-MM-DD 格式（根据当前时间把「明天」等相对时间换算成完整日期；只有月日且今年已过去的取明年）。
 - rewritten_query 必须是本次用户真实请求的标准化改写，不要输出模板占位说明。
 - agent_schedule 的 agent_name 必须是上方「可调度的子智能体」列表中的名称（或其后括号外的标准名）；不要原样输出模板占位值，否则该条目会被丢弃。
-- agent_schedule 仅当用户是纯问候、闲聊或致谢时可以为空；凡涉及出行规划、信息查询、偏好或记忆的请求必须至少调度一个智能体，无法判断时调度 information_query。
+- agent_schedule 仅当用户是纯问候、闲聊或致谢时可以为空；凡涉及出行规划、信息查询、偏好或记忆的请求必须至少调度一个智能体，{self._fallback_rule_text()}。
 
 【重要提示 - 优先级设置规则】
 优先级数字相同的智能体会**并行执行**，不同优先级按顺序批次执行。
@@ -955,7 +1016,9 @@ class IntentionAgent(AgentBase):
             # 返回默认结果；reasoning 会随 _meta 落库与 SSE 下发，错误文本
             # 可能夹带上游网关的密钥 / 内部地址，必须先脱敏
             result = _default_intent_result(
-                user_query, _redact_error_text(e)
+                user_query,
+                _redact_error_text(e),
+                agent_name=self._fallback_agent_name,
             )
 
         # JSONDecodeError 扫描分支选中的对象同样可能带非列表 schedule：
@@ -966,7 +1029,11 @@ class IntentionAgent(AgentBase):
             result.get("agent_schedule"), list
         ):
             logger.error("意图识别结果 agent_schedule 不是列表，降级为默认调度")
-            result = _default_intent_result(user_query, "agent_schedule 类型非法")
+            result = _default_intent_result(
+                user_query,
+                "agent_schedule 类型非法",
+                agent_name=self._fallback_agent_name,
+            )
 
         # 过滤占位 / 未知智能体名的调度条目：模型完整回显 prompt 模板（本身是
         # 合法 JSON）时，占位条目此前会被当作真实决策交给编排层执行；
@@ -986,13 +1053,19 @@ class IntentionAgent(AgentBase):
                 filtered_schedule = filled
             elif raw_schedule:
                 # 调度条目全部未知 / 占位（如模板回显）：上游过滤成空后，
-                # 编排层再也看不到「全部非法」这一状态，「降级默认信息
-                # 查询」永不触发，用户请求会被静默吞成 no_agents。
-                logger.warning("意图调度条目全部未知 / 占位，降级为默认信息查询")
+                # 编排层再也看不到「全部非法」这一状态，「降级兜底调度」
+                # 永不触发，用户请求会被静默吞成 no_agents。
+                logger.warning("意图调度条目全部未知 / 占位，降级为兜底技能调度")
                 result = _default_intent_result(
-                    user_query, "调度条目均为未知 / 占位智能体"
+                    user_query,
+                    "调度条目均为未知 / 占位智能体",
+                    agent_name=self._fallback_agent_name,
                 )
-                filtered_schedule = result.get("agent_schedule") or []
+                # 兜底名同样过一遍可用技能过滤：没有任何可调度技能时
+                # 调度为空，编排层走 no_agents 而不是「智能体未注册」
+                filtered_schedule = self._valid_schedule(
+                    result.get("agent_schedule") or []
+                )
         result["agent_schedule"] = filtered_schedule
         result["key_entities"] = _clean_key_entities(result.get("key_entities"))
         result["rewritten_query"] = _clean_rewritten_query(

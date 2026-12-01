@@ -106,9 +106,19 @@ class LazyAgentRegistry:
         # 意图 prompt 展示的是 SKILL.md frontmatter 的 name；注册器必须也能
         # 解析它，否则自定义技能（name != 目录名）被模型调度时永远「未注册」
         try:
-            from utils.skill_loader import SkillLoader
+            from utils.skill_loader import (
+                SkillLoader,
+                reserved_name_forms,
+                skill_name_forms,
+            )
 
             loader = SkillLoader(str(self.skills_root))
+            # 保留名（其它目录名 / 存在对应目录的旧标准名）不能被本技能的
+            # frontmatter name 冒名登记成别名：注册器先解析别名、后查 legacy
+            # 映射，别名一旦抢走 itinerary_planning 等标准名，清单宣传的是
+            # 内置技能、执行却落到自定义技能（与 SkillLoader.load_skills 的
+            # 「被遮蔽时按目录名宣传」同口径）
+            reserved = reserved_name_forms(list(self._skill_map))
             # 排序 + 首个胜出：重名技能的别名解析必须确定，与
             # SkillLoader.load_skills 的「排序后保留首个」同向
             for directory, script_path in sorted(self._skill_map.items()):
@@ -120,7 +130,12 @@ class LazyAgentRegistry:
                 info = loader._parse_skill_md(str(skill_md)) or {}
                 name = info.get("name")
                 if isinstance(name, str) and name and name != directory:
-                    self._name_aliases.setdefault(name, directory)
+                    shadowed = any(
+                        reserved.get(form) not in (None, directory)
+                        for form in skill_name_forms(name)
+                    )
+                    if not shadowed:
+                        self._name_aliases.setdefault(name, directory)
         except Exception as exc:  # noqa: BLE001 - 别名只是加分项，失败不影响发现
             self._say(f"[dim]读取技能 frontmatter 名称失败: {exc}[/dim]")
 

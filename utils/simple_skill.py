@@ -60,8 +60,15 @@ def _pick_envelope_value(
     占位上——按键序取第一个非空字符串会把占位文案当成答案。结构化
     （列表 / 对象）答案只取该字段值序列化后展示，不能把整个信封当正文。
     """
-    shaped = not data or any(
-        key in data for key in (result_key, *_ENVELOPE_KEYS, "status", "skill")
+    shaped = (
+        not data
+        or any(
+            key in data
+            for key in (result_key, *_ENVELOPE_KEYS, "status", "skill")
+        )
+        # 只有一层 data 包裹的信封（{"data": {"answer": …}}）同样按信封
+        # 形状处理：缺少该分支时空 / 占位内层会原样当正文返回
+        or isinstance(data.get("data"), dict)
     )
     values: list[Any] = []
     for source in (data, data.get("data")):
@@ -73,6 +80,10 @@ def _pick_envelope_value(
                 if candidate.strip():
                     values.append(candidate.strip())
             elif isinstance(candidate, (list, dict)) and candidate:
+                values.append(candidate)
+            elif isinstance(candidate, (int, float, bool)):
+                # 数字 / 布尔答案（{"budget_advice": 2500}）此前被静默忽略，
+                # 有效的标量结果被当成空信封触发重试
                 values.append(candidate)
     if shaped:
         # 已知正文键全部落空时的通用扫描：模型常把正文放进 result /
@@ -106,33 +117,48 @@ def _pick_envelope_value(
                     if candidate.strip():
                         values.append(candidate.strip())
                 elif isinstance(candidate, (list, dict)) and candidate:
-                    if isinstance(candidate, dict):
-                        # {"result": {"status": "success", "answer": …}}：
-                        # 内层字符串先于整个字典作为候选；内层的元信息键
-                        # （status / message / code 等）同样不是正文，否则
-                        # 会把 success / done 当成答案展示
-                        meaningful_keys = [
-                            key
-                            for key in candidate
-                            if not (
-                                isinstance(key, str)
-                                and key.strip().lower() in meta_keys
-                            )
-                        ]
-                        if meaningful_keys:
-                            values.extend(
-                                item
-                                for key, item in candidate.items()
-                                if isinstance(key, str)
-                                and key.strip().lower() not in meta_keys
-                                and (
-                                    (isinstance(item, str) and item.strip())
-                                    or (
-                                        isinstance(item, (list, dict))
-                                        and item
-                                    )
+                    if not isinstance(candidate, dict):
+                        # 列表答案（{"result": ["护照", "外套"]}）与字典同等
+                        # 作为正文候选：此前只在字典分支里收集，列表永远落空
+                        # 被当成空信封
+                        values.append(candidate)
+                        continue
+                    # {"result": {"status": "success", "answer": …}}：
+                    # 内层字符串先于整个字典作为候选；内层的元信息键
+                    # （status / message / code 等）同样不是正文，否则
+                    # 会把 success / done 当成答案展示
+                    meaningful_keys = [
+                        key
+                        for key in candidate
+                        if not (
+                            isinstance(key, str)
+                            and key.strip().lower() in meta_keys
+                        )
+                    ]
+                    if meaningful_keys:
+                        inner_values = [
+                            item
+                            for key, item in candidate.items()
+                            if isinstance(key, str)
+                            and key.strip().lower() not in meta_keys
+                            and (
+                                (isinstance(item, str) and item.strip())
+                                or (
+                                    isinstance(item, (list, dict))
+                                    and item
                                 )
                             )
+                        ]
+                        values.extend(inner_values)
+                        # 内层只有空串 / 模板占位（{"answer": ""} /
+                        # {"answer": "建议正文"}）时不能把整个字典序列化成
+                        # 正文：应落回空信封分支触发重试，而不是把原始 JSON
+                        # 和占位文案当成功答案展示
+                        if any(
+                            not isinstance(item, str)
+                            or item not in _PLACEHOLDER_ANSWERS
+                            for item in inner_values
+                        ):
                             values.append(candidate)
     for value in values:
         if isinstance(value, str) and value not in _PLACEHOLDER_ANSWERS:

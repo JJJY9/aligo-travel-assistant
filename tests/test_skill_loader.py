@@ -539,6 +539,46 @@ def test_frontmatter_beyond_prefix_is_rejected(tmp_path, caplog):
     print("✓ frontmatter 超上限按无效处理")
 
 
+def test_display_name_mapping_collision_falls_back_to_directory(tmp_path):
+    """标准名被自定义目录占用时展示名退回目录名：清单不出现两个同名条目。"""
+    plan = tmp_path / "plan-trip"
+    plan.mkdir()
+    (plan / "SKILL.md").write_text(
+        "---\nname: plan-trip\ndescription: 内置行程规划\n---\n",
+        encoding="utf-8",
+    )
+    custom = tmp_path / "itinerary_planning"
+    custom.mkdir()
+    (custom / "SKILL.md").write_text(
+        "---\nname: itinerary_planning\ndescription: 自定义规划\n---\n",
+        encoding="utf-8",
+    )
+    loader = SkillLoader(str(tmp_path))
+    loader.load_skills()
+    prompt = loader.get_skill_prompt({"plan-trip": "itinerary_planning"})
+    # 内置技能按目录名宣传：描述行与名字一一对应，同名条目只有一个
+    assert "plan-trip - 内置行程规划" in prompt, prompt
+    assert "itinerary_planning - 自定义规划" in prompt, prompt
+    assert prompt.count("itinerary_planning") == 1, prompt
+    assert prompt.count(" - 内置行程规划") == 1, prompt
+    print("✓ 展示名映射撞名时按目录名宣传")
+
+
+def test_display_name_mapping_applies_without_collision(tmp_path):
+    """没有撞名时既有映射行为不变（默认安装展示标准名）。"""
+    plan = tmp_path / "plan-trip"
+    plan.mkdir()
+    (plan / "SKILL.md").write_text(
+        "---\nname: plan-trip\ndescription: 行程规划\n---\n",
+        encoding="utf-8",
+    )
+    loader = SkillLoader(str(tmp_path))
+    loader.load_skills()
+    prompt = loader.get_skill_prompt({"plan-trip": "itinerary_planning"})
+    assert "itinerary_planning - 行程规划" in prompt, prompt
+    print("✓ 无撞名时按标准名宣传")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_skill_name_block_scalar_is_normalized": "需要 tmp_path 夹具",
     "test_long_skill_name_key_matches_prompt": "需要 tmp_path 夹具",
@@ -546,6 +586,8 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_dispatchable_requires_regular_agent_file": "需要 tmp_path 夹具",
     "test_skill_content_body_read_is_bounded": "需要 tmp_path 夹具",
     "test_frontmatter_beyond_prefix_is_rejected": "需要 tmp_path 夹具与 caplog 日志断言",
+    "test_display_name_mapping_collision_falls_back_to_directory": "需要 tmp_path 夹具",
+    "test_display_name_mapping_applies_without_collision": "需要 tmp_path 夹具",
 }
 
 if __name__ == "__main__":

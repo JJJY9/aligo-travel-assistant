@@ -352,11 +352,30 @@ class InformationQueryAgent(AgentBase):
             return Msg(name=self.name, content=json.dumps({"query_success": False}), role="assistant")
 
         # 解析输入
-        content = x.content if not isinstance(x, list) else x[-1].content
+        content = (
+            x.content
+            if not isinstance(x, list)
+            else (x[-1].content if x else "")
+        )
 
         # rewritten_query 缺失 / 为空 / null 时回退原始提问（不能把整段
         # Orchestrator JSON 当作搜索词 / 天气城市来源）
         user_query = extract_user_query(content)
+        if not str(user_query or "").strip():
+            # 空消息 / 空提问：不能继续走天气判断与联网搜索（空搜索词会
+            # 触发第三方请求），返回可解释的失败结果
+            return Msg(
+                name=self.name,
+                content=json.dumps(
+                    {
+                        "query_type": "信息查询",
+                        "query_success": False,
+                        "results": {"message": "请说明要查询的天气或信息"},
+                    },
+                    ensure_ascii=False,
+                ),
+                role="assistant",
+            )
 
         # 天气类问题优先走 Open-Meteo；接口不可用时回退到联网搜索
         result = None

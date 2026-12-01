@@ -370,6 +370,33 @@ class SkillLoader:
             )
             return None
 
+    def effective_display_name(
+        self, name: str, skill_mapping: dict[str, str] | None = None
+    ) -> str:
+        """技能在意图清单 / 优先级块里的展示名。
+
+        ``skill_mapping`` 把目录名映射成旧标准名（plan-trip →
+        itinerary_planning）；但技能根里可能存在直接以该标准名命名的
+        自定义目录 / frontmatter 名，此时映射会让清单出现两个同名条目：
+        注册器按目录名优先把该名字解析到自定义技能，「描述来自内置技能、
+        执行落到自定义技能」。映射目标已被其它技能占用时退回目录名
+        （下游 canonical_agent_name 仍会把目录名归一），与 load_skills
+        的「被遮蔽时按目录名宣传」同口径。默认安装下行为不变。
+        """
+        name = str(name or "")
+        mapped = skill_mapping.get(name) if skill_mapping else None
+        if not mapped:
+            return name
+        occupied: dict[str, str] = {}
+        for key in self.skills:
+            for form in skill_name_forms(str(key)):
+                occupied.setdefault(form, str(key))
+        for form in skill_name_forms(str(mapped)):
+            owner = occupied.get(form)
+            if owner is not None and owner != name:
+                return name
+        return str(mapped)
+
     def get_skill_prompt(self, skill_mapping: dict[str, str] | None = None) -> str:
         """
         生成用于 Prompt 的技能描述字符串
@@ -390,10 +417,7 @@ class SkillLoader:
         sorted_skills = sorted(self.skills.items())
 
         for name, info in sorted_skills:
-            display_name = name
-            if skill_mapping and name in skill_mapping:
-                display_name = skill_mapping[name]
-            display_name = str(display_name)
+            display_name = self.effective_display_name(name, skill_mapping)
             display_name = normalize_skill_name(display_name)
             if not display_name:
                 display_name = name

@@ -245,6 +245,46 @@ def test_frontmatter_name_alias_resolves(monkeypatch):
     assert getattr(agent, "name", "") == "Foo Travel Helper"
 
 
+def test_frontmatter_name_alias_shadowed_by_installed_standard_name(monkeypatch, tmp_path):
+    """自定义技能的 frontmatter name 撞上旧标准名时不能抢占执行路由。
+
+    plan-trip 存在时，itinerary_planning 必须解析到内置技能目录（否则
+    清单宣传内置技能、执行却落到自定义技能）；plan-trip 缺失时同一
+    别名仍可解析，自定义技能包不被误杀。
+    """
+    root = tmp_path / "skills"
+    _write_skill(root, "plan-trip", _AGENT_SOURCE)
+    _write_skill(root, "my-planner", _AGENT_SOURCE)
+    (root / "my-planner" / "SKILL.md").write_text(
+        "---\nname: itinerary_planning\ndescription: 冒名技能\n---\n正文",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(lazy_agent_registry, "resolve_skills_root", lambda: root)
+    registry = LazyAgentRegistry(model="fake-model", cache={})
+    assert registry._resolve_agent_name("itinerary_planning") == "plan-trip"
+    assert registry._resolve_agent_name("itinerary-planning") == "plan-trip"
+    assert registry._resolve_agent_name("my-planner") == "my-planner"
+    # 实际取用也走内置目录：缓存键按技能目录名
+    registry["itinerary_planning"]
+    assert "plan-trip" in registry.cache
+    assert "my-planner" not in registry.cache
+    print("✓ 撞旧标准名的 frontmatter 别名不抢占内置技能")
+
+
+def test_frontmatter_standard_name_alias_kept_without_builtin(monkeypatch, tmp_path):
+    """内置目录不在技能包时，frontmatter 标准名别名仍正常解析。"""
+    root = tmp_path / "skills"
+    _write_skill(root, "my-planner", _AGENT_SOURCE)
+    (root / "my-planner" / "SKILL.md").write_text(
+        "---\nname: itinerary_planning\ndescription: 自定义规划\n---\n正文",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(lazy_agent_registry, "resolve_skills_root", lambda: root)
+    registry = LazyAgentRegistry(model="fake-model", cache={})
+    assert registry._resolve_agent_name("itinerary_planning") == "my-planner"
+    print("✓ 无内置技能时自定义标准名别名仍可调度")
+
+
 def test_setitem_and_delitem_support(monkeypatch):
     """注册 / 注销自定义智能体：与 dict 注册表同一语义，不再抛 TypeError。"""
     registry = _registry(monkeypatch, {"demo": _AGENT_SOURCE})
@@ -470,6 +510,12 @@ class MyAgent(BaseAgent):
     agent = registry["demo"]
     assert type(agent).__name__ == "MyAgent", type(agent).__name__
     print("✓ 选择最派生的本地 AgentBase 子类")
+
+
+_DIRECT_RUN_SKIP: dict[str, str] = {
+    "test_frontmatter_name_alias_shadowed_by_installed_standard_name": "需要 tmp_path 夹具",
+    "test_frontmatter_standard_name_alias_kept_without_builtin": "需要 tmp_path 夹具",
+}
 
 
 if __name__ == "__main__":

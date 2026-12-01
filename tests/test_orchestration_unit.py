@@ -5311,6 +5311,53 @@ def test_resolved_label_maps_frontmatter_alias_via_registry():
     print("✓ 别名解析后按标准名标注结果")
 
 
+def test_resolved_label_prefers_registry_for_known_name():
+    """已知标准名被注册器解析到其它目录时，结果标注跟随解析结果。
+
+    自定义技能的 frontmatter name 恰是标准名（内置目录不在包里）时，
+    计划事件按目录名标注；结果 / agent_start / agent_done 若仍按标准名，
+    Web 执行路线会把同一技能显示成两个步骤（其一永远 pending）。
+    """
+
+    class _AliasRegistry(dict):
+        def resolve_agent_name(self, name):
+            return {"itinerary_planning": "helper"}.get(name)
+
+    orchestrator = OrchestrationAgent(
+        agent_registry=_AliasRegistry({"helper": object()})
+    )
+    assert orchestrator._resolved_label("itinerary_planning") == "helper"
+    print("✓ 结果标注与注册器解析同口径")
+
+
+def test_run_agent_prefers_requested_directory_name():
+    """标准名被同名目录占用时，按目录名调度的请求执行该目录的技能。"""
+
+    class _Registry(dict):
+        def resolve_agent_name(self, name):
+            key = str(name or "").strip()
+            if dict.__contains__(self, key):
+                return key
+            lowered = key.casefold()
+            for existing in self.keys():
+                if existing.casefold() == lowered:
+                    return existing
+            return None
+
+    plan_stub = _StubAgent("plan-trip", {"ok": True})
+    standard_stub = _StubAgent("itinerary_planning", {"ok": True})
+    registry = _Registry(
+        {"plan-trip": plan_stub, "itinerary_planning": standard_stub}
+    )
+    orchestrator = OrchestrationAgent(agent_registry=registry)
+    asyncio.run(
+        orchestrator.reply(_intent([{"agent_name": "plan-trip", "priority": 1}]))
+    )
+    assert plan_stub.calls == 1
+    assert standard_stub.calls == 0
+    print("✓ 目录名调度优先于同名的标准名目录")
+
+
 def test_update_memory_unparseable_start_date_alias_falls_back_to_date():
     """key_entities.start_date 不可解析时不能挡住合法的 date 别名。"""
     memory = _StubMemory()

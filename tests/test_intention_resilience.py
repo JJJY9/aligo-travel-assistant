@@ -866,6 +866,51 @@ def test_custom_skill_directory_names_are_schedulable(monkeypatch):
     print("✓ 自定义技能目录名可调度（name != 目录名 / 缺 SKILL.md）")
 
 
+def test_fallback_schedule_uses_available_skill(monkeypatch):
+    """自定义技能包缺少 query-info：意图失败兜底必须调度实际存在的技能。"""
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    root = tempfile.mkdtemp(prefix="chailv_fallback_skills_")
+    try:
+        custom = Path(root) / "my-info"
+        (custom / "script").mkdir(parents=True)
+        (custom / "script" / "agent.py").write_text("", encoding="utf-8")
+        (custom / "SKILL.md").write_text(
+            "---\nname: my-info\ndescription: 自定义查询\n---\n正文",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("ALIGO_SKILLS_DIR", root)
+        agent = IntentionAgent(name="IntentionAgent", model=_UnparsableModel())
+        assert agent._fallback_agent_name == "my-info"
+        data = json.loads(asyncio.run(agent.reply([_user_msg()])).content)
+        assert [t["agent_name"] for t in data["agent_schedule"]] == [
+            "my-info"
+        ], data
+        assert "information_query" not in json.dumps(data, ensure_ascii=False)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ 缺少 query-info 时兜底调度实际存在的技能")
+
+
+def test_fallback_without_skills_keeps_schedule_empty(monkeypatch):
+    """没有任何可调度技能：降级调度为空（编排走 no_agents），不写未注册名。"""
+    import shutil
+    import tempfile
+
+    root = tempfile.mkdtemp(prefix="chailv_empty_skills_")
+    try:
+        monkeypatch.setenv("ALIGO_SKILLS_DIR", root)
+        agent = IntentionAgent(name="IntentionAgent", model=_UnparsableModel())
+        assert agent._fallback_agent_name is None
+        data = json.loads(asyncio.run(agent.reply([_user_msg()])).content)
+        assert data["agent_schedule"] == [], data
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ 无可用技能时降级调度为空")
+
+
 class _FixedPayloadModel:
     """返回固定 JSON 负载的模型（单对象 / 数组 / 空调度等形态）。"""
 
@@ -1245,6 +1290,16 @@ if __name__ == "__main__":
     _mp = __import__("pytest").MonkeyPatch()
     try:
         test_custom_skill_directory_names_are_schedulable(_mp)
+    finally:
+        _mp.undo()
+    _mp = __import__("pytest").MonkeyPatch()
+    try:
+        test_fallback_schedule_uses_available_skill(_mp)
+    finally:
+        _mp.undo()
+    _mp = __import__("pytest").MonkeyPatch()
+    try:
+        test_fallback_without_skills_keeps_schedule_empty(_mp)
     finally:
         _mp.undo()
     print("\n全部通过")

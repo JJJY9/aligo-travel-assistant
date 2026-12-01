@@ -1109,8 +1109,17 @@ class ItineraryPlanningAgent(AgentBase):
             agent_name = str(prev.get("agent_name") or "")
             nested = prev.get("result")
             if isinstance(nested, dict):
+                # 失败上游（status 非 success）的 data 是错误占位（error /
+                # missing_info=["所有信息"]），不能当有效数据注入规划 prompt；
+                # 与编排层 _context_with_previous_preferences / _update_memory
+                # 的守卫同口径。status 缺失按成功处理，兼容 SKILL.md 的简化
+                # 结构 {"agent_name": ..., "data": ...}
+                if nested.get("status") not in (None, "success"):
+                    continue
                 result_data = nested.get("data") or {}
             else:
+                if prev.get("status") not in (None, "success"):
+                    continue
                 result_data = prev.get("data") or {}
             if isinstance(result_data, dict) and result_data and agent_name:
                 all_info[agent_name] = result_data
