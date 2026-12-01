@@ -2882,12 +2882,8 @@ def import_user_data(
             applied_out=applied_out,
             hint_channel=hint_channel,
         )
-    if int(result.get("messages_added") or 0) > 0:
-        # 备份恢复可能把用户删除过的轮次写回长期记忆：删除墓碑只存在于
-        # 短期 Redis，导入不经过它。不解除墓碑，下一次短期为空时的回填
-        # 会被指纹跳过——恢复的轮次只存在于面板 / 长期记忆，模型上下文
-        # 永远缺这一轮
-        _discard_restored_message_tombstones(store, sections)
+    # 消息墓碑的解禁已在 _import_user_data_locked 的消息段落库后立即执行
+    # （部分成功 / 后续段失败时也要解禁），这里不再重复
     return result
 
 
@@ -3123,6 +3119,14 @@ def _import_user_data_locked(
             added = int(added if added is not None else len(messages))
             result["messages_added"] = added
             result["messages_skipped"] = len(messages) - added
+            if added > 0:
+                # 墓碑解禁紧跟消息段真正落库之后：后续元数据段失败会抛
+                # PartialImportError（用户按提示重跑时消息已去重、新增为 0），
+                # 放在整次导入成功之后会让本次恢复的消息一直命中 :tomb，
+                # 面板 / 长期记忆有、模型上下文永远缺这一轮。只在消息段
+                # 确实写入后解禁——偏好 / 行程段失败时不能按全量 sections
+                # 清墓碑（会放开从未恢复内容的删除）
+                _discard_restored_message_tombstones(store, sections)
 
         titles = sections.get("titles", {})
         pinned = sections.get("pinned", [])

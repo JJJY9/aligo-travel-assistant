@@ -2545,6 +2545,28 @@ class LongTermMemory:
         return removed
 
     @_locked_mutation
+    def clear_session_trip_links(self, session_id: str) -> int:
+        """把引用该会话的行程链接置空，返回清理条数（行程本身保留）。
+
+        会话删除本身会在 ``delete_chat_session`` 里清空链接；删除前启动、
+        提交后仍落库的延迟记忆写入（复查与写入之间的 TOCTOU）可能把链接
+        重新指回已删除会话，制造面板里永远打不开的「查看对应对话」。
+        提交后复查墓碑命中时用它做定向清理；只清链接、不删行程，也不
+        触碰同 id 新会话的消息。
+        """
+        changed = 0
+        for trip in self.data.get("trip_history") or []:
+            if not isinstance(trip, dict):
+                continue
+            value = trip.get("session_id")
+            if value is not None and str(value) == str(session_id):
+                trip["session_id"] = None
+                changed += 1
+        if changed:
+            self._persist()
+        return changed
+
+    @_locked_mutation
     def delete_last_turn(
         self,
         session_id: str,

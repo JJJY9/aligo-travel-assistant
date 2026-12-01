@@ -2217,6 +2217,40 @@ def test_deferred_commit_checks_tombstone_before_commit():
     print("✓ 延迟记忆提交前复查墓碑")
 
 
+def test_deferred_commit_tombstone_check_skips_failure_cooldown():
+    """延迟提交复查走 force=True：一次瞬时故障的 60 秒冷却不能盲读放行。"""
+    calls: list[str] = []
+    forces: list[bool] = []
+
+    class _Orchestrator:
+        async def commit_deferred_memory(self):
+            calls.append("commit")
+            return True
+
+        def discard_deferred_memory(self):
+            calls.append("discard")
+
+    class _Memory:
+        def session_deleted(self, force=False):
+            forces.append(bool(force))
+            return True
+
+    runtime = ConversationRuntime.__new__(ConversationRuntime)
+    runtime.orchestrator = _Orchestrator()
+    runtime.memory = _Memory()
+    runtime.session_id = "s-deleted"
+    runtime._pending_memory_commit = None
+
+    async def _run():
+        runtime._schedule_deferred_commit()
+        await runtime._pending_memory_commit
+
+    asyncio.run(_run())
+    assert forces == [True], forces
+    assert calls == ["discard"], calls
+    print("✓ 延迟记忆复查墓碑使用 force，跳过失败冷却")
+
+
 def test_checkpoint_key_binds_message_content_and_clears_after_persist():
     """检查点键绑定提问内容，整轮成功落库后清理（不能复用陈旧结果）。"""
     runtime, memory = _make_runtime()
@@ -2465,6 +2499,7 @@ if __name__ == "__main__":
     test_summary_window_refills_when_future_messages_mixed()
     test_summary_trip_window_uses_newest_with_normalized_dates()
     test_deferred_commit_checks_tombstone_before_commit()
+    test_deferred_commit_tombstone_check_skips_failure_cooldown()
     test_cancel_before_persist_settles_usage()
     test_cancel_during_stage_thread_rolls_back_after_visible()
     test_cancelled_persist_failure_settles_usage()

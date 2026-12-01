@@ -1752,6 +1752,27 @@ class PostgresLongTermMemory:
             )
         return removed
 
+    def clear_session_trip_links(self, session_id: str) -> int:
+        """把引用该会话的行程链接置空，返回清理条数（行程本身保留）。
+
+        与 JSON 后端同口径：会话删除后的迟到延迟记忆写入可能把链接重新
+        指回已删除会话；提交后复查墓碑命中时做定向清理。UPDATE 幂等，
+        连接错误可安全重放。
+        """
+        target = str(session_id)
+
+        def run() -> int:
+            with self._conn.transaction(), self._conn.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '30s'")
+                cursor.execute(
+                    "UPDATE aligo_trips SET session_id = NULL "
+                    "WHERE user_id = %s AND session_id = %s",
+                    (self.user_id, target),
+                )
+                return cursor.rowcount or 0
+
+        return int(self._run_with_retry(run, replay_safe=True) or 0)
+
     def delete_last_turn(
         self,
         session_id: str,

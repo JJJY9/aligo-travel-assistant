@@ -116,22 +116,38 @@ def bump_session_epoch(
     session_id: str,
     ttl_sec: float = EPOCH_TTL_SEC,
     force: bool = False,
-) -> None:
-    """删除会话时递增会话纪元（单调，撤销墓碑也不会回退）。
+) -> bool:
+    """删除会话时递增会话纪元（单调，撤销墓碑也不会回退）；返回是否成功。
 
     落库守卫在回合开始时记下纪元、提交前比对：值不同说明这一轮开始之后
     会话被删除过，即使是「从未存在 → 撤销墓碑」或并发删除后墓碑被撤销的
     路径也不能把已删除会话写回。
+
+    失败时设置失败冷却（供后续普通读取短路），随后跳过冷却重试一次：
+    依赖 ``SET`` 已成功时，一次瞬时连接故障（主从切换 / 连接被服务端
+    重置）不应让这条删除的纪元保护静默缺失——redis-py 会丢弃坏连接，
+    重试通常经新连接成功。
     """
     global _failure_until
     client = _shared_client(force=force)
     if client is None:
-        return
+        return False
     try:
         bump_epoch(client, user_id, session_id, ttl_sec)
+        return True
     except Exception as exc:  # noqa: BLE001 - 纪元失败由墓碑兜底
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
         logger.warning("写入会话纪元失败：%s", exc)
+    retry_client = _shared_client(force=True)
+    if retry_client is None:
+        return False
+    try:
+        bump_epoch(retry_client, user_id, session_id, ttl_sec)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 重试仍失败由墓碑兜底
+        _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
+        logger.warning("重试写入会话纪元失败：%s", exc)
+        return False
 
 
 def get_session_epoch_state(
@@ -211,6 +227,16 @@ def mark_session_deleted(
         return False
     value = current.decode() if isinstance(current, bytes) else str(current)
     return value == source
+
+
+def tombstone_checks_available(force: bool = False) -> bool:
+    """共享墓碑通道是否可用（已配置 Redis 且客户端可取）。
+
+    未配置 ``REDIS_URL`` / 连接失败 / 冷却中返回 False：调用方（CLI 备份
+    恢复）据此提示「无法检查面板最近删除的会话」，而不是静默把检查失败
+    当作「确实没有删除」。
+    """
+    return _shared_client(force=force) is not None
 
 
 def is_session_deleted(

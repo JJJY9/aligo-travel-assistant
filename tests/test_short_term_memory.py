@@ -364,6 +364,8 @@ class _FlakyRedis:
         self.marker_ttls: list[str] = []
         self.tomb_ttls: list[int] = []
         self.eval_calls = 0
+        # 会话删除墓碑（ADD 脚本 KEYS[6]）：命中时脚本拒绝追加
+        self.deleted_sessions: set[str] = set()
 
     def _check(self):
         if self.fail:
@@ -497,7 +499,10 @@ class _FlakyRedis:
             return stale
         if "SADD" in script:
             # 幂等追加：按 op_id / 内容指纹 / 删除墓碑去重后 RPUSH，
-            # 窗口裁剪与 TTL 略去
+            # 窗口裁剪与 TTL 略去。KEYS[6]（会话删除墓碑）命中时整批拒绝：
+            # 与真实 Lua 的原子 EXISTS 检查同语义
+            if len(keys) > 5 and keys[5] in self.deleted_sessions:
+                return 0
             applied = self.applied.setdefault(keys[1], set())
             seen = self.seen.setdefault(keys[2], set())
             tomb = self.tomb.setdefault(keys[3], set())
@@ -3122,6 +3127,90 @@ def test_degraded_shadow_drops_deleted_session(monkeypatch):
     assert calls == [("u1", "s-shadow-deleted")]
     monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
     print("✓ 降级影子读取前检查跨实例删除墓碑")
+
+
+def test_remove_turn_by_turn_id_mid_window(monkeypatch):
+    """长期删除后并发追加：按回合 id 精确删除中间轮次，保留新末尾。"""
+    from context import short_term_memory as module
+
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    client = _FlakyRedis()
+    memory = module.RedisShortTermMemory(client, "s1", max_turns=5, user_id="u1")
+    memory.add_message(
+        "user", "Q1", metadata={"client_turn_id": "t1"},
+        timestamp="2000-01-01T10:00:00",
+    )
+    memory.add_message("assistant", "A1", timestamp="2000-01-01T10:00:01")
+    memory.add_message(
+        "user", "Q2", metadata={"client_turn_id": "t2"},
+        timestamp="2000-01-01T10:00:02",
+    )
+    memory.add_message("assistant", "A2", timestamp="2000-01-01T10:00:03")
+    assert memory.remove_turn("Q1", "t1") == 2
+    contents = [json.loads(item)["content"] for item in client.data]
+    assert contents == ["Q2", "A2"], "只删目标轮次，不能多删并发追加的新一轮"
+    tomb = client.tomb.get(module.tomb_key(memory.key), set())
+    assert len(tomb) == 2, "精确删除必须写 :tomb 指纹防止重放复活"
+    assert [m["content"] for m in memory._fallback.messages] == ["Q2", "A2"]
+    print("✓ 按回合 id 精确删除窗口中间的已删轮次")
+
+
+def test_remove_turn_requires_matching_turn_id(monkeypatch):
+    """同文本的不同回合不能被删；回合 id 缺失时保守跳过。"""
+    from context import short_term_memory as module
+
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    client = _FlakyRedis()
+    memory = module.RedisShortTermMemory(client, "s1", max_turns=5, user_id="u1")
+    memory.add_message(
+        "user", "同一问题", metadata={"client_turn_id": "t-other"},
+        timestamp="2000-01-01T10:00:00",
+    )
+    memory.add_message("assistant", "A1", timestamp="2000-01-01T10:00:01")
+    assert memory.remove_turn("同一问题", "t-target") == 0
+    assert len(client.data) == 2
+    # 回合 id 为空：不按文本猜测删除
+    assert memory.remove_turn("同一问题", "") == 0
+    assert len(client.data) == 2
+    print("✓ 精确删除按回合 id 校验，不误删同文本轮次")
+
+
+def test_inprocess_remove_turn_mid_window():
+    """进程内短期记忆同样支持按回合 id 精确删除（影子一致性）。"""
+    from context.short_term_memory import ShortTermMemory
+
+    memory = ShortTermMemory(max_turns=5)
+    memory.add_message(
+        "user", "Q1", metadata={"client_turn_id": "t1"},
+        timestamp="2000-01-01T10:00:00",
+    )
+    memory.add_message("assistant", "A1", timestamp="2000-01-01T10:00:01")
+    memory.add_message(
+        "user", "Q2", metadata={"client_turn_id": "t2"},
+        timestamp="2000-01-01T10:00:02",
+    )
+    memory.add_message("assistant", "A2", timestamp="2000-01-01T10:00:03")
+    assert memory.remove_turn("Q1", "t1") == 2
+    assert [m["content"] for m in memory.messages] == ["Q2", "A2"]
+    print("✓ 进程内短期记忆按回合 id 精确删除")
+
+
+def test_add_script_rejects_deleted_session_atomically(monkeypatch):
+    """ADD 脚本自带会话墓碑检查：检查与写入之间被删除也不会写回。"""
+    from context import short_term_memory as module
+
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    client = _FlakyRedis()
+    memory = module.RedisShortTermMemory(client, "s1", max_turns=5, user_id="u1")
+    client.deleted_sessions.add(memory._session_deleted_key())
+    memory.add_message("user", "Q1", timestamp="2000-01-01T10:00:00")
+    assert client.data == [], "会话已删除时脚本必须拒绝追加"
+    assert memory._fallback.messages == [], "被脚本拒绝的消息不能镜像进影子缓存"
+    # 墓碑消失后（删除回滚 / 过期）恢复可写
+    client.deleted_sessions.clear()
+    memory.add_message("user", "Q2", timestamp="2000-01-01T10:00:01")
+    assert [json.loads(item)["content"] for item in client.data] == ["Q2"]
+    print("✓ ADD 脚本原子检查会话删除墓碑")
 
 
 if __name__ == "__main__":
