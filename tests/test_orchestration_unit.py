@@ -3583,6 +3583,13 @@ def test_update_memory_matches_slash_date_history_row():
 
     assert _trip_identity_date("2026/03/11") == "2026-03-11"
     assert _trip_date("2026/03/11") == ""
+    # 紧凑 ISO 与周日期在 3.11+ 的 fromisoformat 能解析、3.10 不能：
+    # 写入侧必须两版本同口径归一，否则同一轮对话在 3.10 静默不落库
+    assert _trip_date("20261111") == "2026-11-11"
+    assert _trip_date("2026-W45-1") == "2026-11-02"
+    assert _trip_date("2026-W45") == "2026-11-02"
+    assert _trip_date("2026-W45-1T10:00:00") == "2026-11-02"
+    assert _trip_date("2026-W99-1") == ""
     # 身份日期只认完整 YYYY-MM-DD：带时间后缀 / 基本格式 / 非法日历日与
     # 状态 / 统计 / 存储去重同口径按无日期处理
     assert _trip_identity_date("2026-03-12T10:00:00") == ""

@@ -570,13 +570,18 @@ def _agent_script_problem(script_path: Path) -> str | None:
     不判失败（避免修复引入新的假失败）。
     """
     try:
-        source = script_path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
+        # 按 bytes 交给 ast.parse：compile 自带 PEP 263 处理（UTF-8 BOM 与
+        # ``# -*- coding: gbk -*-`` 声明），与运行期 importlib 源码加载器
+        # 同口径；先按 UTF-8 解成 str 会把合法的 GBK+cookie 技能误判为损坏
+        source = script_path.read_bytes()
+    except OSError as exc:
         return f"agent.py 无法读取（{str(exc)[:60]}）"
     try:
         tree = ast.parse(source, filename=str(script_path))
     except SyntaxError as exc:
-        return f"agent.py 语法错误（{exc.msg}，第 {exc.lineno} 行）"
+        # 编码声明错误（无行号）不拼「第 None 行」
+        where = f"，第 {exc.lineno} 行" if exc.lineno else ""
+        return f"agent.py 语法错误（{exc.msg}{where}）"
     classes, _statements = _module_level_items(tree)
     if not classes:
         return "agent.py 未定义任何类（缺少 AgentBase 子类）"

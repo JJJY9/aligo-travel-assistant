@@ -8,6 +8,7 @@ import ipaddress
 import math
 import os
 import re
+import tokenize
 from pathlib import Path
 from typing import TypeVar, TypedDict, cast
 
@@ -204,7 +205,14 @@ def _read_literal_api_key(local_file: Path) -> str:
     解析，绝不 exec；顶层语句里的 import / 函数调用等代码都不会运行。
     """
     try:
-        source = local_file.read_text(encoding="utf-8")
+        # tokenize.open 与源码 checkout 分支的 import 同一套 PEP 263 规则：
+        # 剥离 UTF-8 BOM（Windows 记事本 / PowerShell 5.1 Set-Content -Encoding
+        # UTF8 的默认产物）、遵守 ``# -*- coding: gbk -*-`` 声明。固定
+        # encoding="utf-8" 会把 BOM 留在首字符，ast.parse 直接抛
+        # invalid non-printable character U+FEFF，同一份 config_local.py
+        # 源码运行可用、wheel 安装后却启动失败
+        with tokenize.open(local_file) as stream:
+            source = stream.read()
         tree = ast.parse(source, filename=str(local_file))
     except (OSError, UnicodeDecodeError, SyntaxError) as exc:
         raise RuntimeError(_config_local_problem(exc)) from None

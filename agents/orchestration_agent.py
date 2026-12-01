@@ -23,7 +23,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -52,6 +52,7 @@ from utils.preference_values import (
     visible_preferences,
 )
 from utils.result_formatter import normalize_missing_items
+from utils.timestamps import parse_iso_datetime
 from utils.turn_meta import strip_turn_meta
 
 logger = logging.getLogger(__name__)
@@ -364,6 +365,14 @@ def _trip_duration_days(value: Any) -> int | None:
     return number
 
 
+# ISO 周日期（2026-W45-1）：3.11 起 ``fromisoformat`` 才接受，3.10 直接
+# ValueError——同一输入会在 3.12 落库、3.10 静默丢弃。这里显式归一，保证
+# 两个受支持版本行为一致（可选时间后缀沿用其它 ISO 形态的宽松口径）。
+_ISO_WEEK_DATE = re.compile(
+    r"^(?P<year>\d{4})-W(?P<week>\d{2})(?:-(?P<day>\d))?(?:[T ].*)?$"
+)
+
+
 def _trip_date(value: Any) -> str:
     """行程日期的宽松归一：不可解析为真实日历日时返回空串。
 
@@ -384,9 +393,22 @@ def _trip_date(value: Any) -> str:
         return datetime.strptime(text[:10], "%Y-%m-%d").date().isoformat()
     except ValueError:
         pass
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
+    week = _ISO_WEEK_DATE.fullmatch(text)
+    if week is not None:
+        try:
+            parsed_date = date.fromisocalendar(
+                int(week.group("year")),
+                int(week.group("week")),
+                int(week.group("day") or 1),
+            )
+        except ValueError:
+            logger.warning("忽略无法解析的行程日期：%r", text[:40])
+            return ""
+        return parsed_date.isoformat()
+    # 统一走 3.10/3.12 同口径的 ISO 归一（基本格式、偏移写法等 3.11+ 才被
+    # fromisoformat 接受的形态），避免版本间落库与否分叉
+    parsed = parse_iso_datetime(text)
+    if parsed is None:
         logger.warning("忽略无法解析的行程日期：%r", text[:40])
         return ""
     return parsed.date().isoformat()

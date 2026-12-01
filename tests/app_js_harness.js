@@ -3399,11 +3399,13 @@ async function scenarioUpcomingWeather(source) {
     };
   }
   // 第 62 轮：同一城市的并发请求复用在途 GET（只发一个请求），
-  // 序号守卫仍只让最后一次调用渲染
+  // 序号守卫仍只让最后一次调用渲染。出发日期取远离「今天」的固定值：
+  // 与 todayISO() 相等时卡片标签会变成「今日」而非「出发日」，
+  // 用当天日期字面量会让断言随运行日期偶发失败。
   {
     const env = buildEnv(source);
-    const first = runIn(env, 'loadUpcomingWeather("北京", "2026-12-01")');
-    const second = runIn(env, 'loadUpcomingWeather("北京", "2026-12-02")');
+    const first = runIn(env, 'loadUpcomingWeather("北京", "2035-12-01")');
+    const second = runIn(env, 'loadUpcomingWeather("北京", "2035-12-02")');
     await tick();
     const queued = env.__requests.length;
     if (queued !== 1) {
@@ -3411,7 +3413,7 @@ async function scenarioUpcomingWeather(source) {
     }
     env.__requests.shift().resolve({
       current: { description: "晴", temperature: 3 },
-      daily: [{ date: "2026-12-02", description: "晴", min: -2, max: 6 }],
+      daily: [{ date: "2035-12-02", description: "晴", min: -2, max: 6 }],
     });
     await Promise.all([first, second]);
     results.weather_dedup = {

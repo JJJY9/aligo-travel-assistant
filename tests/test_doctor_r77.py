@@ -380,6 +380,29 @@ def test_skills_check_reports_missing_skill_loader(monkeypatch):
     assert "无法加载技能解析器" in result.detail
 
 
+def test_agent_script_accepts_gbk_coding_cookie():
+    """合法的 GBK + coding cookie 技能与运行期 importlib 同口径，不算损坏。
+
+    doctor 先按 UTF-8 解成 str 再 ast.parse 时，中文 Windows 下用 ANSI(GBK)
+    + 编码声明写出的自定义技能会被误报「agent.py 无法读取」，doctor /
+    aligo skills 退出码 1、/api/health 可能降级，而调度器其实能正常加载。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        script_dir = Path(tmp) / "gbk" / "script"
+        script_dir.mkdir(parents=True)
+        source = (
+            "# -*- coding: gbk -*-\n"
+            "# 中文注释\n"
+            "from agentscope.agent import AgentBase\n"
+            "class GbkAgent(AgentBase):\n"
+            "    pass\n"
+        )
+        agent_path = script_dir / "agent.py"
+        agent_path.write_bytes(source.encode("gbk"))
+        assert doctor_module._agent_script_problem(agent_path) is None
+    print("✓ GBK + coding cookie 的 agent.py 不被静态校验误报")
+
+
 # ---------- agent.py 静态类发现 ----------
 
 
