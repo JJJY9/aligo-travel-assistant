@@ -668,18 +668,20 @@ class IntentionAgent(AgentBase):
         # 构建上下文
         # 策略：长期记忆始终保留，短期对话全部保留（已在 cli.py 控制数量）
         context_parts = []
-        system_memory = None
+        system_memories: list[str] = []
         dialogue_history = []
 
         for item in self.conversation_history:
             if item.startswith("[系统记忆]"):
-                system_memory = item  # 保存长期记忆
+                # 保存系统记忆（长期记忆块 + 短期 / 外部 system 条目）：
+                # 后者覆盖前者会让长期记忆静默丢失
+                system_memories.append(item)
             else:
                 dialogue_history.append(item)  # 保存对话历史
 
-        # 组装上下文：长期记忆 + 全部对话
-        if system_memory:
-            context_parts.append(system_memory)
+        # 组装上下文：全部系统记忆 + 全部对话
+        if system_memories:
+            context_parts.append("\n\n".join(system_memories))
         if dialogue_history:
             context_parts.extend(dialogue_history) 
 

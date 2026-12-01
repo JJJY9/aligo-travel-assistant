@@ -4531,17 +4531,28 @@ def _invalidate_preference_caches(user_id: str) -> None:
         logger.debug("清理偏好快照缓存失败", exc_info=True)
 
 
-def _invalidate_summary_caches(user_id: str) -> None:
+def _invalidate_summary_caches(
+    user_id: str,
+    session_id: str | None = None,
+    *,
+    include_recent: bool = True,
+) -> None:
     """删除会话 / 末轮 / 导入恢复后清空该用户的摘要缓存（失败不阻断操作）。
 
     摘要失败冷却期内会原样返回旧摘要、不校验窗口：不清理的话，已删除
     会话的内容仍会进入其它会话的意图上下文与记忆查询。只清本用户的
     实例：Web 请求只影响自己的数据，全进程清空会让高并发用户相互拖慢。
+
+    ``session_id`` 给定时只有该会话实例的滚动摘要需要清，同用户其它
+    会话只清长期总结（它们的滚动摘要不含被删会话内容）；导入恢复不
+    写短期窗口，``include_recent=False`` 保住各会话的摘要累积。
     """
     try:
         from context.memory_manager import MemoryManager
 
-        MemoryManager.invalidate_all_summary_caches(user_id)
+        MemoryManager.invalidate_all_summary_caches(
+            user_id, session_id, include_recent=include_recent
+        )
     except Exception:  # noqa: BLE001 - 缓存清理失败由下次重算兜底
         logger.debug("清理摘要缓存失败", exc_info=True)
 
@@ -8152,15 +8163,24 @@ def create_app(model: Any = None) -> FastAPI:
             await asyncio.to_thread(
                 clear_session_checkpoints, user_id, session_id
             )
-            # 摘要缓存可能仍含已删除会话的内容：不失效会在失败冷却期内
-            # 继续注入其它会话的意图上下文与记忆查询
-            _invalidate_summary_caches(user_id)
-            # 本进程失效只覆盖本进程的 MemoryManager；推进共享会话版本后，
-            # 其它 worker 的滚动摘要（含刚删除会话内容）在冷却期回退时
-            # 也会被判定过期——与「删除最后一轮」/ 导入路径同口径。未配置
-            # Redis 时为 no-op；从未存在的 id 没有可失效的已删除内容
+            # 摘要缓存可能仍含已删除会话的内容：长期总结对全用户失效，
+            # 只有被删会话自己的滚动摘要需要清（其它会话的窗口无关）
+            _invalidate_summary_caches(user_id, session_id)
+            # 本进程失效只覆盖本进程的 MemoryManager；推进共享版本后，
+            # 其它 worker 的长期总结与「刚删除会话」的滚动摘要在冷却期
+            # 回退时也会被判定过期。force=True：版本键可能正处于故障
+            # 冷却期，删除路径不能静默跳过跨进程失效；未配置 Redis 时
+            # 为 no-op；从未存在的 id 没有可失效的已删除内容
             if existed or removed:
-                await asyncio.to_thread(bump_session_cache_version, user_id)
+                await asyncio.to_thread(
+                    bump_session_cache_version, user_id, force=True
+                )
+                await asyncio.to_thread(
+                    bump_session_cache_version,
+                    user_id,
+                    session_id=session_id,
+                    force=True,
+                )
         finally:
             lock.release()
         return {"session_id": session_id, "deleted": removed}
@@ -8276,12 +8296,9 @@ def create_app(model: Any = None) -> FastAPI:
                 await asyncio.to_thread(
                     state.idempotency.discard_session, user_id, session_id
                 )
-                # 被删除轮次仍可能留在摘要缓存里（冷却期不校验窗口）
-                _invalidate_summary_caches(user_id)
-                # 跨进程：其它 worker 的最近摘要缓存仍含被删轮次，重算时
-                # 会把旧摘要当「上一版」并入 prompt。推进共享会话版本后
-                # 各 worker 的摘要缓存随之失效（本进程失效只是补充）
-                await asyncio.to_thread(bump_session_cache_version, user_id)
+                # 被删除轮次仍可能留在摘要缓存里（冷却期不校验窗口）：
+                # 长期总结对全用户失效，滚动摘要只清本会话
+                _invalidate_summary_caches(user_id, session_id)
                 if replay_key is not None:
                     # 必须在 discard_session 之后写入：它按会话清空全部
                     # 条目，会把刚写好的回退记录一并抹掉
@@ -8338,6 +8355,19 @@ def create_app(model: Any = None) -> FastAPI:
                         session_id,
                         redact_paths(exc),
                     )
+                # 跨进程失效放在短期窗口清理之后：版本必须先于新窗口被
+                # 其它 worker 读到，否则「新版本 + 旧窗口」会把被删轮次
+                # 当成当前窗口缓存。长期总结用用户级版本，滚动摘要用
+                # 会话级版本（同用户其它会话的摘要不受本次删除影响）
+                await asyncio.to_thread(
+                    bump_session_cache_version, user_id, force=True
+                )
+                await asyncio.to_thread(
+                    bump_session_cache_version,
+                    user_id,
+                    session_id=session_id,
+                    force=True,
+                )
         finally:
             lock.release()
         return {
@@ -10689,8 +10719,12 @@ def create_app(model: Any = None) -> FastAPI:
                             state.end_user_import(user_id)
                         # 导入可能覆盖 / 删除偏好：清掉已建会话的 5 秒快照
                         _invalidate_preference_caches(user_id)
-                        # 恢复可能覆盖 / 丢弃会话：旧摘要不能再注入其它会话
-                        _invalidate_summary_caches(user_id)
+                        # 恢复可能覆盖 / 丢弃会话：旧长期总结不能再注入
+                        # 其它会话；导入不写短期窗口，各会话滚动摘要的
+                        # 跨窗口累积保留（include_recent=False）
+                        _invalidate_summary_caches(
+                            user_id, include_recent=False
+                        )
                         # 写库期间（大备份可能数十秒）其它实例 / CLI 可能删除
                         # 某个会话：最后再查一次墓碑并整会话回滚，避免迟到的
                         # 删除被恢复写回。若删除发生在本次检查之后，它自己的
@@ -10727,17 +10761,22 @@ def create_app(model: Any = None) -> FastAPI:
                         return counts
                     finally:
                         _close_long_term(store)
-                        # 导入 / 迟到回滚都可能让「条数 + 首尾」指纹回到
-                        # 原值（净零），必须显式丢弃会话聚合缓存与用量
-                        # 汇总缓存，并推进跨进程版本让其它 worker 一起失效
-                        _invalidate_sessions_base_cache(user_id)
-                        _invalidate_usage_summary_cache(user_id)
-                        # 时间戳记忆化是纯函数缓存：导入后旧时间戳串不再
-                        # 出现，整体清空回收驻留（导入罕见，无热路径影响）
-                        _cached_chronological_key.cache_clear()
-                        _cached_aware_timestamp_text.cache_clear()
-                        _cached_usage_day.cache_clear()
-                        bump_session_cache_version(user_id)
+                        # dry_run 预览不改变任何数据：会话 / 用量缓存与
+                        # 时间戳 memo 无需失效，共享版本也不应被推进
+                        # （与 CLI 预览只读同口径）
+                        if not dry_run:
+                            # 导入 / 迟到回滚都可能让「条数 + 首尾」指纹
+                            # 回到原值（净零），必须显式丢弃会话聚合缓存
+                            # 与用量汇总缓存，并推进跨进程版本让其它
+                            # worker 一起失效（force：冷却期也真实尝试）
+                            _invalidate_sessions_base_cache(user_id)
+                            _invalidate_usage_summary_cache(user_id)
+                            # 时间戳记忆化是纯函数缓存：导入后旧时间戳串
+                            # 不再出现，整体清空回收驻留
+                            _cached_chronological_key.cache_clear()
+                            _cached_aware_timestamp_text.cache_clear()
+                            _cached_usage_day.cache_clear()
+                            bump_session_cache_version(user_id, force=True)
 
                 emptied_after_skip = False
                 try:

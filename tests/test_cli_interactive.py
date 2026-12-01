@@ -498,6 +498,36 @@ def test_summary_neutralizes_injected_trip_and_chat_text():
     print("✓ CLI 摘要中和注入标记并单行化")
 
 
+def test_summary_includes_recent_dialogue_summary():
+    """CLI 意图摘要也要带当前会话滚动摘要（与 Web _build_context 同口径）。"""
+    import asyncio
+
+    agent = cli.AligoCLI()
+
+    class _LongTerm:
+        def get_preference(self):
+            return {}
+
+        def get_trip_history(self, limit=None):
+            return []
+
+    class _Manager:
+        long_term = _LongTerm()
+
+        async def get_long_term_summary_async(self, max_messages=50):
+            return ""
+
+        async def get_recent_summary_async(self, max_turns=10):
+            assert max_turns == 10
+            return "预算 1000 元，去杭州"
+
+    agent.memory_manager = _Manager()
+    text = asyncio.run(agent._get_long_term_summary("预算多少"))
+    assert "【最近对话摘要】" in text
+    assert "预算 1000 元" in text
+    print("✓ CLI 摘要包含当前会话滚动摘要")
+
+
 def test_summary_budgets_preferences():
     """合法上限规模的偏好不能撑爆每轮意图 prompt（与 Web 500 / 4000 同预算）。"""
     import asyncio
@@ -2022,6 +2052,7 @@ if __name__ == "__main__":
     test_read_commands_reload_snapshot()
     test_summary_tolerates_legacy_nested_preference_and_trip_fields()
     test_summary_neutralizes_injected_trip_and_chat_text()
+    test_summary_includes_recent_dialogue_summary()
     test_summary_budgets_preferences()
     test_summary_hides_unmanageable_preferences()
     test_summary_reads_long_term_off_loop_thread()

@@ -460,6 +460,15 @@ class LongTermMemory:
     # JSON 实现把数据快照放在内存中，多会话写入后需要重新加载
     snapshot_based = True
 
+    @property
+    def pg_fallback(self) -> bool:
+        """本实例是否为 PostgreSQL 故障期的回退存储（工厂置位）。
+
+        回退库可能为空或过期：读接口 / 记忆查询据此提示「暂时不可用」，
+        不能把空结果当账号现状作答。
+        """
+        return self._pg_fallback
+
     def __init__(
         self,
         user_id: str,

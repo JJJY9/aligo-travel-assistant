@@ -1301,6 +1301,26 @@ class AligoCLI:
             # 作为 system 记忆注入前中和结构标记
             summary_parts.append(neutralize_prompt_text(chat_summary))
 
+        # 2.1 当前会话滚动摘要（与 Web _build_context 同口径）：长期总结
+        # 排除了当前会话、意图上下文只带最近 5 轮原文，长会话更早的预算 /
+        # 硬性约束会随窗口滑出；摘要覆盖最近 10 轮并跨窗口累积。测试 /
+        # 自定义记忆实现不提供该方法时保持原行为
+        recent_summary_getter = getattr(
+            self.memory_manager, "get_recent_summary_async", None
+        )
+        if callable(recent_summary_getter):
+            try:
+                recent_summary = (
+                    await recent_summary_getter(max_turns=10)
+                ) or ""
+            except Exception:  # noqa: BLE001 - 摘要失败只降级本轮上下文
+                recent_summary = ""
+            if recent_summary:
+                summary_parts.append("\n【最近对话摘要】")
+                summary_parts.append(
+                    neutralize_prompt_text(recent_summary)
+                )
+
         # 3. 智能筛选相关历史行程（同为同步存储读取，放线程池避免阻塞循环）
         all_trips = await asyncio.to_thread(
             self.memory_manager.long_term.get_trip_history, None
@@ -2362,6 +2382,15 @@ class AligoCLI:
                         await self.run_doctor()
                     elif command == "clear":
                         self.memory_manager.short_term.clear()
+                        # 滚动摘要是短期窗口的派生物：不清缓存的话，下一轮
+                        # 会把清空前内容作为【上一版摘要】重新并入
+                        invalidate = getattr(
+                            self.memory_manager,
+                            "invalidate_summary_cache",
+                            None,
+                        )
+                        if callable(invalidate):
+                            invalidate()
                         self.console.print("✓ 已清空短期记忆", style="green")
                     elif command == "history":
                         await self.show_history()
@@ -4818,10 +4847,10 @@ def run_user_import_standalone(
                 # 净零导入（新增条数恰等于迟到回滚条数）会让 Web 侧
                 # 「条数 + 首尾」指纹回到原值：推进跨进程版本，让其它
                 # worker 的会话聚合 / 用量缓存立即失效（与 /api/import
-                # finally 同口径）
+                # finally 同口径）；force=True 保证故障冷却期也真实尝试
                 from context.storage import bump_session_cache_version
 
-                bump_session_cache_version(user_id)
+                bump_session_cache_version(user_id, force=True)
         except PartialImportError as exc:
             # 部分成功（消息段已提交、后续段失败）也要执行迟到删除回滚：
             # 写入期间被其它实例 / CLI 删除的会话不能把消息永久写回。
@@ -6340,13 +6369,17 @@ def run_session_delete_standalone(
     from utils.execution_checkpoint import clear_session_checkpoints
 
     clear_session_checkpoints(user_id, session_id)
-    # 本进程的摘要缓存随会话对象释放；其它 worker 的滚动摘要（含刚删除
-    # 会话内容）需要共享会话版本失效——与 Web DELETE / 删除最后一轮同口径。
+    # 本进程的摘要缓存随会话对象释放；其它 worker 的长期总结与「刚删除
+    # 会话」的滚动摘要需要共享版本失效——与 Web DELETE / 删除最后一轮同
+    # 口径（用户级 + 会话级，force=True 让故障冷却期也真实尝试）。
     # 未配置 Redis 时为 no-op，函数自身不抛异常
     try:
         from context.storage import bump_session_cache_version
 
-        bump_session_cache_version(user_id)
+        bump_session_cache_version(user_id, force=True)
+        bump_session_cache_version(
+            user_id, session_id=session_id, force=True
+        )
     except Exception:  # noqa: BLE001 - 版本推进失败不影响删除结果
         pass
     if as_json:

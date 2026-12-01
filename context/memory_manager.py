@@ -27,11 +27,8 @@ from utils.json_safe import sanitize_json
 from utils.llm_resilience import provider_error_from_completion_text
 from utils.log_redact import redact_secret
 from utils.metrics import REQUEST_METRICS
-from utils.preference_values import (
-    has_preference_value,
-    is_manageable_pref_type,
-)
-from utils.prompt_safety import neutralize_prompt_text
+from utils.preference_values import preference_prompt_lines
+from utils.prompt_safety import bounded_prompt_text, neutralize_prompt_text
 from utils.timestamps import to_aware
 from utils.trip_sort import normalized_date_key, trip_sort_key
 from utils.turn_meta import strip_turn_meta
@@ -148,6 +145,10 @@ class MemoryManager:
         # 当前会话滚动摘要（v2.0）：按最近窗口内容指纹缓存
         self._recent_summary_cache: tuple[tuple, str | None, str] | None = None
         self._recent_summary_failure_until = 0.0
+        # 上一次最近摘要是否因读取 / 模型失败拿不到内容（区别于「窗口
+        # 本来就不足 / 真的没有对话」）：记忆查询据此提示「暂时不可用」，
+        # 不能把失败答成「暂无当前会话摘要」
+        self.last_recent_summary_unavailable = False
         # 偏好快照缓存（v2.0）：(monotonic, preferences)，仅 PG 后端启用
         self._preference_cache: tuple[float, str | None, dict[str, Any]] | None = None
         # 失效代数：读库与回填之间发生了失效（面板 PUT / 延迟偏好提交）
@@ -302,33 +303,64 @@ class MemoryManager:
             except Exception:  # noqa: BLE001 - 单个实例失败不影响其它
                 continue
 
+    def invalidate_long_term_summary_cache(self) -> None:
+        """只清跨会话长期总结缓存与失败冷却。
+
+        访问其它会话也会用到长期总结（窗口含所有其它会话），因此任一会话
+        的删除 / 导入都必须失效它；当前会话的滚动摘要则是本会话短期窗口
+        的派生物，其它会话的删除不应清空——否则已滑出窗口的早期约定
+        （预算 / 地点）会随【上一版摘要】一起永久丢失。
+        """
+        self._summary_cache = None
+        self._summary_cache_version = None
+        self._summary_failure_until = 0.0
+        self.last_summary_unavailable = False
+
     def invalidate_summary_cache(self) -> None:
         """清空本实例的跨会话 / 最近摘要缓存与失败冷却。
 
         会话删除、末轮删除与备份恢复后，旧摘要可能仍含已删除内容：冷却
         期内该方法还会原样返回未校验窗口的旧缓存，必须在删除路径显式失效。
         """
-        self._summary_cache = None
-        self._summary_cache_version = None
-        self._summary_failure_until = 0.0
-        self.last_summary_unavailable = False
+        self.invalidate_long_term_summary_cache()
         self._recent_summary_cache = None
         self._recent_summary_failure_until = 0.0
+        self.last_recent_summary_unavailable = False
 
     @classmethod
-    def invalidate_all_summary_caches(cls, user_id: str | None = None) -> None:
+    def invalidate_all_summary_caches(
+        cls,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        *,
+        include_recent: bool = True,
+    ) -> None:
         """清空本进程各实例的摘要缓存（删除会话 / 导入恢复后调用）。
 
         ``user_id`` 给定时只失效该用户的实例（Web 端删除 / 恢复只影响
         本用户，不必清掉所有用户的摘要缓存）。省略时清空全部实例。
+
+        ``session_id`` 给定时，只有该会话实例的滚动摘要需要失效；同用户的
+        其它会话只清长期总结。``include_recent=False`` 用于导入恢复这类
+        不写短期窗口的路径：只失效长期总结，保各会话的滚动摘要累积。
         """
         with cls._preference_cache_instances_lock:
             instances = list(cls._preference_cache_instances)
         for instance in instances:
             if user_id is not None and getattr(instance, "user_id", None) != user_id:
                 continue
+            # 其它会话实例：长期总结必清（可能含被删会话内容），滚动摘要
+            # 与本会话无关，保留窗口外早期约定
+            if session_id is not None and getattr(
+                instance, "session_id", None
+            ) != session_id:
+                clear = instance.invalidate_long_term_summary_cache
+            elif include_recent:
+                clear = instance.invalidate_summary_cache
+            else:
+                clear = instance.invalidate_long_term_summary_cache
             try:
-                instance.invalidate_summary_cache()
+                clear()
             except Exception:  # noqa: BLE001 - 单个实例失败不影响其它
                 continue
 
@@ -594,6 +626,10 @@ class MemoryManager:
                     if self._staged_user_timestamps[index][0] == content:
                         del self._staged_user_timestamps[index]
                         break
+                # 本回合 memory-query 可能在暂存后重算过滚动摘要：回滚
+                # 不清缓存的话，下一轮会把含已撤回提问的旧摘要作为
+                # 【上一版摘要】并入
+                self.invalidate_summary_cache()
             return removed
         except Exception as exc:  # noqa: BLE001 - 回滚失败不能掩盖原始错误
             logger.warning(
@@ -702,36 +738,53 @@ class MemoryManager:
         """
         lines = []
 
+        # 摘要来自模型总结的会话历史（可能含搜索 / RAG 第三方文本）：作为
+        # 数据注入前中和结构标记并限长，避免伪造系统段落 / 超长串
         # 长期记忆总结（历史会话）
         if long_term_summary:
             lines.append("【历史会话总结】")
-            lines.append(long_term_summary)
+            lines.append(
+                bounded_prompt_text(neutralize_prompt_text(long_term_summary))
+            )
             lines.append("")
 
         # 当前会话滚动摘要（v2.0）
         if recent_summary:
             lines.append("【最近对话摘要】")
-            lines.append(recent_summary)
+            lines.append(
+                bounded_prompt_text(neutralize_prompt_text(recent_summary))
+            )
             lines.append("")
 
-        # 用户偏好
+        # 用户偏好：复用面板 / 意图 prompt 的预算与中和口径
         prefs = self.get_preferences()
-        has_prefs = any(
-            has_preference_value(v) and is_manageable_pref_type(k)
-            for k, v in prefs.items()
-        )
-        if has_prefs:
+        pref_lines = preference_prompt_lines(prefs, bullet="- ")
+        if pref_lines:
             lines.append("【用户偏好】")
-            for key, value in prefs.items():
-                if has_preference_value(value) and is_manageable_pref_type(key):
-                    lines.append(f"- {key}: {value}")
+            lines.extend(pref_lines)
             lines.append("")
 
-        # 短期记忆（当前会话）
-        context_str = self.short_term.get_context_string(3)
-        if context_str != "无历史对话":
+        # 短期记忆（当前会话）：跳过形状不对的条目，助手消息先剥 _meta
+        recent_messages = self.short_term.get_recent_context(3)
+        dialogue_lines = []
+        for message in recent_messages:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            content = message.get("content")
+            if role not in ("user", "assistant", "system") or not isinstance(
+                content, str
+            ):
+                continue
+            if role == "assistant":
+                content = strip_turn_meta(content)
+            role_name = "用户" if role == "user" else ("助手" if role == "assistant" else "系统")
+            dialogue_lines.append(
+                f"{role_name}: {neutralize_prompt_text(content)}"
+            )
+        if dialogue_lines:
             lines.append("【当前会话对话】")
-            lines.append(context_str)
+            lines.extend(dialogue_lines)
             lines.append("")
 
         return "\n".join(lines) if lines else "无上下文信息"
@@ -741,6 +794,9 @@ class MemoryManager:
     def end_session(self):
         """结束会话"""
         self.short_term.clear()
+        # 滚动摘要是短期窗口的派生物：窗口清空后不清缓存，下一轮会把
+        # 上一版摘要（含已清空内容）重新并入
+        self.invalidate_summary_cache()
         logger.info(f"Session ended: {self.session_id}")
 
     def _summary_inputs(self) -> tuple[list[dict], list[dict]]:
@@ -831,8 +887,12 @@ class MemoryManager:
         if time.monotonic() < self._summary_failure_until:
             # 冷却期只有「完全没有摘要」才算不可用；返回旧缓存时内容仍
             # 存在，不能让调用方同时看到 has_chat_summary 与 unavailable。
-            # 缓存跨越了删除 / 导入的共享版本时按过期处理（见 helper）
-            cached_value = self._summary_cache_with_version()
+            # 缓存跨越了删除 / 导入的共享版本时按过期处理（见 helper）。
+            # 版本读取是同步 Redis GET：留在事件循环线程会在 Redis 变慢 /
+            # 黑洞时冻结同进程所有 SSE 流，与正常路径同口径放线程池
+            cached_value = await asyncio.to_thread(
+                self._summary_cache_with_version
+            )
             self.last_summary_unavailable = cached_value is None
             return cached_value or ""
 
@@ -840,10 +900,14 @@ class MemoryManager:
         # 放到线程池执行：留在事件循环线程会冻结同进程所有 SSE 流，
         # 即使随后命中总结缓存或走空历史提前返回
         def _read_inputs_and_version() -> tuple[list[Any], list[Any], str | None]:
+            # 版本必须先于窗口读取（与 /api/status 同序）：删除末轮 / 导入
+            # 先推进版本、后清短期窗口，反序会把「新版本 + 旧窗口」缓存
+            # 下来，删除内容在指纹变化前继续被当作当前窗口
+            shared_version = read_session_cache_version(str(self.user_id or ""))
             inputs = self._summary_inputs()
             # 共享版本与窗口读取同批在线程池完成：缓存写入前记录生成时的
             # 版本，冷却 / 读失败回退据此判断是否跨越删除
-            return (*inputs, read_session_cache_version(str(self.user_id or "")))
+            return (*inputs, shared_version)
 
         try:
             (
@@ -862,8 +926,10 @@ class MemoryManager:
             )
             # 冷却期内不再发起阻塞查询：有成功总结时回退到它，避免一次
             # 瞬时失败让跨会话事实整段消失；没有缓存仍返回空。跨越删除
-            # 版本的缓存同样丢弃（见 helper）
-            cached_value = self._summary_cache_with_version()
+            # 版本的缓存同样丢弃（见 helper）；版本读取同样放线程池
+            cached_value = await asyncio.to_thread(
+                self._summary_cache_with_version
+            )
             self.last_summary_unavailable = cached_value is None
             return cached_value or ""
 
@@ -873,14 +939,20 @@ class MemoryManager:
             return ""
 
         # 指纹要能感知「其它会话的消息被删除后由更旧消息补位」：
-        # 条数与最后时间戳可能都不变，必须比较窗口内每条消息的身份
+        # 条数与最后时间戳可能都不变，必须比较窗口内每条消息的身份；
+        # 内容取全文哈希——同长度改写（编辑重发常共享结构化前缀）只比
+        # 长度会让旧总结继续命中
         window = history_from_other_sessions[-_SUMMARY_WINDOW_MESSAGES:]
         history_signature = tuple(
             (
                 str(item.get("session_id") or ""),
                 str(item.get("timestamp") or ""),
                 str(item.get("role") or ""),
-                len(str(item.get("content") or "")),
+                hashlib.sha256(
+                    str(item.get("content") or "").encode(
+                        "utf-8", "surrogatepass"
+                    )
+                ).hexdigest(),
             )
             for item in window
         )
@@ -906,7 +978,17 @@ class MemoryManager:
             str(trip_history[-1].get("timestamp", "")) if trip_history else "",
             trip_signature,
         )
-        if self._summary_cache is not None and self._summary_cache[0] == fingerprint:
+        # 指纹命中仍要校验共享版本：其它 worker 删除 / 导入只推进版本，
+        # 本进程的窗口身份可能尚未刷新；版本不可读（None）按旧行为命中
+        # ——storage 明确要求故障不能当成「版本变了」而每轮全量重算
+        if (
+            self._summary_cache is not None
+            and self._summary_cache[0] == fingerprint
+            and (
+                shared_version is None
+                or self._summary_cache_version == shared_version
+            )
+        ):
             self.last_summary_unavailable = False
             return self._summary_cache[1]
 
@@ -987,11 +1069,19 @@ class MemoryManager:
             else "（无行程记录）"
         )
 
-        # 使用LLM总结
-        summarization_prompt = f"""请总结以下历史信息中的关键内容，包括：
+        # 使用LLM总结：带上当前日期，规划层会提前把未来行程写入历史，
+        # 没有日期模型会把计划当已出行（与 memory-query 技能同口径）
+        from utils.clock import now as clock_now
+
+        current_date = clock_now().strftime("%Y-%m-%d")
+        summarization_prompt = f"""【当前日期】
+{current_date}
+（【历史行程记录】中出发日期晚于当前日期的行程只是计划，不代表已经出行）
+
+请总结以下历史信息中的关键内容，包括：
 1. 用户的旅行偏好和习惯
 2. 用户询问过的重要问题
-3. 用户的出行历史和目的地
+3. 用户的出行历史和目的地（未来出发日期的行程记为计划）
 4. 其他重要的上下文信息
 
 【历史聊天记录】
@@ -1066,18 +1156,22 @@ class MemoryManager:
         复用缓存，不重复调用 LLM；失败 / 空输出进入短时冷却，不阻断对话。
         """
         if not self.llm_model:
+            self.last_recent_summary_unavailable = False
             return ""
         try:
             # Redis 后端的 get_recent_context 会同步 LRANGE：留在事件循环
             # 线程会冻结同进程所有 SSE 流（与长期总结读取同一约定）。
-            # 共享删除版本与窗口同批读取：删除末轮 / 导入只推进版本，
+            # 会话级删除版本与窗口同批读取，且版本先于窗口（删除末轮 /
+            # 导入先推进版本、后清短期窗口，反序会缓存「新版本 + 旧窗口」）：
             # 其它 worker 的摘要缓存据此丢弃，不会把已删内容当「上一版
             # 摘要」重新拼进摘要 prompt
             def _read_window_and_version() -> tuple[list[Any], str | None]:
-                messages = self.short_term.get_recent_context(int(max_turns))
-                return messages, read_session_cache_version(
-                    str(getattr(self, "user_id", "") or "")
+                shared_version = read_session_cache_version(
+                    str(getattr(self, "user_id", "") or ""),
+                    session_id=str(getattr(self, "session_id", "") or ""),
                 )
+                messages = self.short_term.get_recent_context(int(max_turns))
+                return messages, shared_version
 
             messages, shared_version = await asyncio.to_thread(
                 _read_window_and_version
@@ -1086,6 +1180,7 @@ class MemoryManager:
             logger.warning(
                 "读取最近对话失败，跳过摘要: %s", redact_secret(exc)
             )
+            self.last_recent_summary_unavailable = True
             return ""
         items = [
             message
@@ -1094,6 +1189,8 @@ class MemoryManager:
             and str(message.get("content") or "").strip()
         ]
         if len(items) < _RECENT_SUMMARY_MIN_MESSAGES:
+            # 窗口本来就不足：这不是「不可用」，不能被记忆查询答成故障
+            self.last_recent_summary_unavailable = False
             return ""
         fingerprint = tuple(
             (
@@ -1114,8 +1211,10 @@ class MemoryManager:
             and cache[0] == fingerprint
             and cache[1] == shared_version
         ):
+            self.last_recent_summary_unavailable = False
             return cache[2]
         if time.monotonic() < self._recent_summary_failure_until:
+            self.last_recent_summary_unavailable = True
             return ""
         # 上一版摘要覆盖已滑出窗口的较早轮次：重算时并入 prompt 让摘要
         # 跨窗口累积，长会话早期约定（预算 / 地点）不会随窗口一起消失。
@@ -1173,11 +1272,13 @@ class MemoryManager:
                 self._recent_summary_failure_until = (
                     time.monotonic() + _RECENT_SUMMARY_FAILURE_COOLDOWN_SEC
                 )
+                self.last_recent_summary_unavailable = True
                 return ""
             if len(summary) > _RECENT_SUMMARY_MAX_CHARS:
                 summary = summary[:_RECENT_SUMMARY_MAX_CHARS]
             self._recent_summary_cache = (fingerprint, shared_version, summary)
             self._recent_summary_failure_until = 0.0
+            self.last_recent_summary_unavailable = False
             logger.info(
                 "Generated recent memory summary (%d chars)", len(summary)
             )
@@ -1186,6 +1287,7 @@ class MemoryManager:
             self._recent_summary_failure_until = (
                 time.monotonic() + _RECENT_SUMMARY_FAILURE_COOLDOWN_SEC
             )
+            self.last_recent_summary_unavailable = True
             logger.warning(
                 "生成最近对话摘要失败: %s",
                 _safe_log_text(redact_secret(exc))[:MAX_LOG_TEXT],

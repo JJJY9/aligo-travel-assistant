@@ -15,11 +15,11 @@ from context import storage as storage_module
 
 
 class _FakeRedis:
-    """最小 Redis 替身：只实现会话版本用到的 GET / EVAL（INCR+EXPIRE）。"""
+    """最小 Redis 替身：只实现会话版本用到的 GET / EVAL（INCR+SET+EXPIRE）。"""
 
     def __init__(self):
         self.data: dict[str, str] = {}
-        self.eval_calls: list[tuple[str, str]] = []
+        self.eval_calls: list[tuple[str, str, str]] = []
 
     def get(self, key):
         return self.data.get(key)
@@ -27,8 +27,10 @@ class _FakeRedis:
     def eval(self, script, numkeys, *keys_and_args):
         key = keys_and_args[0]
         ttl = keys_and_args[1]
-        self.data[key] = str(int(self.data.get(key, "0")) + 1)
-        self.eval_calls.append((key, ttl))
+        seed = keys_and_args[2]
+        value = int(self.data.get(key, "0")) + 1
+        self.data[key] = seed if value == 1 else str(value)
+        self.eval_calls.append((key, ttl, seed))
         return 1
 
 
@@ -62,16 +64,43 @@ def test_missing_key_reads_as_zero(monkeypatch):
 
 
 def test_bump_increments_and_sets_ttl(monkeypatch):
-    """推进版本用单脚本 INCR+EXPIRE：键格式与 TTL 固定，读侧立即可见。"""
+    """推进版本用单脚本 INCR+SET 种子+EXPIRE：键格式与 TTL 固定，读侧立即可见。"""
     client = _FakeRedis()
     _with_redis(monkeypatch, client)
     assert storage_module.bump_session_cache_version("u1") is True
-    assert client.eval_calls == [
-        ("aligo:sessver:u1", str(storage_module._SESSION_VERSION_TTL_SEC))
-    ]
-    assert storage_module.read_session_cache_version("u1") == "1"
+    key, ttl, seed = client.eval_calls[0]
+    assert key == "aligo:sessver:u1"
+    assert ttl == str(storage_module._SESSION_VERSION_TTL_SEC)
+    # 新键不能恒从 "1" 起：24h 过期重建后与旧缓存 "1"/"2" 撞车会把
+    # 「已失效」误判为未变；种子取毫秒时间戳
+    assert seed.isdigit() and len(seed) >= 12
+    assert storage_module.read_session_cache_version("u1") == seed
     assert storage_module.bump_session_cache_version("u1") is True
-    assert storage_module.read_session_cache_version("u1") == "2"
+    assert storage_module.read_session_cache_version("u1") == str(
+        int(seed) + 1
+    )
+
+
+def test_session_scoped_version_isolated_from_user_level(monkeypatch):
+    """会话级版本与会话隔离：推进 s1 不影响 s2 / 用户级版本。"""
+    client = _FakeRedis()
+    _with_redis(monkeypatch, client)
+    assert storage_module.read_session_cache_version(
+        "u1", session_id="s1"
+    ) == "0"
+    assert (
+        storage_module.bump_session_cache_version(
+            "u1", session_id="s1"
+        )
+        is True
+    )
+    s1 = storage_module.read_session_cache_version("u1", session_id="s1")
+    assert s1 != "0"
+    assert (
+        storage_module.read_session_cache_version("u1", session_id="s2")
+        == "0"
+    )
+    assert storage_module.read_session_cache_version("u1") == "0"
 
 
 def test_redis_failure_returns_none_and_cools_down(monkeypatch):
@@ -89,6 +118,27 @@ def test_redis_failure_returns_none_and_cools_down(monkeypatch):
     storage_module.reset_session_version_failure()
     assert storage_module.read_session_cache_version("u1") is None
     assert client.get_calls == calls_after_failure + 1
+
+
+def test_force_bump_bypasses_failure_cooldown(monkeypatch):
+    """force=True 跳过 60 秒故障冷却真实尝试一次（删除 / 导入关键路径）。"""
+    storage_module.reset_session_version_failure()
+    good = _FakeRedis()
+    broken = _BrokenRedis()
+    state = {"broken": True}
+
+    def factory(force=False, **kwargs):
+        return broken if state["broken"] else good
+
+    monkeypatch.setattr(storage_module, "get_shared_redis_client", factory)
+    assert storage_module.read_session_cache_version("u1") is None
+    # 冷却期内非 force 直接短路；force 仍真实尝试
+    assert storage_module.bump_session_cache_version("u1") is False
+    state["broken"] = False
+    assert (
+        storage_module.bump_session_cache_version("u1", force=True) is True
+    )
+    assert good.eval_calls
 
 
 def test_no_redis_configured_returns_none(monkeypatch):
