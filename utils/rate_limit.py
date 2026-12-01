@@ -97,6 +97,14 @@ redis.call('ZREMRANGEBYRANK', key, -1, -1)
 return 1
 """
 
+# 按票据退款：只删除本次 check 写入的成员。事件已过期 / 键被外部改写时
+# ZREM 为空操作，不会误删同键其它请求的活事件。
+_REFUND_ONE_SCRIPT = """
+local key = KEYS[1]
+local member = ARGV[1]
+return redis.call('ZREM', key, member)
+"""
+
 _STATUS_SCRIPT = """
 local key = KEYS[1]
 local window = tonumber(ARGV[1])
@@ -158,7 +166,9 @@ class RateLimiter:
         self.max_keys = max(1, int(max_keys))
         # KB 等同步接口在 FastAPI 线程池并发执行，内存桶必须自己加锁
         self._lock = threading.Lock()
-        self._events: dict[str, deque[float]] = {}
+        # (时间戳, 票据)：票据让 refund 只删除本次请求写入的事件，迟到
+        # 退款不会抹掉同键其它请求的活事件
+        self._events: dict[str, deque[tuple[float, str]]] = {}
         # 上一次全表清理的时刻：轮换 key 的风暴下不能每个新 key 都在全局
         # 锁内做 O(表大小) 扫描
         self._last_sweep = 0.0
@@ -197,6 +207,15 @@ class RateLimiter:
         Returns:
             None 表示放行；超限时返回建议的 Retry-After 秒数（保留 1 位小数）。
         """
+        retry_after, _ = self.check_ticket(key)
+        return retry_after
+
+    def check_ticket(self, key: str) -> tuple[float | None, str | None]:
+        """记录一次请求，并返回（Retry-After, 事件票据）。
+
+        票据用于 :meth:`refund` 精确归还本次请求写入的事件；放行时为
+        非 None，被限流 / 容量拒绝时为 None（此时没有写入事件）。
+        """
         with self._lock:
             now = time.monotonic()
             events = self._events.get(key)
@@ -214,31 +233,49 @@ class RateLimiter:
                     self._warn_capacity(now)
                     # 容量拒绝不是配额耗尽：按最早到期键给出真实等待，
                     # 不再固定返回整个窗口（大窗口下等于永久封锁新客户端）
-                    return self._capacity_retry(now)
+                    return self._capacity_retry(now), None
                 events = deque()
                 self._events[key] = events
 
-            while events and now - events[0] >= self.window_sec:
+            while events and now - events[0][0] >= self.window_sec:
                 events.popleft()
 
             if len(events) >= self.limit:
-                return round(max(0.1, self.window_sec - (now - events[0])), 1)
+                return (
+                    round(
+                        max(0.1, self.window_sec - (now - events[0][0])), 1
+                    ),
+                    None,
+                )
 
-            events.append(now)
-            return None
+            ticket = uuid.uuid4().hex
+            events.append((now, ticket))
+            return None, ticket
 
-    def refund(self, key: str) -> None:
-        """归还最近一次 :meth:`check` 记录的额度（罕见竞态分支专用）。
+    def refund(self, key: str, ticket: str | None = None) -> None:
+        """归还一次 :meth:`check` 记录的额度（罕见竞态分支专用）。
 
         用于「已记账、但随后零 LLM 开销地拒绝」的路径（如锁内二次熔断
-        复核），避免重试者在服务恢复后仍被 429 锁在滑动窗口里。并发下
-        弹出的是该桶最近一个事件，语义为「归还一单位额度」。
+        复核），避免重试者在服务恢复后仍被 429 锁在滑动窗口里。
+
+        ``ticket`` 为 :meth:`check_ticket` 返回的事件票据：只删除该事件；
+        事件已过期 / 已被清理时空操作——迟到的退款不会误删同键其它请求
+        的活事件。省略 ``ticket`` 时保留旧语义（弹出最新事件），供没有
+        票据的兼容路径使用。
         """
         with self._lock:
             events = self._events.get(key)
             if not events:
                 return
-            events.pop()
+            if ticket is None:
+                events.pop()
+            else:
+                for index in range(len(events) - 1, -1, -1):
+                    if events[index][1] == ticket:
+                        del events[index]
+                        break
+                else:
+                    return
             if not events:
                 self._events.pop(key, None)
 
@@ -261,10 +298,12 @@ class RateLimiter:
                 if len(self._events) >= self.max_keys:
                     return self._capacity_retry(now)
                 return None
-            while events and now - events[0] >= self.window_sec:
+            while events and now - events[0][0] >= self.window_sec:
                 events.popleft()
             if len(events) >= self.limit:
-                return round(max(0.1, self.window_sec - (now - events[0])), 1)
+                return round(
+                    max(0.1, self.window_sec - (now - events[0][0])), 1
+                )
             return None
 
     def status(self, key: str) -> tuple[int, float]:
@@ -274,18 +313,18 @@ class RateLimiter:
             events = self._events.get(key)
             if events is None:
                 return self.limit, 0.0
-            while events and now - events[0] >= self.window_sec:
+            while events and now - events[0][0] >= self.window_sec:
                 events.popleft()
             if not events:
                 return self.limit, 0.0
-            reset = max(0.0, self.window_sec - (now - events[0]))
+            reset = max(0.0, self.window_sec - (now - events[0][0]))
             return max(0, self.limit - len(events)), reset
 
     def _sweep(self, now: float) -> None:
         """清理已过期 / 空 key；活跃桶一律保留（容量满时由调用方拒绝新 key）。"""
         for key in list(self._events):
             events = self._events[key]
-            while events and now - events[0] >= self.window_sec:
+            while events and now - events[0][0] >= self.window_sec:
                 events.popleft()
             if not events:
                 del self._events[key]
@@ -294,7 +333,7 @@ class RateLimiter:
         # 保守下界（提前重试最多再吃一次容量拒绝）
         self._next_expiry = min(
             (
-                events[0] + self.window_sec
+                events[0][0] + self.window_sec
                 for events in self._events.values()
                 if events
             ),
@@ -556,13 +595,30 @@ class RedisRateLimiter:
             return self._fallback.peek(key)
         return self._retry_after(result)
 
-    def refund(self, key: str) -> None:
-        """归还最近一次 :meth:`check` 记录的额度（罕见竞态分支专用）。
+    def refund(
+        self,
+        key: str,
+        ticket: tuple[str, str] | None = None,
+    ) -> None:
+        """归还一次 :meth:`check` 记录的额度（罕见竞态分支专用）。
 
-        Redis 后端删除该键分数最高（最新）的成员；同窗口内其它请求的
-        事件按「归还一单位额度」近似处理。Redis 不可用时退还进程内桶；
-        降级期间不尝试 Redis（退还进程内桶），也不清除降级标记。
+        ``ticket`` 为 :meth:`check_ticket` 返回的（后端, 成员）票据：只归还
+        本次 check 实际记账的那个后端——检查时写 Redis、退款时已降级不会
+        错退进程内桶，反之亦然；成员已过期时为空操作，不会误删同键其它
+        请求的活事件。省略 ``ticket`` 时保留旧语义（删除 Redis 最新成员，
+        不可用时退还进程内桶），供无票据的兼容路径使用。
         """
+        if ticket is not None:
+            backend, member = ticket
+            if backend == "memory":
+                self._fallback.refund(key, member)
+                return
+            # Redis 不可用（降级 / 冷却）时 _eval 直接返回 None：成员会
+            # 随窗口 TTL 自然过期，绝不能改退进程内桶——那不是它的账本
+            self._eval(
+                _REFUND_ONE_SCRIPT, key, member, authoritative=False
+            )
+            return
         result = self._eval(_REFUND_SCRIPT, key, authoritative=False)
         if result is None:
             self._fallback.refund(key)
@@ -598,12 +654,31 @@ class RedisRateLimiter:
 
     def check(self, key: str) -> float | None:
         """记录一次请求；放行返回 None，超限返回建议的 Retry-After 秒数。"""
+        retry_after, _ = self.check_ticket(key)
+        return retry_after
+
+    def check_ticket(
+        self, key: str
+    ) -> tuple[float | None, tuple[str, str] | None]:
+        """记录一次请求，并返回（Retry-After, 票据）。
+
+        票据为 ``("redis", 成员)`` 或 ``("memory", 事件票据)``：退款按票据
+        回到 check 实际记账的后端。放行时为非 None，被限流 / 容量拒绝时
+        为 None（没有写入事件）。
+        """
+        member = uuid.uuid4().hex
         result = self._eval(
-            _CHECK_SCRIPT, key, self.window_sec, self.limit, uuid.uuid4().hex
+            _CHECK_SCRIPT, key, self.window_sec, self.limit, member
         )
         if result is None:
-            return self._fallback.check(key)
-        return self._retry_after(result)
+            retry_after, token = self._fallback.check_ticket(key)
+            if token is not None:
+                return retry_after, ("memory", token)
+            return retry_after, None
+        retry_after = self._retry_after(result)
+        if retry_after is not None:
+            return retry_after, None
+        return None, ("redis", member)
 
     def status(self, key: str) -> tuple[int, float]:
         """返回 (剩余次数, 窗口重置剩余秒数)，不记录新请求。"""

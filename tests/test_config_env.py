@@ -911,6 +911,53 @@ def test_trusted_proxy_cidrs_validated_at_startup():
     print("✓ TRUSTED_PROXY_CIDRS 启动期校验")
 
 
+def test_trust_all_cidr_and_unix_socket_switch_warn():
+    """信任全部对端的 CIDR 与未搭配 TRUST_PROXY_HEADERS 的 UDS 开关都告警。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config;"
+        "print(config.RATE_LIMIT_CONFIG['trust_proxy_unix_socket'])"
+    )
+    result = _run_script_with_env(
+        {"TRUST_PROXY_HEADERS": "1", "TRUSTED_PROXY_CIDRS": "0.0.0.0/0"},
+        script,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "信任所有对端" in result.stderr, result.stderr
+    assert "0.0.0.0/0" in result.stderr
+
+    result = _run_script_with_env(
+        {
+            "TRUST_PROXY_HEADERS": "1",
+            "TRUSTED_PROXY_CIDRS": "::ffff:0:0/96",
+        },
+        script,
+    )
+    assert "信任所有对端" in result.stderr, result.stderr
+
+    result = _run_script_with_env(
+        {"TRUST_PROXY_HEADERS": "1", "TRUSTED_PROXY_CIDRS": "127.0.0.1/32"},
+        script,
+    )
+    assert "信任所有对端" not in result.stderr, result.stderr
+
+    result = _run_script_with_env(
+        {
+            "TRUST_PROXY_HEADERS": "0",
+            "TRUST_PROXY_UNIX_SOCKET": "1",
+            "TRUSTED_PROXY_CIDRS": "0.0.0.0/0",
+        },
+        script,
+    )
+    assert result.stdout.strip() == "True"
+    assert "TRUST_PROXY_UNIX_SOCKET=1 仅在" in result.stderr, result.stderr
+    assert "信任所有对端" not in result.stderr, (
+        "未开启 TRUST_PROXY_HEADERS 时 /0 不参与信任判断，不告警"
+    )
+    print("✓ 全信任 CIDR 与 UDS 开关启动期告警")
+
+
 def test_broken_config_local_syntax_error_does_not_echo_source():
     """config_local.py 语法错误 / NameError 的 traceback 不得回显密钥源码行。"""
     secret = "sk-regression-secret-1234567890"
@@ -1015,6 +1062,7 @@ if __name__ == "__main__":
     test_rag_numeric_config_out_of_range_warns()
     test_empty_numeric_env_treated_as_unset()
     test_trusted_proxy_cidrs_validated_at_startup()
+    test_trust_all_cidr_and_unix_socket_switch_warn()
     test_broken_config_local_syntax_error_does_not_echo_source()
     test_system_config_only_has_consumed_keys()
     print("\n全部通过")

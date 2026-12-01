@@ -580,6 +580,21 @@ def test_orphan_temp_scan_on_write_path_is_directory_throttled(
     print("✓ 写路径的残留清扫按目录节流")
 
 
+def test_orphan_scan_table_is_capped(tmp_path):
+    """轮换 user_id 时清扫节流表也必须淘汰到上限以内。"""
+    import context.long_term_memory as ltm
+
+    ltm._ORPHAN_SCAN_LAST.clear()
+    try:
+        # 全新条目不会过期：只淘汰过期项时上限形同虚设
+        for index in range(ltm._ORPHAN_SCAN_LAST_MAX + 20):
+            LongTermMemory(f"cap-user-{index}", str(tmp_path))
+        assert len(ltm._ORPHAN_SCAN_LAST) <= ltm._ORPHAN_SCAN_LAST_MAX
+    finally:
+        ltm._ORPHAN_SCAN_LAST.clear()
+    print("✓ 孤儿清扫节流表受上限约束")
+
+
 def test_orphan_scan_throttle_is_per_user(tmp_path):
     """节流键必须带账号：活跃账号不能饿死其它账号的残留清扫。"""
     import context.long_term_memory as ltm
@@ -911,6 +926,7 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_orphan_scan_retries_after_transient_oserror": "需要 tmp_path / monkeypatch 夹具",
     "test_orphan_temp_scan_on_write_path_is_directory_throttled": "需要 tmp_path / monkeypatch 夹具",
     "test_orphan_scan_throttle_is_per_user": "需要 tmp_path 夹具",
+    "test_orphan_scan_table_is_capped": "需要 tmp_path 夹具",
     "test_orphan_scan_noop_does_not_extend_window": "需要 tmp_path 夹具",
     "test_orphan_scan_claims_before_scanning": "需要 tmp_path / monkeypatch 夹具",
     "test_migration_backup_retried_on_write_after_load_lock_timeout": "需要 tmp_path / monkeypatch 夹具",

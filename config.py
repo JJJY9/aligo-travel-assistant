@@ -369,6 +369,9 @@ class RateLimitConfig(TypedDict):
     # 可信代理层数：XFF 取倒数第 N 跳（默认 1；CDN→nginx→应用这类多层部署
     # 设为实际代理层数，否则所有客户端共用 CDN 出口地址的限流桶）
     trust_proxy_hops: int
+    # uvicorn --uds 部署时 scope["client"] 为 None，对端无法用 CIDR 表达；
+    # 显式开启后才信任 Unix socket 对端写入的 XFF（socket 文件权限负责访问控制）
+    trust_proxy_unix_socket: bool
     # IPv6 身份聚合前缀长度（默认 /64；按接入网络可收紧到 /56、/48）
     ipv6_prefix_len: int
 
@@ -561,6 +564,10 @@ AGENT_EXEC_TIMEOUT_SEC = 300.0
 #                        回环 127.0.0.1/32,::1/128；容器 / 跨主机代理必须显式配置）
 #   TRUST_PROXY_HOPS     XFF 取倒数第几跳（默认 1 = 直接对端代理追加的真实客户端；
 #                        CDN→nginx→应用这类多层部署设为实际代理层数）
+#   TRUST_PROXY_UNIX_SOCKET
+#                        uvicorn --uds 部署时信任 Unix socket 对端写入的 XFF
+#                        （需同时开启 TRUST_PROXY_HEADERS；socket 文件权限须
+#                        限制为仅反向代理可连接）
 #   RATE_IPV6_PREFIX_LEN IPv6 客户端身份的聚合前缀（默认 64；按接入网络委派粒度
 #                        可改为 56 或 48，多实例部署必须同值）
 RATE_LIMIT_CONFIG: RateLimitConfig = {
@@ -578,6 +585,7 @@ RATE_LIMIT_CONFIG: RateLimitConfig = {
         "TRUSTED_PROXY_CIDRS", "127.0.0.1/32,::1/128"
     ),
     "trust_proxy_hops": _env_int("TRUST_PROXY_HOPS", 1),
+    "trust_proxy_unix_socket": _env_bool("TRUST_PROXY_UNIX_SOCKET", False),
     "ipv6_prefix_len": _env_int("RATE_IPV6_PREFIX_LEN", 64),
 }
 
@@ -693,14 +701,42 @@ for _cidr_item in str(RATE_LIMIT_CONFIG["trusted_proxy_cidrs"]).split(","):
     if not _cidr_item:
         continue
     try:
-        ipaddress.ip_network(_cidr_item, strict=False)
+        _cidr_network = ipaddress.ip_network(_cidr_item, strict=False)
     except ValueError:
         logger.warning("TRUSTED_PROXY_CIDRS 项 %r 非法，已忽略", _cidr_item)
     else:
         _trusted_cidr_valid += 1
+        if RATE_LIMIT_CONFIG["trust_proxy_headers"]:
+            # 前缀 0（0.0.0.0/0、::/0）等价信任全部对端；映射形式的
+            # ::ffff:0:0/96 规范化后同样是 0.0.0.0/0。SECURITY.md 只是
+            # 文字劝阻，这里补启动可见性
+            _trusts_all = _cidr_network.prefixlen == 0
+            if _cidr_network.version == 6 and _cidr_network.prefixlen == 96:
+                _trusts_all = _trusts_all or (
+                    getattr(
+                        _cidr_network.network_address, "ipv4_mapped", None
+                    )
+                    is not None
+                )
+            if _trusts_all:
+                logger.warning(
+                    "TRUSTED_PROXY_CIDRS 项 %r 信任所有对端：任何能直连服务"
+                    "的客户端都可伪造 X-Forwarded-For，绕过按 IP / 用户限流"
+                    "与同来源导入并发上限；仅当服务在网络层只能经代理访问"
+                    "时才可如此配置（不要写 0.0.0.0/0）",
+                    _cidr_item,
+                )
 if RATE_LIMIT_CONFIG["trust_proxy_headers"] and _trusted_cidr_valid == 0:
     logger.warning(
         "TRUST_PROXY_HEADERS 已开启但 TRUSTED_PROXY_CIDRS 没有有效网段："
         "X-Forwarded-For 将被整体忽略，所有客户端共用 TCP 对端（代理）"
         "地址的限流桶，少量请求即可让整批用户 429；请配置代理来源网段"
+    )
+if (
+    RATE_LIMIT_CONFIG["trust_proxy_unix_socket"]
+    and not RATE_LIMIT_CONFIG["trust_proxy_headers"]
+):
+    logger.warning(
+        "TRUST_PROXY_UNIX_SOCKET=1 仅在 TRUST_PROXY_HEADERS=1 时生效；"
+        "当前 X-Forwarded-For 仍不会被采信"
     )
