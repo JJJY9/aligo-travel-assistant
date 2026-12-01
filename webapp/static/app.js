@@ -444,6 +444,10 @@ let sessionsRequestId = 0;
 // 「加载更多」自身的单飞标志：连点时第二次请求会以同一 offset 重取一页，
 // 随后把前一次的结果按序号作废（列表只多一页，用户以为没点上）
 let sessionsMoreInFlight = false;
+// 会话列表渲染签名：内容与视图完全相同的刷新（失败重试 / 面板操作后的
+// 重复 loadSessions）不再整表重建——行数与已挂监听器随已加载条数增长，
+// 无变化时重建只是浪费一帧
+let lastHistoryRenderSignature = null;
 // 会话列表刷新单页上限（与服务端 /api/sessions 的 limit 上限一致）：
 // 刷新按已加载条数一次取回整窗，避免为展开过的列表逐页串行重扫全量历史
 const SESSION_REFRESH_LIMIT_MAX = 1000;
@@ -3238,7 +3242,9 @@ function renderHistoryItem(session) {
   if (session.archived) item.classList.add("archived");
 
   // 打开动作落在标题按钮上：容器不再是 role=button，避免按钮套按钮的
-  // nested-interactive；事件冒泡到行上的 click 处理器统一打开会话
+  // nested-interactive；行与操作按钮的 click 统一由 els.history 上的
+  // 委托处理器按 data-action 分派——此前每行动态注册 5 个监听器，
+  // 大列表（500-1000 行）每次整表重建都要重新注册数千个
   const name = session.title || "新对话";
   const title = document.createElement("button");
   title.type = "button";
@@ -3256,71 +3262,50 @@ function renderHistoryItem(session) {
   const actions = document.createElement("span");
   actions.className = "hi-actions";
 
-  const remove = document.createElement("button");
-  remove.type = "button";
-  remove.dataset.action = "remove";
-  remove.title = "删除会话";
-  remove.setAttribute("aria-label", `删除会话 ${name}`);
-  remove.innerHTML = icon("trash");
-  remove.addEventListener("click", (event) => {
-    event.stopPropagation();
-    deleteSession(session.session_id);
-  });
+  const makeAction = (action, label, iconName) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.action = action;
+    button.title = label;
+    button.setAttribute("aria-label", `${label} ${name}`);
+    button.innerHTML = icon(iconName);
+    return button;
+  };
 
+  const remove = makeAction("remove", "删除会话", "trash");
   if (session.archived) {
-    const restore = document.createElement("button");
-    restore.type = "button";
-    restore.dataset.action = "restore";
-    restore.title = "恢复会话";
-    restore.setAttribute("aria-label", `恢复会话 ${name}`);
-    restore.innerHTML = icon("refresh");
-    restore.addEventListener("click", (event) => {
-      event.stopPropagation();
-      toggleArchive(session);
-    });
+    const restore = makeAction("restore", "恢复会话", "refresh");
     actions.append(restore, remove);
   } else {
-    const pin = document.createElement("button");
-    pin.type = "button";
-    pin.dataset.action = "pin";
-    pin.title = session.pinned ? "取消置顶" : "置顶会话";
-    pin.setAttribute("aria-label", `${pin.title} ${name}`);
-    pin.innerHTML = icon("pin");
-    pin.addEventListener("click", (event) => {
-      event.stopPropagation();
-      togglePin(session);
-    });
-
-    const rename = document.createElement("button");
-    rename.type = "button";
-    rename.dataset.action = "rename";
-    rename.title = "重命名会话";
-    rename.setAttribute("aria-label", `重命名会话 ${name}`);
-    rename.innerHTML = icon("edit");
-    rename.addEventListener("click", (event) => {
-      event.stopPropagation();
-      startRenameSession(item, session);
-    });
-
-    const archive = document.createElement("button");
-    archive.type = "button";
-    archive.dataset.action = "archive";
-    archive.title = "归档会话";
-    archive.setAttribute("aria-label", `归档会话 ${name}`);
-    archive.innerHTML = icon("archive");
-    archive.addEventListener("click", (event) => {
-      event.stopPropagation();
-      toggleArchive(session);
-    });
-
+    const pin = makeAction(
+      "pin",
+      session.pinned ? "取消置顶" : "置顶会话",
+      "pin",
+    );
+    const rename = makeAction("rename", "重命名会话", "edit");
+    const archive = makeAction("archive", "归档会话", "archive");
     actions.append(pin, rename, archive, remove);
   }
   item.appendChild(actions);
-
-  item.addEventListener("click", () =>
-    openSession(session.session_id, { matchIndex: session.match_index }),
-  );
   return item;
+}
+
+function historyRenderSignature() {
+  return JSON.stringify({
+    q: state.searchQuery,
+    archived: state.showArchived,
+    total: state.sessionTotal,
+    matches: state.archivedMatches,
+    sessions: state.sessions.map((session) => [
+      session.session_id,
+      session.title || "",
+      session.updated_at || "",
+      session.pinned ? 1 : 0,
+      session.archived ? 1 : 0,
+      session.snippet || "",
+      session.match_index === undefined ? "" : session.match_index,
+    ]),
+  });
 }
 
 function renderHistory() {
@@ -3351,6 +3336,7 @@ function renderHistory() {
         value: renameInput.value,
       }
     : null;
+  lastHistoryRenderSignature = historyRenderSignature();
   els.history.innerHTML = "";
   // 侧栏分组用 h3，补一个视觉隐藏的 h2 作为上级标题（DOM 中侧栏先于
   // 主区 h1 出现，不能让分组标题悬空）
@@ -3392,6 +3378,9 @@ function renderHistory() {
     return;
   }
 
+  // 整段在 DocumentFragment 里构建后一次挂载：避免逐行 append 反复触发
+  // 布局，也把每行 5 个监听器的注册改为容器上单一委托
+  const fragment = document.createDocumentFragment();
   const addSection = (label, items) => {
     const section = document.createElement("div");
     section.className = "history-group";
@@ -3399,7 +3388,7 @@ function renderHistory() {
     heading.textContent = label;
     section.appendChild(heading);
     items.forEach((session) => section.appendChild(renderHistoryItem(session)));
-    els.history.appendChild(section);
+    fragment.appendChild(section);
   };
 
   if (state.showArchived) {
@@ -3430,8 +3419,9 @@ function renderHistory() {
     more.dataset.focusKey = "more-sessions";
     more.textContent = `加载更多会话（已显示 ${state.sessions.length} / 共 ${state.sessionTotal}）`;
     more.addEventListener("click", loadMoreSessions);
-    els.history.appendChild(more);
+    fragment.appendChild(more);
   }
+  els.history.appendChild(fragment);
   appendArchivedHint();
   restoreHistoryFocus(focusInfo);
   announceHistoryListSummary();
@@ -3918,7 +3908,11 @@ async function loadSessions(query = state.searchQuery, options = {}) {
   if (requestId !== sessionsRequestId) return;
   state.sessionsLoading = false;
   state.archivedMatches = 0;
-  renderHistory();
+  // 数据与视图签名一致（重复刷新 / 失败重试拿回同一列表）时跳过整表
+  // 重建：渲染本身正确，但大列表重建会 churn 数千个节点与监听器
+  if (lastHistoryRenderSignature !== historyRenderSignature()) {
+    renderHistory();
+  }
   return true;
 }
 
@@ -9340,6 +9334,42 @@ function bindEvents() {
     if (document.visibilityState === "visible") refreshHealth();
   });
   window.addEventListener("online", () => refreshHealth());
+
+  // 会话列表统一委托：行打开 + 置顶/重命名/归档/删除都按 data-action 分派。
+  // 每行不再单独注册监听器（大列表整表重建时注册数千个是纯开销）。
+  els.history.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== "function") return;
+    const item = target.closest(".history-item");
+    if (!item) return;
+    const session = state.sessions.find(
+      (entry) => entry.session_id === item.dataset.id,
+    );
+    if (!session) return;
+    const actionEl = target.closest("[data-action]");
+    if (!actionEl) {
+      openSession(session.session_id, { matchIndex: session.match_index });
+      return;
+    }
+    event.stopPropagation();
+    switch (actionEl.dataset.action) {
+      case "remove":
+        deleteSession(session.session_id);
+        break;
+      case "restore":
+      case "archive":
+        toggleArchive(session);
+        break;
+      case "pin":
+        togglePin(session);
+        break;
+      case "rename":
+        startRenameSession(item, session);
+        break;
+      default:
+        break;
+    }
+  });
 
   els.composer.addEventListener("submit", (event) => {
     event.preventDefault();

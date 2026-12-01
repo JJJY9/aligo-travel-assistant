@@ -18899,6 +18899,79 @@ def test_export_with_knowledge_failure_modes(monkeypatch):
     print("✓ 知识库导出失败映射与非 JSON 格式提前返回")
 
 
+def test_markdown_export_skips_full_history_sanitize(monkeypatch):
+    """format=md 只清洗摘要读取的小字段，不再深拷贝 / 重编码整份历史。"""
+    from context.storage import create_long_term_memory
+    from utils import exporter as exporter_module
+
+    user = _unique_user("web_export_md_fast")
+    try:
+        store = create_long_term_memory(user, str(MEMORY_DIR))
+        try:
+            store.add_chat_turn("你好\x00", "回答", "s1")
+            store.save_preference("home_location", "上海\x00")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        calls: list[int] = []
+        real = exporter_module.sanitize_backup_data
+
+        def counting(data):
+            calls.append(1)
+            return real(data)
+
+        monkeypatch.setattr(exporter_module, "sanitize_backup_data", counting)
+        client = _client()
+        markdown = client.get(
+            "/api/export", params={"user_id": user, "format": "md"}
+        )
+        assert markdown.status_code == 200, markdown.text
+        assert calls == [], "md 导出不应再整份清洗聊天历史"
+        assert "\x00" not in markdown.text, "产物仍须去掉 NUL"
+        markdown.text.encode("utf-8")
+        # JSON 备份路径的整份清洗保持不变
+        backup = client.get("/api/export", params={"user_id": user})
+        assert backup.status_code == 200, backup.text
+        assert calls == [1], "JSON 备份仍需整份清洗"
+    finally:
+        _cleanup(user)
+    print("✓ Markdown 导出跳过整份历史清洗")
+
+
+def test_session_detail_does_not_resanitize_whole_payload(monkeypatch):
+    """详情响应逐字段清洗后不再对整包 messages 递归重建（O(历史) 开销）。"""
+    from context.storage import create_long_term_memory
+    from utils import json_safe
+
+    user = _unique_user("web_session_detail_payload")
+    try:
+        store = create_long_term_memory(user, str(MEMORY_DIR))
+        try:
+            store.add_chat_turn("问题", "回答", "s1")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        payloads: list[int] = []
+        real = json_safe.sanitize_json
+
+        def spy(value, *args, **kwargs):
+            if isinstance(value, dict) and isinstance(
+                value.get("messages"), list
+            ):
+                payloads.append(len(value["messages"]))
+            return real(value, *args, **kwargs)
+
+        monkeypatch.setattr(json_safe, "sanitize_json", spy)
+        detail = _client().get("/api/sessions/s1", params={"user_id": user})
+        assert detail.status_code == 200, detail.text
+        assert payloads == [], "整包 messages 不应再次进入 sanitize_json"
+    finally:
+        _cleanup(user)
+    print("✓ 会话详情不重复清洗整包消息")
+
+
 def test_export_with_knowledge_round_trips(monkeypatch):
     """导出的 knowledge 段可直接被 /api/import 一体化恢复。"""
     from utils import knowledge_admin as admin_module
@@ -22157,6 +22230,89 @@ def test_sessions_list_hides_unaddressable_session_ids():
     finally:
         _cleanup(user_id)
     print("✓ 会话列表隐藏不可寻址 session_id")
+
+
+def test_sessions_search_results_are_cached(monkeypatch):
+    """同一查询词的翻页 / 刷新复用聚合结果，不再全量重扫历史逐条匹配。"""
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    user_id = _unique_user("web_test_search_cache")
+    try:
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            store.add_chat_turn("甲", "乙", "s1")
+            store.add_chat_turn("丙", "丁", "s2")
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        server_module._SESSIONS_BASE_CACHE.clear()
+        real = server_module._group_sessions
+        calls: list[str] = []
+
+        def counting(*args, **kwargs):
+            calls.append(args[2] if len(args) > 2 else kwargs.get("query"))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(server_module, "_group_sessions", counting)
+        client = _client()
+        first = client.get(f"/api/sessions?user_id={user_id}&q=甲").json()
+        assert calls == ["甲"]
+        second = client.get(
+            f"/api/sessions?user_id={user_id}&q=甲&offset=0&limit=50"
+        ).json()
+        assert calls == ["甲"], "同一 q 的第二次请求应命中缓存"
+        assert second == first
+        third = client.get(f"/api/sessions?user_id={user_id}&q=丙").json()
+        assert calls == ["甲", "丙"], "不同查询词各自成槽、互不污染"
+        assert [item["session_id"] for item in third["sessions"]] == ["s2"]
+        # 无查询词的基础槽位仍独立缓存
+        base = client.get(f"/api/sessions?user_id={user_id}").json()
+        assert calls == ["甲", "丙", ""]
+        assert base["total"] == 2
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+        _cleanup(user_id)
+    print("✓ /api/sessions 查询结果按 q 缓存")
+
+
+def test_sessions_search_cache_key_and_invalidation():
+    """查询槽位带 NUL 分隔的 q；显式失效按用户前缀清掉全部槽位。"""
+    from webapp import server as server_module
+
+    user_id = "u-search-cache-key"
+    data = _sessions_cache_test_data("s1", archived=False)
+    server_module._SESSIONS_BASE_CACHE.clear()
+    try:
+        hit, _ = server_module._sessions_base_for_user(
+            user_id, data, "exclude", query="甲"
+        )
+        again, _ = server_module._sessions_base_for_user(
+            user_id, data, "exclude", query="甲"
+        )
+        miss, _ = server_module._sessions_base_for_user(
+            user_id, data, "exclude", query="完全不存在"
+        )
+        base, _ = server_module._sessions_base_for_user(
+            user_id, data, "exclude"
+        )
+        assert again is hit, "同 q 应命中同一聚合对象"
+        assert miss == [], "未命中查询应有独立的空结果槽位"
+        assert base is not hit
+        assert (user_id, "exclude\x00甲") in server_module._SESSIONS_BASE_CACHE
+        assert (user_id, "exclude") in server_module._SESSIONS_BASE_CACHE
+        server_module._invalidate_sessions_base_cache(user_id)
+        assert not any(
+            key[0] == user_id for key in server_module._SESSIONS_BASE_CACHE
+        ), "失效必须清掉基础槽与全部查询槽"
+        # 命中片段计入条目体积估算（128MB 预算不被长片段低估）
+        assert server_module._sessions_base_entry_bytes(
+            [{"snippet": "字" * 1000}]
+        ) > 256 + 400
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    print("✓ 查询缓存键隔离与按用户失效")
 
 
 def test_session_cache_evicts_user_fair():

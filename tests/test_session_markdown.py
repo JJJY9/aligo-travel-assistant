@@ -721,6 +721,49 @@ def test_huge_line_count_degrades_to_whole_text_escape():
     print("✓ 超多行消息整体转义降级")
 
 
+def test_collection_export_parses_each_timestamp_once():
+    """合集导出排序与渲染共享时间戳记忆化：每条时间戳只解析一次。"""
+    import utils.session_markdown as module
+
+    real = module.chronological_key
+    calls = []
+
+    def counting(value):
+        calls.append(value)
+        return real(value)
+
+    messages = []
+    for index in range(5):
+        messages.append(
+            _msg(
+                "user",
+                f"问题 {index}",
+                f"s{index}",
+                f"2026-11-{index + 1:02d}T10:00:00",
+            )
+        )
+        messages.append(
+            _msg(
+                "assistant",
+                f"回答 {index}",
+                f"s{index}",
+                f"2026-11-{index + 1:02d}T10:01:00",
+            )
+        )
+    module._cached_chronological_key.cache_clear()
+    try:
+        module.chronological_key = counting
+        grouped = module.group_sessions(messages)
+        module.render_all_sessions_markdown("u1", messages, sessions=grouped)
+        assert len(calls) == len(set(calls)) == 10, (
+            "第二遍（渲染最近更新）必须命中记忆化，不再重复解析"
+        )
+    finally:
+        module.chronological_key = real
+        module._cached_chronological_key.cache_clear()
+    print("✓ 合集导出每条时间戳只解析一次")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -752,6 +795,7 @@ if __name__ == "__main__":
     test_fence_ambiguity_degrades_to_escaping()
     test_table_row_escapes_html_without_cross_cell_code_span()
     test_latest_timestamp_keeps_first_on_ties_and_invalid()
+    test_collection_export_parses_each_timestamp_once()
     test_render_all_sessions_matches_with_precomputed_grouping()
     test_title_strips_terminal_controls()
     test_message_body_escaped_in_export()

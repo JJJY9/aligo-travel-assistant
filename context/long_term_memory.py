@@ -408,7 +408,10 @@ def _locked_mutation(func):
         with self._hold_write_lock():
             try:
                 with self._cross_process_lock():
-                    self._cleanup_orphan_temp_files()
+                    # 写路径与构造 / 读路径共用按目录节流：Web 每个写请求
+                    # 都新建实例，缺少节流时每个请求会对整个 data/memory
+                    # 目录做一次 scandir（账号文件多时线性拉长写临界区）
+                    self._cleanup_orphan_temp_files_throttled()
                     # 加载时没能确认的损坏文件在这里补复核：否则空快照会把
                     # 磁盘上的损坏文件直接覆盖且不产生 .corrupt-* 备份
                     self._ensure_corrupt_backed_up()
@@ -608,16 +611,19 @@ class LongTermMemory:
             finally:
                 held.discard(key)
 
-    def _cleanup_orphan_temp_files(self) -> None:
+    def _cleanup_orphan_temp_files(self) -> bool:
         """清理崩溃 / 断电遗留的原子写临时文件（调用方已持有进程内写锁）。
 
         ``_save`` 在 mkstemp 与 replace 之间被强杀时，``.<user_id>.*.tmp``
         会留下完整的记忆快照；此前只有 delete_all 顺带清理，账号存续期间
         会永久累积。只删超过年龄阈值的条目（活跃写者的临时文件刚创建），
         每个实例至多扫一次；失败静默，不影响正常写入。
+
+        返回本次是否「已完成清理」（已扫过或扫描成功）：节流版据此只在
+        成功时记账，瞬时 OSError 后下一次写 / 读可立即重试。
         """
         if self._orphan_temps_checked:
-            return
+            return True
         self._orphan_temps_checked = True
         now = time.time()
         cutoff = now - _ORPHAN_TEMP_MIN_AGE_SEC
@@ -646,7 +652,8 @@ class LongTermMemory:
             # 瞬时扫描失败（目录被占用 / 句柄耗尽）：复位标志，下一次写 /
             # 读路径可重试；不清除会让本实例永久放弃清理
             self._orphan_temps_checked = False
-            return
+            return False
+        return True
 
     def _cleanup_orphan_temp_files_throttled(self) -> None:
         """只读 / 导出路径的崩溃残留清扫：同一目录每小时至多一次。
@@ -665,16 +672,20 @@ class LongTermMemory:
                 and 0.0 <= now - last < _ORPHAN_SCAN_INTERVAL_SEC
             ):
                 return
-            _ORPHAN_SCAN_LAST[directory] = now
+        # 扫描在锁外进行（可能涉及目录 IO）：失败时不记账，下一次写 / 读
+        # 可立即重试；成功（或本实例已扫过）才进入下一节流窗口
+        if not self._cleanup_orphan_temp_files():
+            return
+        with _ORPHAN_SCAN_LOCK:
+            _ORPHAN_SCAN_LAST[directory] = time.time()
             if len(_ORPHAN_SCAN_LAST) > _ORPHAN_SCAN_LAST_MAX:
-                cutoff = now - _ORPHAN_SCAN_INTERVAL_SEC
+                cutoff = time.time() - _ORPHAN_SCAN_INTERVAL_SEC
                 for key in [
                     item
                     for item, stamp in _ORPHAN_SCAN_LAST.items()
                     if stamp < cutoff
                 ]:
                     del _ORPHAN_SCAN_LAST[key]
-        self._cleanup_orphan_temp_files()
 
     def _load(self) -> dict[str, Any]:
         """从文件加载数据。
@@ -1341,7 +1352,7 @@ class LongTermMemory:
         with self._hold_write_lock():
             try:
                 with self._cross_process_lock():
-                    self._cleanup_orphan_temp_files()
+                    self._cleanup_orphan_temp_files_throttled()
                     self._ensure_corrupt_backed_up()
                     # 与 _locked_mutation 同口径：磁盘未变时跳过整份重载，
                     # 空批次 / 本实例刚写完的连续批量写不再白付一次解析；
@@ -1985,7 +1996,7 @@ class LongTermMemory:
         with self._hold_write_lock():
             try:
                 with self._cross_process_lock():
-                    self._cleanup_orphan_temp_files()
+                    self._cleanup_orphan_temp_files_throttled()
                     # 与 _locked_mutation 同口径的写前损坏复核：_corrupt_pending
                     # 状态下补隔离备份，恢复入口不再因重载失败无法自愈
                     self._ensure_corrupt_backed_up()
@@ -3012,10 +3023,15 @@ class LongTermMemory:
         self,
         trip_info: dict[str, Any],
         *,
+        existing: dict[str, Any] | None,
         default_new_purpose: str | None = None,
     ) -> tuple[str, bool]:
-        """在写锁内保存一条行程，返回 ``(trip_id, 是否新建)``（不落盘）。"""
-        existing = self._find_same_trip(trip_info)
+        """在写锁内保存一条行程，返回 ``(trip_id, 是否新建)``（不落盘）。
+
+        ``existing`` 由调用方在同一写锁内用 ``_find_same_trip`` 查好后传入：
+        调用方本就需要这次查找做上限预检，重复查找会对全量历史再归一扫描
+        一遍（5000 条上限时约占保存耗时三分之一）。
+        """
         if existing is not None:
             for key in ("purpose", "session_id"):
                 value = trip_info.get(key)
@@ -3086,14 +3102,17 @@ class LongTermMemory:
                 max_total = MAX_TOTAL_TRIPS
             except Exception:  # noqa: BLE001 - 依赖缺失时按无上限
                 max_total = None
-        if max_total is not None and self._find_same_trip(trip_info) is None:
+        existing = self._find_same_trip(trip_info)
+        if max_total is not None and existing is None:
             current = len(self.data.get("trip_history") or [])
             # 只拦「上限内、本次会推过上限」的新增：已越限的历史账号
             # （上限上线前的存量）不再被永久拒绝，与导入侧基线豁免一致
             if current == max_total:
                 raise ValueError(f"行程数量已达上限（{max_total}），请先删除旧行程")
         trip_id, created = self._apply_trip_locked(
-            trip_info, default_new_purpose=default_new_purpose
+            trip_info,
+            existing=existing,
+            default_new_purpose=default_new_purpose,
         )
         self._persist()
         if created_out is not None:

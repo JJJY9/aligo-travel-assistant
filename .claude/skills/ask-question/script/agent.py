@@ -815,6 +815,38 @@ class RAGKnowledgeAgent(AgentBase):
             return True, 20
         return enabled, max(1, min(200, candidates))
 
+    def _bm25_ttl_refresh_if_unchanged(
+        self,
+        key: tuple[str, str],
+        cached: tuple[float, BM25Index, int],
+        epoch: int,
+    ) -> BM25Index | None:
+        """TTL 到期的廉价变化检测：行数未变时刷新时间戳复用索引。
+
+        返回 None 表示需要按原逻辑重建（行数变化或统计失败）。单进程
+        Milvus Lite 部署下其它进程无法写同一知识库，本进程写入都会 bump
+        epoch；因此 TTL 到期时版本未变、行数也未变，重建只会得到同一份
+        文档集。统计失败（或统计不含新行）时退回重建，语义不退化。
+        """
+        try:
+            stats = self.milvus_client.get_collection_stats(self.collection_name)
+            row_count = int(stats.get("row_count", -1))
+        except Exception:  # noqa: BLE001 - 统计失败退回重建路径
+            return None
+        if row_count != len(cached[1]):
+            return None
+        with _BM25_CACHE_LOCK:
+            fresh = _BM25_CACHE.get(key)
+            if (
+                fresh is not None
+                and fresh[1] is cached[1]
+                and fresh[2] == epoch
+            ):
+                _BM25_CACHE[key] = (time.monotonic(), fresh[1], fresh[2])
+                logger.info("BM25 索引 TTL 到期但片段数未变，复用现有索引")
+                return fresh[1]
+        return None
+
     def _get_bm25_index(self) -> BM25Index | None:
         """构建 / 复用进程级 BM25 索引；失败时返回 None（检索退回向量）。"""
         try:
@@ -841,6 +873,10 @@ class RAGKnowledgeAgent(AgentBase):
             and (now - cached[0]) <= ttl
         ):
             return cached[1]
+        if cached is not None and cached[2] == epoch:
+            refreshed = self._bm25_ttl_refresh_if_unchanged(key, cached, epoch)
+            if refreshed is not None:
+                return refreshed
         # 退避标记记录当时的缓存版本：知识写入 / 修正后的新版本立即重试，
         # 一次瞬时构建失败不再让聊天链路在 TTL 内一直退回纯向量；
         # 超限等确定性失败使用更长的退避（见 _Bm25OverLimitError）
@@ -866,6 +902,12 @@ class RAGKnowledgeAgent(AgentBase):
                 and (now - cached[0]) <= ttl
             ):
                 return cached[1]
+            if cached is not None and cached[2] == epoch:
+                refreshed = self._bm25_ttl_refresh_if_unchanged(
+                    key, cached, epoch
+                )
+                if refreshed is not None:
+                    return refreshed
             if failed and failed[1] == epoch and (now - failed[0]) <= failed[2]:
                 return None
             # 全量扫描必须与整组替换 / 导入的写锁互斥：query_iterator 没有

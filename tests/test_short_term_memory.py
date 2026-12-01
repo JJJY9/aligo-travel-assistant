@@ -1654,6 +1654,112 @@ def test_clear_short_term_session_failure_queues_clear(monkeypatch):
     print("✓ 会话删除失败时登记整键删除")
 
 
+class _PipelineRedis:
+    """解禁墓碑用的假客户端：pipeline 内命令记录并延迟执行。
+
+    只实现 SREM / LREM 最小命令集；普通直达调用与 pipeline 内命令分别
+    记账，回归断言「N+1 次往返」已合并为一次。
+    """
+
+    def __init__(self):
+        self.tomb: dict[str, set[str]] = {}
+        self.queues: dict[str, list[str]] = {}
+        self.direct_commands: list[tuple] = []
+        self.pipeline_commands: list[tuple] = []
+        self.transactions: list[bool] = []
+        self.executes = 0
+
+    def pipeline(self, transaction=True):
+        self.transactions.append(bool(transaction))
+        return _PipelineRecorder(self)
+
+    def srem(self, key, *members):
+        if not getattr(self, "_in_pipeline", False):
+            self.direct_commands.append(("srem", key))
+        bucket = self.tomb.get(key)
+        if bucket is None:
+            return 0
+        removed = 0
+        for member in members:
+            if member in bucket:
+                bucket.remove(member)
+                removed += 1
+        if not bucket:
+            self.tomb.pop(key, None)
+        return removed
+
+    def lrem(self, key, count, value):
+        if not getattr(self, "_in_pipeline", False):
+            self.direct_commands.append(("lrem", key))
+        queue = self.queues.get(key) or []
+        kept = [item for item in queue if item != value]
+        removed = len(queue) - len(kept)
+        if kept:
+            self.queues[key] = kept
+        else:
+            self.queues.pop(key, None)
+        return removed
+
+
+class _PipelineRecorder:
+    def __init__(self, client):
+        self._client = client
+        self._commands: list[tuple] = []
+
+    def srem(self, key, *members):
+        self._commands.append(("srem", key, members))
+
+    def lrem(self, key, count, value):
+        self._commands.append(("lrem", key, value))
+
+    def execute(self):
+        self._client.executes += 1
+        self._client.pipeline_commands.extend(self._commands)
+        results = []
+        self._client._in_pipeline = True
+        try:
+            for command in self._commands:
+                if command[0] == "srem":
+                    results.append(self._client.srem(command[1], *command[2]))
+                else:
+                    results.append(self._client.lrem(command[1], 0, command[2]))
+        finally:
+            self._client._in_pipeline = False
+        return results
+
+
+def test_discard_short_term_tombstones_batches_lrem_into_one_pipeline(monkeypatch):
+    """备份恢复解禁墓碑：SREM + 全部 LREM 合并为一次 pipeline 往返。"""
+    from context import storage
+    from context.storage import session_key, tomb_key, tomb_queue_key
+
+    client = _PipelineRedis()
+    monkeypatch.setitem(storage.STORAGE_CONFIG, "redis_url", "redis://fake")
+    monkeypatch.setattr(storage, "_get_redis_client", lambda url: client)
+    key = session_key("s-tomb", "u-tomb")
+    ids = [f"fingerprint-{index}" for index in range(50)]
+    client.tomb[tomb_key(key)] = set(ids)
+    client.queues[tomb_queue_key(key)] = list(reversed(ids))
+
+    storage.discard_short_term_tombstones("s-tomb", "u-tomb", ids)
+
+    assert client.direct_commands == [], "不应再有逐条直达 Redis 的命令"
+    assert client.transactions == [False], "pipeline 不能开启事务（尽力而为）"
+    assert client.executes == 1, "SREM + N 个 LREM 必须合并为一次往返"
+    assert [name for name, *_ in client.pipeline_commands] == [
+        "srem"
+    ] + ["lrem"] * len(ids)
+    assert tomb_key(key) not in client.tomb
+    assert tomb_queue_key(key) not in client.queues
+
+    # 空指纹不产生任何往返（未配置 Redis 的既有空操作语义不变）
+    client.executes = 0
+    client.pipeline_commands.clear()
+    storage.discard_short_term_tombstones("s-tomb", "u-tomb", [])
+    assert client.executes == 0 and client.pipeline_commands == []
+    print("✓ 解禁墓碑的 SREM + LREM 合并为一次 pipeline")
+
+
 class _NoReloadRedis(_FlakyRedis):
     """截断脚本生效，但随后刷新影子缓存的 lrange 失败（连接两次调用间中断）。"""
 

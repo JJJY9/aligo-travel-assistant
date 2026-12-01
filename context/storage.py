@@ -786,10 +786,16 @@ def discard_short_term_tombstones(
     if client is None:
         return
     try:
-        client.srem(tomb_key(key), *ids)
+        # 集合与队列项一次 pipeline 发完：备份恢复按会话传入恢复的**全部**
+        # 消息指纹（单账号上限 20 万条），逐条 LREM 会把导入 worker 串行
+        # 阻塞在 N+1 次往返上（45k 指纹回环实测约 8 秒）。transaction=False
+        # 保持「尽力而为」语义：异常仍整体落入下方 except 并登记健康降级
+        pipe = client.pipeline(transaction=False)
+        pipe.srem(tomb_key(key), *ids)
         # 队列与集合一一对应：解禁墓碑时同步移除队列项
         for cid in ids:
-            client.lrem(tomb_queue_key(key), 0, cid)
+            pipe.lrem(tomb_queue_key(key), 0, cid)
+        pipe.execute()
     except Exception as exc:  # noqa: BLE001 - 解禁失败不影响已完成的恢复
         logger.warning("解除短期记忆墓碑失败（%s）: %s", session_id, exc)
         # 这是一次真实 Redis 操作失败：健康接口的可用性标志必须跟着变
