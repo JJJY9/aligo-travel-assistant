@@ -548,6 +548,66 @@ def test_add_messages_prunes_seen_queue():
     print("✓ seen 指纹集合按窗口修剪")
 
 
+def test_tomb_queue_bounded_and_pruned(monkeypatch):
+    """墓碑集合同样按写入顺序队列修剪：长活会话内只增不减的指纹被淘汰，
+    且集合 / 队列一一对应、最新墓碑仍能挡重放。"""
+    from context import short_term_memory as stm
+    from context.short_term_memory import RedisShortTermMemory, tomb_queue_key
+
+    monkeypatch.setattr(stm, "_TOMB_QUEUE_MIN", 8)
+    client = fakeredis.FakeRedis(decode_responses=True)
+    memory = RedisShortTermMemory(
+        client, "s1", max_turns=1, ttl_sec=3600, user_id="u1"
+    )
+    tomb = tomb_key(memory.key)
+    tombq = tomb_queue_key(memory.key)
+    cap = max(8, memory.max_turns * 2 * 128)
+    for index in range(cap + 40):
+        memory._write_tombstones([f"h{index}"], [])
+    assert client.scard(tomb) == cap, "墓碑集合必须有硬上限"
+    assert client.llen(tombq) == cap, "队列与集合一一对应"
+    assert not client.sismember(tomb, "h0"), "最旧的墓碑按写入顺序淘汰"
+    assert client.sismember(tomb, f"h{cap + 39}"), "最新墓碑仍保留"
+    # 队列 TTL 与墓碑一致（不是仅在集合上设置）
+    assert client.ttl(tombq) > 0
+    print("✓ 墓碑集合按队列修剪且有界")
+
+
+def test_tomb_queue_adopts_legacy_members():
+    """升级前的墓碑集合没有配套队列：首次写入时一次性接管现有成员。"""
+    from context.short_term_memory import RedisShortTermMemory, tomb_queue_key
+
+    client = fakeredis.FakeRedis(decode_responses=True)
+    memory = RedisShortTermMemory(
+        client, "s1", max_turns=5, ttl_sec=3600, user_id="u1"
+    )
+    tomb = tomb_key(memory.key)
+    tombq = tomb_queue_key(memory.key)
+    client.sadd(tomb, "legacy-a", "legacy-b")
+    client.expire(tomb, 600)
+    memory._write_tombstones(["new-hash"], [])
+    members = set(client.lrange(tombq, 0, -1))
+    assert {"legacy-a", "legacy-b", "new-hash"} <= members
+    assert client.llen(tombq) == client.scard(tomb)
+    print("✓ 墓碑队列接管升级前集合成员")
+
+
+def test_tomb_queue_deleted_on_clear():
+    """会话清空同时删除墓碑队列，避免复用会话 ID 时残留旧队列项。"""
+    from context.short_term_memory import RedisShortTermMemory, tomb_queue_key
+
+    client = fakeredis.FakeRedis(decode_responses=True)
+    memory = RedisShortTermMemory(
+        client, "s1", max_turns=5, ttl_sec=3600, user_id="u1"
+    )
+    memory._write_tombstones(["h1"], [])
+    assert client.exists(tomb_queue_key(memory.key))
+    memory.clear()
+    assert not client.exists(tomb_key(memory.key))
+    assert not client.exists(tomb_queue_key(memory.key))
+    print("✓ 清空会话同时删除墓碑队列")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -568,4 +628,13 @@ if __name__ == "__main__":
     test_truncate_cutoff_skips_identified_turn()
     test_add_messages_keeps_tombstone_ttl_floor()
     test_add_messages_prunes_seen_queue()
+    test_tomb_queue_adopts_legacy_members()
+    test_tomb_queue_deleted_on_clear()
+    import pytest as _pytest
+
+    mp = _pytest.MonkeyPatch()
+    try:
+        test_tomb_queue_bounded_and_pruned(mp)
+    finally:
+        mp.undo()
     print("\n全部通过")

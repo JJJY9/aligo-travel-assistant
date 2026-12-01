@@ -32,6 +32,7 @@ from context.short_term_memory import (
     seen_queue_key,
     session_key,
     tomb_key,
+    tomb_queue_key,
 )
 from utils.access_log import _safe_log_text
 from utils.errors import MemoryPersistenceError
@@ -717,6 +718,7 @@ def clear_short_term_session(session_id: str, user_id: str = "") -> None:
             *[seen_key(key) for key in keys],
             *[seen_queue_key(key) for key in keys],
             *[tomb_key(key) for key in keys],
+            *[tomb_queue_key(key) for key in keys],
         )
     except Exception as exc:  # noqa: BLE001 - 清理失败不影响主流程
         logger.warning("清理 Redis 会话失败（%s）: %s", session_id, exc)
@@ -750,6 +752,9 @@ def discard_short_term_tombstones(
         return
     try:
         client.srem(tomb_key(key), *ids)
+        # 队列与集合一一对应：解禁墓碑时同步移除队列项
+        for cid in ids:
+            client.lrem(tomb_queue_key(key), 0, cid)
     except Exception as exc:  # noqa: BLE001 - 解禁失败不影响已完成的恢复
         logger.warning("解除短期记忆墓碑失败（%s）: %s", session_id, exc)
         # 这是一次真实 Redis 操作失败：健康接口的可用性标志必须跟着变

@@ -156,6 +156,85 @@ def test_postgres_trip_dedupe_empty_end_date():
         memory.close()
 
 
+def test_postgres_trip_route_identity_edge_variants():
+    """PG 路线身份投影与 Python 归一完全同口径：BOM / 行政后缀前空白
+    等变体都应命中同一行程（更新而非重复插入），5000 上限也按去重后计数。"""
+    try:
+        memory = PostgresLongTermMemory(
+            f"trips-route-{uuid.uuid4().hex[:8]}", TEST_POSTGRES_DSN
+        )
+    except Exception as exc:  # noqa: BLE001 - 测试环境无 PG 时跳过
+        pytest.skip(f"PostgreSQL 不可用: {exc}")
+    try:
+        first = memory.save_trip_history(
+            {
+                "origin": "北京",
+                "destination": "杭州 市",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-02",
+                "purpose": "初版",
+            },
+            max_total=1,
+        )
+        for destination in (
+            "杭州",
+            "杭州市",
+            "杭州 市",
+            "﻿杭州",
+            "杭州\t市",
+            "杭州　市",
+        ):
+            again = memory.save_trip_history(
+                {
+                    "origin": "北京",
+                    "destination": destination,
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-02",
+                    "purpose": destination,
+                },
+                max_total=1,
+            )
+            assert again == first, (
+                f"路线变体 {destination!r} 应命中同一行程而不是新建 / 撞上限"
+            )
+        trips = memory.get_trip_history(limit=None)
+        assert len(trips) == 1, trips
+        assert trips[0]["destination"] == "杭州 市", "命中更新不应改写原始路线"
+
+        # 真正的新路线在上限 1 时仍被拒绝
+        with pytest.raises(ValueError, match="行程数量已达上限"):
+            memory.save_trip_history(
+                {
+                    "origin": "北京",
+                    "destination": "上海",
+                    "start_date": "2026-12-03",
+                },
+                max_total=1,
+            )
+
+        # update_trip 的重复检查使用同一候选查询：路线变体同样判冲突
+        other = memory.save_trip_history(
+            {
+                "origin": "北京",
+                "destination": "南京",
+                "start_date": "2026-12-05",
+            }
+        )
+        with pytest.raises(ValueError, match="已存在相同行程"):
+            memory.update_trip(
+                other,
+                {
+                    "destination": "杭州市",
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-02",
+                },
+            )
+        print("✓ PostgreSQL 路线身份变体（BOM / 后缀空白）同口径去重")
+    finally:
+        memory.delete_all()
+        memory.close()
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -175,6 +254,7 @@ if __name__ == "__main__":
         finally:
             mp.undo()
         test_postgres_trip_dedupe_empty_end_date()
+        test_postgres_trip_route_identity_edge_variants()
     except BaseException as exc:  # noqa: BLE001 - Skipped 不是 Exception
         from _pytest.outcomes import Skipped
 

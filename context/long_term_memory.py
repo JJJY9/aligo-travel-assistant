@@ -331,6 +331,33 @@ def _preference_cap() -> int | None:
         return None
 
 
+def _drop_shadow_preference_rows(
+    preferences: list[dict[str, Any]], pref_type: str
+) -> bool:
+    """回收与规范键仅差首尾空白的影子行；返回是否有改动。
+
+    只在与本次新建写入同一次落盘内调用：上限判定曾把影子行当作「将被
+    调用方清理的替换」，但调用方清理是 best-effort（异常/取消即跳过），
+    失败后账号停在 cap+1，``len == cap`` 守卫从此永不命中。写入同批回收
+    让名额在锁内确定性释放，调用方随后的删除变为 no-op。
+    """
+    def is_shadow(pref: object) -> bool:
+        if not isinstance(pref, dict):
+            return False
+        value = pref.get("type")
+        return (
+            isinstance(value, str)
+            and value != pref_type
+            and value.strip() == pref_type
+        )
+
+    kept = [pref for pref in preferences if not is_shadow(pref)]
+    if len(kept) == len(preferences):
+        return False
+    preferences[:] = kept
+    return True
+
+
 def _locked_mutation(func):
     """写操作装饰器：加锁（进程内 RLock + 跨进程文件锁）后重载再修改。
 
@@ -1903,14 +1930,14 @@ class LongTermMemory:
             # 只拦「导入前未越限、本次新增会推过上限」：已越限的历史
             # 账号（上限上线前的存量）不再被永久拒绝，与导入侧按轴基线
             # 豁免一致
-            if (
-                cap is not None
-                and len(preferences) == cap
-                and not shadow_exists
-            ):
-                raise ValueError(
-                    f"偏好条目已达上限（{cap}），请先删除不用的偏好"
-                )
+            if cap is not None and len(preferences) == cap:
+                if not shadow_exists:
+                    raise ValueError(
+                        f"偏好条目已达上限（{cap}），请先删除不用的偏好"
+                    )
+                # 名额回收与 append 同一次落盘：调用方删除失败/回合中断
+                # 不会再留下 cap+1 的永久越限状态
+                _drop_shadow_preference_rows(preferences, pref_type)
             preferences.append({"type": pref_type, "value": merged})
         self._persist()
         # 偏好值可能是用户隐私内容（证件 / 航班等）：日志只记类型与数量
@@ -1981,14 +2008,14 @@ class LongTermMemory:
             # 只拦「导入前未越限、本次新增会推过上限」：已越限的历史
             # 账号（上限上线前的存量）不再被永久拒绝，与导入侧按轴基线
             # 豁免一致
-            if (
-                cap is not None
-                and len(preferences) == cap
-                and not shadow_exists
-            ):
-                raise ValueError(
-                    f"偏好条目已达上限（{cap}），请先删除不用的偏好"
-                )
+            if cap is not None and len(preferences) == cap:
+                if not shadow_exists:
+                    raise ValueError(
+                        f"偏好条目已达上限（{cap}），请先删除不用的偏好"
+                    )
+                # 与 append_preference 同口径：影子行在本次写锁内一并
+                # 回收，调用方随后的删除变为 no-op
+                _drop_shadow_preference_rows(preferences, pref_type)
             preferences.append({"type": pref_type, "value": value})
 
         self._persist()
@@ -2791,17 +2818,22 @@ class LongTermMemory:
         applied = 0
         pinned_sessions = self.data.setdefault("pinned_sessions", [])
         existing = self._session_id_set()
+        # 一次性构建归一键集合：逐条 any(_session_ref_matches…) 是 O(k²)，
+        # 大备份（20 万消息会话上限）恢复会把全局导入 worker 拖上小时级
+        seen_refs = {
+            str(item).strip() for item in pinned_sessions if item is not None
+        }
         for session_id in session_ids:
             if not session_id or session_id not in existing:
                 continue
-            has_ref = any(
-                _session_ref_matches(item, session_id)
-                for item in pinned_sessions
-            )
+            key = str(session_id).strip()
+            has_ref = key in seen_refs
             if pinned and not has_ref:
                 pinned_sessions.append(session_id)
+                seen_refs.add(key)
             elif not pinned and has_ref:
                 _drop_session_refs(pinned_sessions, session_id)
+                seen_refs.discard(key)
             applied += 1
             if applied_out is not None:
                 applied_out.add(session_id)
@@ -2824,17 +2856,21 @@ class LongTermMemory:
         applied = 0
         archived_sessions = self.data.setdefault("archived_sessions", [])
         existing = self._session_id_set()
+        # 与 set_sessions_pinned 同一 O(k) 口径（逐条扫描会拖成小时级）
+        seen_refs = {
+            str(item).strip() for item in archived_sessions if item is not None
+        }
         for session_id in session_ids:
             if not session_id or session_id not in existing:
                 continue
-            has_ref = any(
-                _session_ref_matches(item, session_id)
-                for item in archived_sessions
-            )
+            key = str(session_id).strip()
+            has_ref = key in seen_refs
             if archived and not has_ref:
                 archived_sessions.append(session_id)
+                seen_refs.add(key)
             elif not archived and has_ref:
                 _drop_session_refs(archived_sessions, session_id)
+                seen_refs.discard(key)
             applied += 1
             if applied_out is not None:
                 applied_out.add(session_id)

@@ -179,6 +179,17 @@ def tomb_key(key: str) -> str:
     return f"{key}:tomb"
 
 
+def tomb_queue_key(key: str) -> str:
+    """``:tomb`` 集合的写入顺序队列（与集合一一对应的指纹列表）。
+
+    与 ``seenq`` 同一动机：墓碑每次写入都刷新 TTL，长活会话内只增不减
+    （每删除一轮留下 1-2 个 32 字节指纹），Redis 无 maxmemory 时持续
+    膨胀、allkeys-lru 时会挤占其它会话键。队列按写入顺序保留最近
+    ``max(4096, window*256)`` 个指纹，淘汰时同步 SREM 集合成员。
+    """
+    return f"{key}:tombq"
+
+
 def _iso_order_key(value: Any) -> str:
     """ISO 时间戳的字典序比较键（与 Lua ``timestamp_key`` 同一口径）。
 
@@ -501,8 +512,9 @@ return 1
 # 因此同一脚本内按删除明细原文 LREM 消息列表（与 _REMOVE_MESSAGES_LUA 的
 # 「完整载荷 LREM 0」同语义，时间戳微秒级唯一，只会删掉这一条被删消息的
 # 副本），关闭「先复活、后补墓碑」的窗口。
-# KEYS: 墓碑，seen，seenq，(可选)消息列表键
-# ARGV: TTL，指纹条数 N，随后 N 个指纹，再随后为删除明细原文（LREM 用）
+# KEYS: 墓碑，seen，seenq，(可选)消息列表键，(可选)tombq
+# ARGV: TTL，指纹条数 N，tombq 上限，随后 N 个指纹，再随后为删除明细原文
+# （LREM 用）
 _RECORD_TOMBSTONES_LUA = """
 local tomb = KEYS[1]
 local seen = KEYS[2]
@@ -510,18 +522,52 @@ local seenq = nil
 if #KEYS >= 3 then seenq = KEYS[3] end
 local messages = nil
 if #KEYS >= 4 then messages = KEYS[4] end
+local tombq = nil
+if #KEYS >= 5 then tombq = KEYS[5] end
 local ttl = tonumber(ARGV[1])
 local id_count = tonumber(ARGV[2]) or 0
-local last_id = 2 + id_count
-for i = 3, last_id do
-  redis.call('SADD', tomb, ARGV[i])
+local cap = tonumber(ARGV[3]) or 0
+local first_id = 4
+local last_id = 3 + id_count
+-- 升级前的墓碑集合没有配套队列：一次性按现有成员接管（沿用剩余 TTL），
+-- 此后每次写入都能按队列修剪。必须在 SADD 循环之前执行，否则队列已被
+-- 新指纹填上，「队列为空」的迁移条件永远不成立。
+if tombq and redis.call('LLEN', tombq) == 0
+   and redis.call('SCARD', tomb) > 0 then
+  for _, hash in ipairs(redis.call('SMEMBERS', tomb)) do
+    redis.call('RPUSH', tombq, hash)
+  end
+  local tomb_ttl = redis.call('TTL', tomb)
+  if tomb_ttl and tomb_ttl > 0 then
+    redis.call('EXPIRE', tombq, tomb_ttl)
+  end
+end
+for i = first_id, last_id do
+  -- SADD 返回 1 才入队：队列与集合一一对应，淘汰队列项时不会误删后来
+  -- 重新加入的同指纹成员
+  if redis.call('SADD', tomb, ARGV[i]) == 1 and tombq then
+    redis.call('RPUSH', tombq, ARGV[i])
+  end
 end
 redis.call('EXPIRE', tomb, ttl)
-for i = 3, last_id do
+for i = first_id, last_id do
   redis.call('SREM', seen, ARGV[i])
   -- 队列与集合一一对应：SREM 的同时把队列项一并移除，否则淘汰旧队列项时
   -- 会把同指纹后来重新加入的集合成员误删
   if seenq then redis.call('LREM', seenq, 0, ARGV[i]) end
+end
+if tombq then
+  if cap > 0 then
+    local tomb_excess = redis.call('LLEN', tombq) - cap
+    if tomb_excess > 0 then
+      local tomb_evicted = redis.call('LRANGE', tombq, 0, tomb_excess - 1)
+      redis.call('LTRIM', tombq, tomb_excess, -1)
+      for _, hash in ipairs(tomb_evicted) do
+        redis.call('SREM', tomb, hash)
+      end
+    end
+  end
+  redis.call('EXPIRE', tombq, ttl)
 end
 -- 删除与墓碑之间的间隙里被重放写回的同一条消息：与墓碑写入原子清掉
 if messages then
@@ -543,6 +589,8 @@ local seen = KEYS[2]
 local tomb = KEYS[3]
 local seenq = nil
 if #KEYS >= 4 then seenq = KEYS[4] end
+local tombq = nil
+if #KEYS >= 5 then tombq = KEYS[5] end
 local cut = ARGV[1]
 local n = redis.call('LLEN', key)
 if cut == '' then
@@ -550,6 +598,7 @@ if cut == '' then
   if seen then redis.call('DEL', seen) end
   if seenq then redis.call('DEL', seenq) end
   if tomb then redis.call('DEL', tomb) end
+  if tombq then redis.call('DEL', tombq) end
   return n
 end
 -- 时间戳归一（与 _TRUNCATE_LAST_TURN_LUA 同一口径）：空格分隔 / 超长
@@ -590,6 +639,7 @@ if seen and redis.call('LLEN', key) == 0 then
   redis.call('DEL', seen)
   if seenq then redis.call('DEL', seenq) end
   if tomb then redis.call('DEL', tomb) end
+  if tombq then redis.call('DEL', tombq) end
 end
 return #stale
 """
@@ -791,6 +841,10 @@ _PENDING_JOURNALS_MAX = 2048
 # 的新增是否属于已删除会话（纪元未参与重放检查），重放可能把已删除对话
 # 写回 Redis——长时间故障后宁可有界丢弃
 _PENDING_MAX_AGE_SEC = DEFAULT_TOMBSTONE_TTL_SEC
+# 墓碑队列的最小保留条数：1 小时故障重放窗口内需要淘汰墓碑的情况应极罕见
+# （每次删除 1-2 个指纹），太小会让有效墓碑被过早淘汰、已删问答被迟到
+# 重放 / 回填补回；上限仍随窗口扩大，保证最坏情况占用有界。
+_TOMB_QUEUE_MIN = 4096
 
 
 def _evict_journal_locked() -> tuple[str, int, str] | None:
@@ -1592,11 +1646,12 @@ class RedisShortTermMemory:
             cutoff = payload if isinstance(payload, str) else ""
             self.client.eval(
                 _CLEAR_BEFORE_LUA,
-                4,
+                5,
                 self.key,
                 seen_key(self.key),
                 tomb_key(self.key),
                 seen_queue_key(self.key),
+                tomb_queue_key(self.key),
                 cutoff,
             )
             ops.pop(0)
@@ -1807,15 +1862,21 @@ class RedisShortTermMemory:
     def _write_tombstones(self, ids: list[str], raws: list[str]) -> None:
         """把指纹写入 ``:tomb`` 墓碑，并按原文清掉间隙里被写回的副本。"""
         ttl = max(self.ttl_sec, int(DEFAULT_TOMBSTONE_TTL_SEC))
+        # 墓碑队列上限取大：1 小时故障重放窗口内需要淘汰的情况应极罕见
+        # （每次删除 1-2 个指纹），太小的上限会让有效墓碑被过早淘汰、
+        # 已删问答被迟到重放 / 回填补回
+        tomb_cap = max(_TOMB_QUEUE_MIN, self.max_turns * 2 * 128)
         self.client.eval(
             _RECORD_TOMBSTONES_LUA,
-            4,
+            5,
             tomb_key(self.key),
             seen_key(self.key),
             seen_queue_key(self.key),
             self.key,
+            tomb_queue_key(self.key),
             str(ttl),
             str(len(ids)),
+            str(tomb_cap),
             *ids,
             *raws,
         )
@@ -1946,6 +2007,7 @@ class RedisShortTermMemory:
                 seen_key(self.key),
                 seen_queue_key(self.key),
                 tomb_key(self.key),
+                tomb_queue_key(self.key),
             ),
             lambda: None,
             on_failure,
