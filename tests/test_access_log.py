@@ -122,6 +122,48 @@ def test_json_formatter_merges_access_fields():
     print("✓ JSON formatter 输出合法 JSON（访问字段在顶层）")
 
 
+def test_request_id_filter_injects_context():
+    """请求 ID 经 ContextVar + Filter 注入日志记录；无上下文时占位 "-"。"""
+    import io
+    import logging
+
+    from utils.access_log import (
+        JsonLogFormatter,
+        RequestIdLogFilter,
+        current_request_id,
+        reset_request_id,
+        set_request_id,
+    )
+
+    record = logging.LogRecord("t", logging.INFO, __file__, 1, "hello", (), None)
+    RequestIdLogFilter().filter(record)
+    assert record.request_id == "-"
+    assert json.loads(JsonLogFormatter().format(record))["request_id"] == "-"
+
+    token = set_request_id("rid-1")
+    assert current_request_id() == "rid-1"
+    RequestIdLogFilter().filter(record)
+    assert record.request_id == "rid-1"
+    assert json.loads(JsonLogFormatter().format(record))["request_id"] == "rid-1"
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(request_id)s %(message)s"))
+    handler.addFilter(RequestIdLogFilter())
+    logger = logging.getLogger("test.requestid")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        logger.info("with-id")
+    finally:
+        logger.removeHandler(handler)
+    assert "rid-1 with-id" in stream.getvalue(), stream.getvalue()
+
+    reset_request_id(token)
+    assert current_request_id() == ""
+    print("✓ 请求 ID 注入日志记录（无上下文占位 -）")
+
+
 def test_format_controls_stripped():
     """双向 / 零宽格式符不能进入访问日志（bidi 查看器可被视觉篡改）。"""
     rlo = chr(0x202E)  # RIGHT-TO-LEFT OVERRIDE
@@ -159,6 +201,7 @@ if __name__ == "__main__":
         test_json_format()
         test_env_switch(mp)
         test_json_formatter_merges_access_fields()
+        test_request_id_filter_injects_context()
         test_format_controls_stripped()
     finally:
         mp.undo()

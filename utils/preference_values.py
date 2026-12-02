@@ -2,7 +2,10 @@
 import json
 import math
 import re
+import unicodedata
 from typing import Any
+
+from utils.invisible_text import strip_invisible_format
 
 # 单个偏好值序列化后的字符上限：与 Web PUT /api/preferences 的
 # _PREFERENCE_VALUE_MAX_JSON、CLI 偏好编辑、备份恢复同一口径。超过后
@@ -58,6 +61,31 @@ def is_blank_pref_item(value: Any) -> bool:
     return _is_blank_item(value)
 
 
+def _preference_text_key(text: str) -> str:
+    """偏好去重比较键：NFKC + 去不可见格式符 + 首尾空白 + casefold。
+
+    只用于判断「是否同一条」，落库仍保留首次出现的原文：全角 / 半角、
+    兼容字符、尾随空白与零宽格式符不应产生重复条目（README「避免重复」
+    承诺），但与搜索 / 城市匹配的等价口径保持一致。
+    """
+    return (
+        unicodedata.normalize("NFKC", strip_invisible_format(text))
+        .strip()
+        .casefold()
+    )
+
+
+def preference_items_equal(left: Any, right: Any) -> bool:
+    """两条偏好值是否等价：字符串按 Unicode 等价比较，其余类型精确比较。
+
+    非字符串（对象 / 数值 / 列表项）保持精确相等，避免把结构不同的值误
+    合并；数值沿用 Python ``==`` 口径（``0 == False``），与旧去重一致。
+    """
+    if isinstance(left, str) and isinstance(right, str):
+        return _preference_text_key(left) == _preference_text_key(right)
+    return left == right
+
+
 def canonical_preference_value(value: Any) -> Any:
     """偏好「expect 比对」口径：与 visible_preferences 的列表投影一致。
 
@@ -96,6 +124,8 @@ def merge_preference_value(current: Any, value: Any) -> list[Any]:
     而不是把整个列表塞进列表，避免存储出现嵌套列表并让后续的
     ``", ".join`` 报 TypeError。``0`` / ``False`` 是合法偏好（预算为 0、
     不要靠窗），不能用真值判断丢弃；``None`` / 空白项逐项过滤，不落库。
+    字符串去重按 :func:`preference_items_equal` 的 Unicode 等价口径
+    （NFKC / 零宽格式符 / 首尾空白 / 大小写），落库保留首次出现的原文。
     """
     merged: list[Any] = (
         list(current)
@@ -108,7 +138,7 @@ def merge_preference_value(current: Any, value: Any) -> list[Any]:
     for item in incoming:
         if _is_blank_item(item):
             continue
-        if item not in merged:
+        if not any(preference_items_equal(item, existing) for existing in merged):
             merged.append(item)
     # 兜底只在「新值本身有意义」时启用：value 为空列表时按未设置返回 []，
     # 否则会把 [] 塞进列表得到 [[]]（正是本函数要避免的嵌套列表）

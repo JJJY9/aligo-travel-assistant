@@ -6172,9 +6172,10 @@ def test_merged_baseline_matches_real_web_export_shape(monkeypatch):
         include_session_id=False,
     )
     assert "session_id" not in baseline, baseline.keys()
-    # 与真实 Web 导出（user_id + exported_at + snapshot，无 session_id）
-    # 同形状同字节
+    # 与真实 Web 导出（version + user_id + exported_at + snapshot，无
+    # session_id）同形状同字节
     web_export = {
+        "version": 1,
         "user_id": "u1",
         "exported_at": baseline["exported_at"],
         **existing,
@@ -6200,6 +6201,67 @@ def test_merged_baseline_matches_real_web_export_shape(monkeypatch):
     problem = module.merged_backup_limit_problem(_Store(), incoming)
     assert problem and "MB" in problem, problem
     print("✓ 基线形状与真实 Web 导出一致（临近上限不误判超限）")
+
+
+def test_merged_estimate_counts_export_wrapper_version(monkeypatch):
+    """重建的导出形状必须计入真实备份恒有的顶层 version（16 字节）。
+
+    漏掉它时 (50 MiB, 50 MiB+16] 的恢复会穿过体积闸门，随后 CLI
+    user-export 按真实字节永久 413——正是该闸门要避免的导出/导入非对称。
+    """
+    from utils import user_import as module
+
+    existing = {
+        "chat_history": [
+            {"role": "user", "content": "m" * 200, "session_id": "s1"}
+        ],
+        "trip_history": [],
+        "preferences": {"home_location": "北京"},
+        "session_titles": {},
+        "pinned_sessions": [],
+        "archived_sessions": [],
+        "statistics": {},
+    }
+
+    class _Store:
+        user_id = "u1"
+        snapshot_based = True
+
+        def export_snapshot(self):
+            return dict(existing)
+
+    payloads: list[dict] = []
+    real_backup_limit_problem = module.backup_limit_problem
+
+    def spy(backup, **kwargs):
+        payloads.append(backup)
+        return real_backup_limit_problem(backup, **kwargs)
+
+    monkeypatch.setattr(module, "backup_limit_problem", spy)
+    monkeypatch.setattr(module, "_existing_knowledge_rows", lambda: [])
+    module.merged_backup_limit_problem(_Store(), {})
+    # 调用序：完整基线 / 主（with_knowledge）payload / 默认导出基线 /
+    # 默认导出 payload——每一份重建形状都必须带真实 wrapper 的 version
+    assert payloads, "merged 复核应实际计算体积"
+    assert all(payload.get("version") == 1 for payload in payloads), payloads
+    # 默认导出 payload（无 knowledge 键）即 CLI 默认导出形状：把上限压到
+    # 少 1 字节时必须判定超限；旧实现少算 16 字节会放行（fail-open）
+    default_payload_size = module._backup_payload_size(payloads[-1])
+    monkeypatch.setattr(module, "MAX_BACKUP_BYTES", default_payload_size - 1)
+    problem = module.merged_backup_limit_problem(_Store(), {})
+    assert problem and "MB" in problem, problem
+
+    # CLI 导入的独立预检（sections_limit_problem）同样按含 version 的形状
+    captured: list[dict] = []
+
+    def capture(backup, **kwargs):
+        captured.append(backup)
+        return real_backup_limit_problem(backup, **kwargs)
+
+    monkeypatch.setattr(module, "backup_limit_problem", capture)
+    module.sections_limit_problem({}, conservative=True, crlf=False, user_id="u1")
+    assert captured and all(payload.get("version") == 1 for payload in captured)
+    print("✓ 导入体积复核计入导出 wrapper 的 version 字段")
 
 
 def test_recovery_incomplete_reported_with_knowledge_error(monkeypatch):

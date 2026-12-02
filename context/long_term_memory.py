@@ -42,6 +42,7 @@ from utils.preference_values import (
     JSON_SAFE_INT_MAX,
     canonical_preference_value,
     merge_preference_value,
+    preference_items_equal,
     preference_value_problem,
     has_preference_value,
     is_manageable_pref_type,
@@ -2412,7 +2413,10 @@ class LongTermMemory:
                 # 追加品牌；合并后同样受单值上限约束——PG 后端经
                 # save_preference 会拒绝超限值，JSON 落库会让该偏好在
                 # 面板 / CLI 永远无法编辑（两后端口径必须一致）
-                if brand not in merged:
+                if not any(
+                    preference_items_equal(brand, existing_item)
+                    for existing_item in merged
+                ):
                     merged.append(brand)
                     problem = preference_value_problem(merged)
                     if problem:
@@ -2457,7 +2461,10 @@ class LongTermMemory:
                 )
                 # 追加航空公司；合并后同样受单值上限约束（与
                 # add_hotel_brand / save_preference / PG 后端同口径）
-                if airline not in merged:
+                if not any(
+                    preference_items_equal(airline, existing_item)
+                    for existing_item in merged
+                ):
                     merged.append(airline)
                     problem = preference_value_problem(merged)
                     if problem:

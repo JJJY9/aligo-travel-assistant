@@ -35,6 +35,7 @@ from utils.preference_values import (
     has_preference_value,
     is_manageable_pref_type,
     merge_preference_value,
+    preference_items_equal,
     preference_value_problem,
 )
 from utils.timestamps import (
@@ -1490,7 +1491,9 @@ class PostgresLongTermMemory:
                 if isinstance(current, list)
                 else ([current] if current else [])
             )
-            if item not in values:
+            if not any(
+                preference_items_equal(item, existing) for existing in values
+            ):
                 values.append(item)
             if not values:
                 # 空白项不落库（空值 = 未设置）：与 append_preference 同口径
