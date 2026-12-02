@@ -7397,3 +7397,68 @@ def test_parse_rejects_padded_session_ids_instead_of_renaming():
     assert {m["session_id"] for m in sections["messages"]} == {"s3"}
     assert any("会话 ID 非法" in e for e in errors), errors
     print("✓ 首尾空白会话 ID 报非法，不再 strip 改名")
+
+
+def test_export_check_warns_unrecoverable_legacy_rows():
+    """导出成功但恢复必被跳过的旧行要显式告警，不能静默写出丢数据的备份。"""
+    from utils import user_import as module
+
+    backup = {
+        "user_id": "u1",
+        "exported_at": "2026-12-02T10:00:00",
+        "preferences": {
+            "airlines": 9007199254740993,
+            "hotel_brands": ["汉庭"],
+        },
+        "trip_history": [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": None,
+                "end_date": None,
+            },
+            {
+                "origin": "北京",
+                "destination": "杭州",
+                "start_date": "2026-12-05",
+                "end_date": "2026-12-07",
+            },
+        ],
+        "chat_history": [],
+    }
+    warnings: dict[str, object] = {}
+    assert module.export_backup_limit_problem(backup, warning_out=warnings) is None
+    assert warnings.get("trips_skipped_count") == 1
+    assert "1 条行程" in str(warnings.get("trips_skipped") or "")
+    assert warnings.get("preferences_skipped_count") == 1
+    assert "1 个偏好值" in str(warnings.get("preferences_skipped") or "")
+    print("✓ 导出自检提示恢复时必被跳过的旧行")
+
+
+def test_parse_user_export_warns_unknown_top_level_sections():
+    """跨版本备份的未知顶层段要提示而不是静默忽略。"""
+    from utils import user_import as module
+
+    warnings: list[str] = []
+    data = {
+        "version": 2,
+        "preferences": {"hotel_brands": ["汉庭"]},
+        "reminders": [{"id": 1, "text": "吃药"}],
+    }
+    module.parse_user_export_data(data, warnings_out=warnings)
+    assert any("reminders" in warning for warning in warnings), warnings
+    assert any("不识别的段" in warning for warning in warnings), warnings
+
+    clean_warnings: list[str] = []
+    module.parse_user_export_data(
+        {
+            "version": 1,
+            "user_id": "u1",
+            "exported_at": "2026-12-02T10:00:00",
+            "preferences": {"hotel_brands": ["汉庭"]},
+            "statistics": {},
+        },
+        warnings_out=clean_warnings,
+    )
+    assert clean_warnings == [], clean_warnings
+    print("✓ 恢复端对未知顶层段给出跨版本提示")

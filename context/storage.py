@@ -453,7 +453,9 @@ def create_short_term_memory(
     return ShortTermMemory(max_turns=max_turns)
 
 
-def _clear_json_quarantine_marker(user_id: str, storage_path: str) -> None:
+def _clear_json_quarantine_marker(
+    user_id: str, storage_path: str | Path | None
+) -> None:
     """PostgreSQL 成功接管后清理 JSON 回退载体的隔离标记。
 
     标记是「JSON 回退文件刚被隔离」的跨实例证据；权威数据在 PostgreSQL
@@ -461,9 +463,14 @@ def _clear_json_quarantine_marker(user_id: str, storage_path: str) -> None:
     提示的恢复动作无从执行）。``.corrupt-*`` 备份保留，供人工恢复。
     """
     try:
-        storage = Path(storage_path)
-        if not storage.is_absolute():
-            storage = Path(__file__).resolve().parent.parent / storage
+        if storage_path is None:
+            from utils.paths import default_data_root
+
+            storage = default_data_root() / "memory"
+        else:
+            storage = Path(storage_path)
+            if not storage.is_absolute():
+                storage = Path(__file__).resolve().parent.parent / storage
         marker = storage / f"{user_id}.json.quarantine"
         # Windows 并发读取共享冲突：短暂重试（与存储层清标记同口径）
         deadline = time.monotonic() + 1.5
@@ -482,7 +489,7 @@ def _clear_json_quarantine_marker(user_id: str, storage_path: str) -> None:
 
 def create_long_term_memory(
     user_id: str,
-    storage_path: str = "data/memory",
+    storage_path: str | Path | None = None,
     strict: bool = False,
     allow_quarantined: bool = False,
 ) -> LongTermStore:

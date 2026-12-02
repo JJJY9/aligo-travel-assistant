@@ -129,6 +129,44 @@ def cleanup_stale_temp_files(
 
 # 本模块 mkstemp 生成的完整临时文件名形状：``.tmp-<16位哈希>.<随机>.tmp``
 _TEMP_NAME_RE = re.compile(r"\.tmp-[0-9a-f]{16}\.[A-Za-z0-9_]{6,}\.tmp\Z")
+# 旧版本（逐目标名前缀）的完整临时名形状：``.<目标名>.<8位随机>.tmp``。
+# 随机段必须精确 8 位（mkstemp 的 [a-z0-9_] 字符集），避免误删用户自建
+# 的 ``.notes.json.backup.tmp`` 这类 dotfile。
+_LEGACY_EXPORT_TEMP_RE = re.compile(
+    r"\..+\.(?:json|md|ics|csv|html)\.[a-z0-9_]{8}\.tmp\Z"
+)
+
+
+def cleanup_legacy_export_temp_files(
+    directory: str | os.PathLike[str],
+    older_than_sec: float = _STALE_TEMP_AGE_SEC,
+) -> int:
+    """清扫旧版原子写（逐目标名前缀）在一次性导出目录中的崩溃残留，返回删除条数。
+
+    升级前的 ``write_*_atomic`` 用 ``.<目标名>.`` 作临时前缀；导出目标名
+    由时间戳 / uuid 生成、每次不同，同名前缀清理永远命中不到上次硬崩溃
+    （SIGKILL / 断电）留下的含完整用户备份的临时文件。只匹配导出实际使用
+    的扩展名与旧版完整形状，同样只删超过年龄阈值的条目；失败静默。
+    """
+    now = time.time()
+    cutoff = now - max(0.0, older_than_sec)
+    removed = 0
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not _LEGACY_EXPORT_TEMP_RE.fullmatch(entry.name):
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+            if mtime >= cutoff and mtime - now <= FUTURE_MTIME_TOLERANCE_SEC:
+                continue
+            os.remove(entry.path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def cleanup_orphan_temp_files(

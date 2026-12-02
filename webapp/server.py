@@ -10962,6 +10962,7 @@ def create_app(model: Any = None) -> FastAPI:
                 data = {**data, "preferences": visible_preferences}
 
         backup: dict[str, Any] = {
+            "version": 1,
             "user_id": user_id,
             "exported_at": datetime.now().isoformat(),
             **data,
@@ -11074,6 +11075,13 @@ def create_app(model: Any = None) -> FastAPI:
             # 文件仍可导出（用户数据可恢复），但部分知识行恢复时会被跳过；
             # 面板 / 脚本可据响应头提示（正文是备份文件，不能混入额外字段）
             headers["X-Knowledge-Skipped"] = str(skipped)
+        trips_skipped = warnings.get("trips_skipped_count")
+        if trips_skipped:
+            # 旧版本落库的无出发日期等行程：能导出但恢复时会被逐条跳过
+            headers["X-Trips-Skipped"] = str(trips_skipped)
+        preferences_skipped = warnings.get("preferences_skipped_count")
+        if preferences_skipped:
+            headers["X-Preferences-Skipped"] = str(preferences_skipped)
         if knowledge_omitted:
             # 备份整体不含知识段：恢复仍成功，但知识库需要单独 kb-export。
             # 头值携带原因：over-limit（清理知识库）与 planning-failed

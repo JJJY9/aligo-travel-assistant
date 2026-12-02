@@ -10119,3 +10119,277 @@ def test_describe_recovers_cached_json_after_probe_success(monkeypatch):
         _restore_local()
         storage.reset_failure_cache()
     print("✓ describe_backends 从 json 缓存恢复为 postgres")
+
+
+def test_json_save_surrogate_escape_falls_back_to_ascii():
+    """合法 JSON 里的孤立代理项不能让该账号所有写入永久 503。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = (
+            '{"user_id":"u","chat_history":[],"trip_history":[],'
+            '"preferences":[{"type":"hotel_brands","value":["bad\\ud800brand"]}],'
+            '"session_titles":{},"pinned_sessions":[],"archived_sessions":[],'
+            '"statistics":{}}'
+        )
+        Path(tmp, "u.json").write_text(raw, encoding="utf-8")
+        store = LongTermMemory("u", storage_path=tmp)
+        assert store.get_preference("hotel_brands") == ["bad\ud800brand"]
+        # 写入不再抛 UnicodeEncodeError：回退 ensure_ascii=True 落盘
+        store.save_preference("airlines", ["东航"])
+        reloaded = LongTermMemory("u", storage_path=tmp)
+        assert reloaded.get_preference("airlines") == ["东航"]
+        assert reloaded.get_preference("hotel_brands") == ["bad\ud800brand"]
+    print("✓ JSON 后端含孤立代理项时写入回退转义序列")
+
+
+def test_deep_legacy_preference_value_does_not_quarantine_store():
+    """深嵌套旧偏好值按 sanitize_json 口径截断，整份存档不被隔离。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        # 深度取 200：高于 MAX_JSON_DEPTH（50）、低于各支持版本 json.loads
+        # 的递归上限（3.10 的 C 解码器在 ~1000 层抛 RecursionError，那属于
+        # 解析层限制、不在本修复范围）；构造期栈深随运行形态变化，1000 层
+        # 的预检在 pytest 内不可靠，故取与栈深无关的安全值
+        deep = "[" * 200 + "]" * 200
+        raw = (
+            '{"user_id":"u","chat_history":[{"role":"user","content":"hello",'
+            '"session_id":"s1","timestamp":"2026-12-01T10:00:00"}],'
+            '"trip_history":[],"preferences":[{"type":"route_shape",'
+            f'"value":{deep}}}],'
+            '"session_titles":{},"pinned_sessions":[],"archived_sessions":[],'
+            '"statistics":{}}'
+        )
+        Path(tmp, "u.json").write_text(raw, encoding="utf-8")
+        store = LongTermMemory("u", storage_path=tmp)
+        # 未被隔离：会话仍可读，账号不是空快照
+        assert len(store.get_chat_history()) == 1
+        assert not list(Path(tmp).glob("u.json.corrupt-*"))
+        assert not Path(tmp, "u.json.quarantine").exists()
+        # 超深子树按 sanitize_json 口径截断（≤ MAX_JSON_DEPTH），保留外层
+        value = store.get_preference("route_shape")
+        depth = 0
+        while isinstance(value, list) and value:
+            depth += 1
+            value = value[0]
+        assert 0 < depth <= 50, depth
+        assert Path(tmp, "u.json.migrate-backup").exists()
+    print("✓ 深嵌套旧偏好值不再隔离整份存档")
+
+
+def test_json_legacy_preference_wrapper_explicit_top_level_wins():
+    """JSON 加载与 PG / 导入同口径：显式顶层优先，保留类型不泄漏。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = json.dumps(
+            {
+                "user_id": "u",
+                "preferences": [
+                    {"type": "home_location", "value": "上海"},
+                    {
+                        "type": "preferences",
+                        "value": [{"type": "home_location", "value": "北京"}],
+                    },
+                ],
+            }
+        )
+        Path(tmp, "u.json").write_text(raw, encoding="utf-8")
+        store = LongTermMemory("u", storage_path=tmp)
+        assert store.get_preference("home_location") == "上海"
+        store.save_preference("airlines", ["东航"])
+        reloaded = LongTermMemory("u", storage_path=tmp)
+        assert reloaded.get_preference("home_location") == "上海"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = json.dumps(
+            {
+                "user_id": "u",
+                "preferences": [
+                    {
+                        "type": "preferences",
+                        "value": [
+                            {"type": "preferences", "value": {"x": 1}},
+                            {"type": "hotel_brands", "value": ["汉庭"]},
+                        ],
+                    },
+                ],
+            }
+        )
+        Path(tmp, "u.json").write_text(raw, encoding="utf-8")
+        store = LongTermMemory("u", storage_path=tmp)
+        # 嵌套的保留类型不能被提升为顶层（面板 / 导入端都无法管理它）
+        assert "preferences" not in store.get_preference()
+        assert store.get_preference("hotel_brands") == ["汉庭"]
+    print("✓ JSON 旧嵌套偏好展开与 PG / 导入端口径一致")
+
+
+def test_long_term_memory_default_storage_uses_data_root():
+    """默认 storage_path 跟随运行形态的数据根（wheel 不再写安装前缀）。"""
+    from utils.paths import default_data_root
+
+    store = LongTermMemory("u-default-storage-probe")
+    assert Path(store.storage_path) == (default_data_root() / "memory")
+    print("✓ 长期记忆默认存储路径跟随数据根")
+
+
+def test_pg_trip_number_ignores_oversized_legacy_ids():
+    """PG 行程水位与 JSON / 导入端同口径：超 18 位编号不参与水位。"""
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store.dsn = "postgresql://trip-number-overflow"
+    store._fetchall = lambda sql, params=None: [
+        ("trip_" + "9" * 19,),
+        ("trip_9223372036854775807",),
+        ("trip_12",),
+    ]
+    store._fetchone = lambda sql, params=None, replay_safe=True: (10**19,)
+    executed: list[tuple] = []
+    store._execute = lambda sql, params=None, **kwargs: executed.append((sql, params))
+    pg_module._TRIP_UID_COLUMN_READY.discard(store.dsn)
+    number = store._next_trip_number()
+    assert number == 13, "只按 18 位以内的合法编号推进水位"
+    assert executed and executed[-1][1] == ("u1", 13)
+    assert executed[-1][1][1] < 2**63
+    print("✓ PG 超长存量 trip_id 不再毒化 BIGINT 计数器")
+
+
+def test_pg_trip_uid_column_probe_skips_ddl_when_columns_exist():
+    """列已存在时先用只读探测确认，不再执行取 ACCESS EXCLUSIVE 的 ALTER。"""
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store.dsn = "postgresql://trip-uid-probe"
+    store._fetchall = lambda sql, params=None: [
+        ("session_id",),
+        ("uid_token",),
+    ]
+    executed: list[str] = []
+    store._execute = lambda sql, params=None, **kwargs: executed.append(sql)
+    pg_module._SCHEMA_READY.discard(store.dsn)
+    pg_module._TRIP_UID_COLUMN_READY.discard(store.dsn)
+    try:
+        store._ensure_trip_uid_column()
+        assert executed == []
+        assert store.dsn in pg_module._TRIP_UID_COLUMN_READY
+    finally:
+        pg_module._TRIP_UID_COLUMN_READY.discard(store.dsn)
+    print("✓ PG 行程表列探测命中时不发 DDL")
+
+
+def test_pg_trip_uid_column_lock_timeout_defers():
+    """懒迁移等锁超时不再把每个行程请求打成 503。"""
+    import psycopg
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store.dsn = "postgresql://trip-uid-lock-timeout"
+    store._fetchall = lambda sql, params=None: []
+    attempts = {"n": 0}
+
+    def fake_execute(sql, params=None, **kwargs):
+        attempts["n"] += 1
+        try:
+            raise psycopg.errors.LockNotAvailable("lock timeout")
+        except psycopg.errors.LockNotAvailable as cause:
+            raise MemoryPersistenceError("PostgreSQL 操作失败") from cause
+
+    store._execute = fake_execute
+    pg_module._SCHEMA_READY.discard(store.dsn)
+    pg_module._TRIP_UID_COLUMN_READY.discard(store.dsn)
+    pg_module._SCHEMA_SKIP_UNTIL.pop(store.dsn, None)
+    try:
+        store._ensure_trip_uid_column()  # 不抛异常
+        assert attempts["n"] == 1
+        assert store.dsn not in pg_module._TRIP_UID_COLUMN_READY
+    finally:
+        pg_module._SCHEMA_READY.discard(store.dsn)
+        pg_module._TRIP_UID_COLUMN_READY.discard(store.dsn)
+        pg_module._SCHEMA_SKIP_UNTIL.pop(store.dsn, None)
+    print("✓ PG 行程列懒迁移等锁超时按未完成返回")
+
+
+def test_pg_schema_lock_wait_is_bounded(monkeypatch):
+    """重连 / 漂移路径等进程内 schema 锁有上限，不再无界阻塞。"""
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store.dsn = "postgresql://schema-lock-bounded"
+    called: list[int] = []
+    store._create_schema = lambda: called.append(1) or True
+    monkeypatch.setattr(pg_module, "_SCHEMA_LOCK_WAIT_SEC", 0.05)
+    pg_module._SCHEMA_READY.discard(store.dsn)
+    pg_module._SCHEMA_SKIP_UNTIL.pop(store.dsn, None)
+    assert pg_module._SCHEMA_LOCK.acquire(timeout=0.5)
+    started = time.monotonic()
+    try:
+        store._ensure_schema()
+    finally:
+        pg_module._SCHEMA_LOCK.release()
+        pg_module._SCHEMA_READY.discard(store.dsn)
+        pg_module._SCHEMA_SKIP_UNTIL.pop(store.dsn, None)
+    assert time.monotonic() - started < 2.0
+    assert called == [], "等锁超时不能执行 DDL"
+    print("✓ PG 进程内 schema 锁等待有界")
+
+
+def test_pg_drift_skips_ddl_inside_explicit_transaction():
+    """显式事务已中止时不在死事务里重跑 DDL，交给重连自愈。"""
+    import psycopg
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store.dsn = "postgresql://drift-explicit-tx"
+    store._retry_errors = (psycopg.OperationalError,)
+    store._non_retry_db_errors = ()
+    store._schema_drift_errors = (psycopg.errors.UndefinedTable,)
+    store._connection_in_explicit_transaction = lambda: True
+    ensure_calls: list[int] = []
+    store._ensure_schema = lambda: ensure_calls.append(1)
+    try:
+        def operation():
+            raise psycopg.errors.UndefinedTable("relation does not exist")
+
+        with pytest.raises(MemoryPersistenceError):
+            store._run_with_retry(operation)
+        assert ensure_calls == [], "中止的事务里不能执行 DDL"
+    finally:
+        pg_module._SCHEMA_READY.discard(store.dsn)
+    print("✓ PG 显式事务内漂移自愈不发 DDL")
+
+
+def test_pg_invalidate_clears_legacy_pref_marks_for_dsn():
+    """表结构 / 数据被外部替换后，旧版包裹行迁移标记按 DSN 清理。"""
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u1"
+    store.dsn = "postgresql://legacy-pref-marks"
+    pg_module._LEGACY_PREF_WRAPPER_READY.add((store.dsn, "u1"))
+    pg_module._LEGACY_PREF_WRAPPER_READY.add((store.dsn, "u2"))
+    other = "postgresql://other-dsn"
+    pg_module._LEGACY_PREF_WRAPPER_READY.add((other, "u1"))
+    pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL[(store.dsn, "u3")] = (
+        time.monotonic() + 60
+    )
+    try:
+        store._invalidate_schema_state()
+        assert (store.dsn, "u1") not in pg_module._LEGACY_PREF_WRAPPER_READY
+        assert (store.dsn, "u2") not in pg_module._LEGACY_PREF_WRAPPER_READY
+        assert (other, "u1") in pg_module._LEGACY_PREF_WRAPPER_READY
+        assert (store.dsn, "u3") not in pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL
+    finally:
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard((store.dsn, "u1"))
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard((store.dsn, "u2"))
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard((other, "u1"))
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop((store.dsn, "u3"), None)
+    print("✓ PG 表结构失效按 DSN 清理包裹行迁移标记")

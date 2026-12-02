@@ -41,6 +41,7 @@ from utils.console import (
     strip_terminal_controls,
 )
 from utils.atomic_write import (
+    cleanup_legacy_export_temp_files,
     cleanup_orphan_temp_files,
     write_bytes_atomic,
     write_text_atomic,
@@ -4482,6 +4483,7 @@ def run_user_export_standalone(
                 )
                 return 1
             data: dict[str, Any] = {
+                "version": 1,
                 "user_id": user_id,
                 "session_id": "",
                 "exported_at": datetime.now().isoformat(),
@@ -4585,9 +4587,14 @@ def run_user_export_standalone(
             "请先清理部分旧会话 / 行程后重试）"
         )
         return 1
-    warning = str(warnings.get("knowledge_skipped") or "")
-    if warning:
-        print(f"警告：{warning}", file=sys.stderr)
+    for warning_key in (
+        "knowledge_skipped",
+        "trips_skipped",
+        "preferences_skipped",
+    ):
+        warning = str(warnings.get(warning_key) or "")
+        if warning:
+            print(f"警告：{warning}", file=sys.stderr)
     if knowledge_omitted:
         print(f"警告：{knowledge_omitted}", file=sys.stderr)
 
@@ -9096,6 +9103,7 @@ def _write_export_target(
     # write_text_atomic 的同目标名清理，崩溃残留的完整数据临时文件会
     # 永久滞留；按本模块临时名的完整形状清扫过期孤儿（只删超龄条目）
     cleanup_orphan_temp_files(path.parent)
+    cleanup_legacy_export_temp_files(path.parent)
     try:
         if not _claim_export_target(path, force):
             # 硬杀（SIGKILL / 断电 / 关终端）发生在上次占名与原子替换之间

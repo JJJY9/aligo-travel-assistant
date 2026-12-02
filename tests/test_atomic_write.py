@@ -16,6 +16,7 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
 from utils.atomic_write import (
+    cleanup_legacy_export_temp_files,
     cleanup_stale_temp_files,
     fsync_parent_dir,
     replace_with_retry,
@@ -290,3 +291,26 @@ def test_replace_retries_oserror_without_errno(monkeypatch, tmp_path):
     replace_with_retry(src, dst)
     assert dst.read_text(encoding="utf-8") == "x"
     assert calls["n"] == 3
+
+
+def test_cleanup_legacy_export_temp_files_removes_old_shape_only():
+    """旧版逐目标名前缀的一次性导出残留被清理，用户自建 dotfile 不动。"""
+    import tempfile
+    import time
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        old = root / ".alice_20260101T000000.12345.json.abcdefgh.tmp"
+        user_file = root / ".notes.json.backup.tmp"
+        fresh = root / ".bob_20260102T000000.12345.md.abcdefgh.tmp"
+        for path in (old, user_file, fresh):
+            path.write_text("x", encoding="utf-8")
+        past = time.time() - 7200
+        os.utime(old, (past, past))
+        os.utime(user_file, (past, past))
+        removed = cleanup_legacy_export_temp_files(root)
+        assert removed == 1
+        assert not old.exists()
+        assert user_file.exists()
+        assert fresh.exists()

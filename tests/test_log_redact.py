@@ -156,7 +156,7 @@ def test_migration_warnings_do_not_log_preference_values(caplog):
     assert address not in caplog.text, caplog.text
     assert id_number not in caplog.text, caplog.text
     assert "丢弃非对象的偏好记录" in caplog.text
-    assert "丢弃嵌套偏好中的非法条目" in caplog.text
+    assert "丢弃嵌套偏好中的无效或重复条目" in caplog.text
     print("✓ 迁移告警只记序号 / 类型，不含偏好原文")
 
 
