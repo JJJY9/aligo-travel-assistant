@@ -2531,7 +2531,9 @@ def _probe_embedding_model() -> None:
                 "（请下载该模型，或修改 RAG_CONFIG['embedding_model']）"
             )
         model_path_or_id = "BAAI/bge-small-zh-v1.5"
-    model = get_embedding_model(model_path_or_id)
+    # 与技能侧同一个缓存身份（配置值）：目录补下载前后解析来源变化不再
+    # 触发第二份相同权重的加载
+    model = get_embedding_model(model_path_or_id, cache_key=configured)
     if embedding_dimension(model) is None:
         raise RuntimeError("无法读取嵌入模型维度")
 

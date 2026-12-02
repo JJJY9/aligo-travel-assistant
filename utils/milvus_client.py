@@ -21,6 +21,10 @@ class MilvusLockedError(RuntimeError):
     """知识库文件锁被另一个进程持有（通常是正在运行的 Web 服务）。"""
 
 
+class MilvusClientBusyError(RuntimeError):
+    """本进程正在创建该知识库连接，等待超时（稍后重试即可）。"""
+
+
 def _lock_held_by_other_process(db_path: str) -> bool:
     """探测 Milvus Lite 的 LOCK 文件是否被其它进程持有。
 
@@ -81,6 +85,22 @@ os.environ.setdefault("GRPC_HTTP2_MIN_PING_INTERVAL_WITHOUT_DATA_MS", _GRPC_MAX_
 _CLIENTS: dict[str, Any] = {}
 _LOCK = threading.RLock()
 
+# 创建单飞与失败冷却：库文件被其它进程锁住 / 目录损坏时，每次请求都完整
+# 重试一遍（含 0.5s sleep）会把知识库面板、问答与共享线程池一起拖慢。与
+# Redis / 嵌入模型的既有约定一致：同路径只放行一个创建者，失败结果在短
+# 冷却期内直接复用，不再逐个请求重新付费。
+_CREATE_WAIT_SEC = 5.0
+_FAILURE_COOLDOWN_SEC = 5.0
+_CREATING: dict[str, threading.Event] = {}
+_FAILED_UNTIL: dict[str, float] = {}
+_LAST_ERRORS: dict[str, tuple[type[BaseException], str]] = {}
+# reset 换代：创建期间发生 reset 时，本次创建结果必须丢弃（旧 server 可能
+# 已被 release），不能写回缓存
+_GENERATIONS: dict[str, int] = {}
+# reset 清理掉的旧客户端已发放的水位：新客户端接管时迁移，保证「进程内
+# 单调不复用」在自动重连后仍成立（已删除的高位 id 不能被重新发放）
+_PENDING_LAST_IDS: dict[str, dict[tuple[str, str], int]] = {}
+
 
 def _create_client(db_path: str) -> Any:
     import pymilvus
@@ -131,15 +151,112 @@ def _create_client_with_retry(db_path: str) -> Any:
             raise
 
 
+def _cached_error_locked(db_path: str) -> BaseException | None:
+    """冷却期内的失败结果（调用方须持有 ``_LOCK``）；按类型重建异常。
+
+    不能把同一个异常对象交给多个线程 ``raise``：traceback 会被并发改写。
+    """
+    until = _FAILED_UNTIL.get(db_path)
+    if until is None or time.monotonic() >= until:
+        _FAILED_UNTIL.pop(db_path, None)
+        return None
+    kind, message = _LAST_ERRORS.get(db_path, (RuntimeError, "知识库连接失败"))
+    try:
+        return kind(message)
+    except Exception:  # noqa: BLE001 - 异常类型构造签名不兼容时退回通用类型
+        return RuntimeError(message)
+
+
+def _remember_failure_locked(
+    db_path: str, generation: int, exc: BaseException
+) -> None:
+    if _GENERATIONS.get(db_path, 0) != generation:
+        # 创建期间 reset 过：本次失败属于上一代，不污染新连接的冷却
+        return
+    _FAILED_UNTIL[db_path] = time.monotonic() + _FAILURE_COOLDOWN_SEC
+    _LAST_ERRORS[db_path] = (type(exc), str(exc))
+
+
+def _adopt_pending_ids_locked(db_path: str, client: Any) -> None:
+    """把 reset 前旧客户端的 id 水位迁移给新客户端（调用方须持有 ``_LOCK``）。
+
+    锁序固定为 ``_LOCK`` → ``_ID_LOCK``；``next_entity_id`` 等只取
+    ``_ID_LOCK``，不会反向加锁。
+    """
+    with _ID_LOCK:
+        pending = _PENDING_LAST_IDS.pop(db_path, None)
+        if not pending:
+            return
+        per_client = _LAST_IDS.get(client)
+        if per_client is None:
+            per_client = {}
+            _LAST_IDS[client] = per_client
+        for key, value in pending.items():
+            per_client[key] = max(per_client.get(key, 0), value)
+
+
 def get_milvus_client(db_path: str) -> Any:
-    """获取（或创建）进程内共享的 Milvus Lite 客户端。"""
-    with _LOCK:
-        client = _CLIENTS.get(db_path)
-        if client is not None:
-            return client
-        client = _create_client_with_retry(db_path)
-        _CLIENTS[db_path] = client
-        return client
+    """获取（或创建）进程内共享的 Milvus Lite 客户端。
+
+    同一路径只放行一个创建者：创建（含一次重试）在全局锁之外执行，
+    其余调用方有界等待；创建失败进入 5 秒冷却，冷却期内的请求按上次
+    异常类型/文案快速失败，不再逐请求重试。
+    """
+    for _attempt in range(2):
+        with _LOCK:
+            client = _CLIENTS.get(db_path)
+            if client is not None:
+                return client
+            cached_error = _cached_error_locked(db_path)
+            if cached_error is not None:
+                raise cached_error
+            event = _CREATING.get(db_path)
+            if event is None:
+                event = threading.Event()
+                _CREATING[db_path] = event
+                generation = _GENERATIONS.get(db_path, 0)
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            # 跟随者：等待领导者完成（成功写入缓存 / 失败写冷却），有界等待
+            event.wait(_CREATE_WAIT_SEC)
+            with _LOCK:
+                client = _CLIENTS.get(db_path)
+                if client is not None:
+                    return client
+                cached_error = _cached_error_locked(db_path)
+            if cached_error is not None:
+                raise cached_error
+            raise MilvusClientBusyError("知识库正在连接，请稍后重试")
+        try:
+            created = _create_client_with_retry(db_path)
+        except BaseException as exc:
+            with _LOCK:
+                if isinstance(exc, Exception):
+                    _remember_failure_locked(db_path, generation, exc)
+                if _CREATING.get(db_path) is event:
+                    _CREATING.pop(db_path, None)
+            event.set()
+            raise
+        with _LOCK:
+            adopted = _GENERATIONS.get(db_path, 0) == generation
+            if adopted:
+                _CLIENTS[db_path] = created
+                _FAILED_UNTIL.pop(db_path, None)
+                _LAST_ERRORS.pop(db_path, None)
+                _adopt_pending_ids_locked(db_path, created)
+            if _CREATING.get(db_path) is event:
+                _CREATING.pop(db_path, None)
+        event.set()
+        if adopted:
+            return created
+        # reset 在创建期间发生：本次连接可能指向已释放的 server，丢弃重试
+        try:
+            created.close()
+        except Exception:  # noqa: BLE001 - 丢弃路径的关闭失败不影响重试
+            pass
+    raise MilvusClientBusyError("知识库正在连接，请稍后重试")
 
 
 def peek_milvus_client(db_path: str) -> Any | None:
@@ -193,7 +310,8 @@ def next_entity_id(
         if len(rows) < max_scan:
             break
     # 进程内单调递增：删除当前最大 id 后也不复用——否则持有旧 id 的客户端
-    # 会把删改操作落到另一条新知识上；客户端重连（缓存重建）后重新起算
+    # 会把删改操作落到另一条新知识上；客户端自动重连（reset）时水位由
+    # _PENDING_LAST_IDS 迁移给新客户端，同一数据库路径的进程内单调性不丢
     with _ID_LOCK:
         per_client = _LAST_IDS.get(client)
         if per_client is None:
@@ -256,8 +374,20 @@ def reset_milvus_client(db_path: str) -> None:
     server，确保下一次连接拿到新的 server / channel。
     """
     with _LOCK:
+        # 换代：创建期间发生的 reset 让在途创建结果作废；同时清掉失败冷却，
+        # 重连路径（``_ensure_connection``）复位后必须能立即重新尝试
+        _GENERATIONS[db_path] = _GENERATIONS.get(db_path, 0) + 1
+        _FAILED_UNTIL.pop(db_path, None)
+        _LAST_ERRORS.pop(db_path, None)
         client = _CLIENTS.pop(db_path, None)
         if client is not None:
+            # 先取水位再关闭：新客户端接管时迁移，已删除的高位 id 不重新发放
+            with _ID_LOCK:
+                last_ids = _LAST_IDS.get(client)
+                if last_ids:
+                    pending = _PENDING_LAST_IDS.setdefault(db_path, {})
+                    for key, value in last_ids.items():
+                        pending[key] = max(pending.get(key, 0), value)
             try:
                 client.close()
             except Exception:  # noqa: BLE001 - 关闭失败不影响重连
@@ -276,6 +406,11 @@ def shutdown_milvus_clients() -> None:
     with _LOCK:
         clients = list(_CLIENTS.items())
         _CLIENTS.clear()
+        _FAILED_UNTIL.clear()
+        _LAST_ERRORS.clear()
+        _PENDING_LAST_IDS.clear()
+        for db_path, _client in clients:
+            _GENERATIONS[db_path] = _GENERATIONS.get(db_path, 0) + 1
         for _db_path, client in clients:
             try:
                 client.close()

@@ -2122,6 +2122,13 @@ class _WebSession:
         self._turn_lock = threading.Lock()
         self._active_turns = 0
         self._turn_started_at = 0.0
+        # 最近一次被取用的时刻：空闲回收据此判断（JSON 后端下每个会话
+        # 常驻一份整账号长期记忆快照，只靠 50 条上限会随标签页数线性放大）
+        self.last_used_at = time.monotonic()
+
+    def touch(self) -> None:
+        """标记最近取用时刻（调用方须持有 ``_sessions_lock``）。"""
+        self.last_used_at = time.monotonic()
 
     def begin_turn(self) -> None:
         with self._turn_lock:
@@ -2382,12 +2389,24 @@ def _session_has_pending_writes(session: Any) -> bool:
     return bool(pending()) if callable(pending) else False
 
 
+def _touch_session(session: Any) -> None:
+    """刷新会话的空闲计时（测试替身无该方法时跳过）。"""
+    touch = getattr(session, "touch", None)
+    if callable(touch):
+        touch()
+
+
 class AligoWebApp:
     """应用状态：共享模型 / 熔断器 / 会话表。"""
 
     # 进程内缓存的会话上限（超出后按最久未使用淘汰，避免长时间运行内存与连接增长）。
     # 每个会话在 PostgreSQL 后端下持有 1 个连接，保守取 50，避免撞上数据库连接上限。
     max_sessions = 50
+    # 空闲会话回收：JSON 后端下每个会话常驻一份整账号长期记忆快照（实测
+    # 10MB 账号约 17MB/会话），只靠 50 条上限时同一账号开多个标签页会线性
+    # 放大；30 分钟未取用的会话关闭，下次发言按需重建（大账号重建数十到
+    # 数百 ms）。<=0 关闭该回收。
+    session_idle_ttl_sec = 1800.0
     # 占用标记超过该时长仍未解除（例如 SSE 在响应开始前客户端断开，生成器
     # 从未启动导致 finally 不执行）视为标记泄漏，允许 LRU 回收
     session_turn_leak_sec = 3600.0
@@ -2710,6 +2729,30 @@ class AligoWebApp:
                 break
             evicted.append(self.sessions.pop(victim))
 
+    def _evict_idle_locked(
+        self, keep_key: str, evicted: list["_WebSession"]
+    ) -> None:
+        """回收空闲超过 TTL 的会话（调用方必须持有 ``_sessions_lock``）。
+
+        与容量淘汰同一组守卫：在用（或占用泄漏）会话与仍有后台落库 /
+        延迟记忆写入的会话不能关闭——close 会让迟到写入落到已关闭连接上。
+        被回收的会话由调用方在锁外结转未结算用量并 close。
+        """
+        ttl = self.session_idle_ttl_sec
+        if ttl <= 0:
+            return
+        now = time.monotonic()
+        for candidate_key, item in list(self.sessions.items()):
+            if candidate_key == keep_key:
+                continue
+            if now - getattr(item, "last_used_at", now) <= ttl:
+                continue
+            if item.in_use() and not item.long_in_use(self.session_turn_leak_sec):
+                continue
+            if _session_has_pending_writes(item):
+                continue
+            evicted.append(self.sessions.pop(candidate_key))
+
     def _carry_pending_usage(self, session: "_WebSession") -> None:
         """会话被淘汰前结转未结算用量（调用方不得持有 _sessions_lock）。
 
@@ -2846,8 +2889,10 @@ class AligoWebApp:
                 with self._sessions_lock:
                     if self.sessions.get(key) is cached:
                         session = cached
+                        _touch_session(cached)
                         self.sessions.move_to_end(key)
                         self._evict_over_limit_locked(key, evicted)
+                        self._evict_idle_locked(key, evicted)
                     else:
                         # 探测期间条目被并发隔离 / 替换驱逐：归还占住
                         # 计数后按未命中处理，走下面的新建路径
@@ -2901,10 +2946,12 @@ class AligoWebApp:
                     if found is not None:
                         # 并发首请求：另一线程已抢先插入，使用已有实例
                         session = found
+                        _touch_session(found)
                         self.sessions.move_to_end(key)
                         # 命中路径同样要执行容量回收：只在新建分支淘汰时，
                         # sessions 会先被并发首请求推过上限再永远超限
                         self._evict_over_limit_locked(key, evicted)
+                        self._evict_idle_locked(key, evicted)
                         if mark_in_use:
                             session.begin_turn()
                     else:
@@ -2942,6 +2989,7 @@ class AligoWebApp:
                             # 淘汰则会把 close 掉的实例交给调用方。全部在用则暂时超限，
                             # 等后续请求再回收
                             self._evict_over_limit_locked(key, evicted)
+                            self._evict_idle_locked(key, evicted)
                             if mark_in_use:
                                 session.begin_turn()
                 if reject_capacity:
@@ -3954,21 +4002,64 @@ _skills_status_cache_lock = threading.Lock()
 # 数据目录可写探测：health 会被监控高频轮询，按 60 秒 TTL 复用结果，
 # 避免每个探活请求都在数据目录写一次临时文件
 _DATA_DIR_PROBE_TTL_SEC = 60.0
-_data_dir_probe_cache: tuple[float, str | None] | None = None
+# 慢盘 / 挂起挂载上探测会阻塞调用线程：同一目录只放行一个探测者，其余
+# 请求有界等待后沿用上一轮结论，不再各自写盘、不再钉住共享线程池
+_DATA_DIR_PROBE_WAIT_SEC = 1.5
+# 按目录分键：memory_dir() 支持运行期切换（monkeypatch MEMORY_DIR /
+# ALIGO_DATA_DIR），旧目录的结论不能回答新目录的可写性
+_data_dir_probe_cache: dict[str, tuple[float, str | None]] | None = {}
 _data_dir_probe_lock = threading.Lock()
+_data_dir_probe_events: dict[str, threading.Event] = {}
 
 
 def _data_dir_status() -> str | None:
-    """数据目录可写性（60 秒 TTL 缓存）；可写返回 None，否则返回原因。"""
+    """数据目录可写性（按目录键控的 60 秒 TTL 缓存 + 单飞探测）。"""
     global _data_dir_probe_cache
+    target_path = memory_dir()
+    target = str(target_path)
     now = time.monotonic()
     with _data_dir_probe_lock:
-        cached = _data_dir_probe_cache
-        if cached is not None and cached[0] > now:
-            return cached[1]
-    problem = probe_data_dir(memory_dir())
+        cache = _data_dir_probe_cache
+        if cache is not None:
+            cached = cache.get(target)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+        event = _data_dir_probe_events.get(target)
+        if event is None:
+            event = threading.Event()
+            _data_dir_probe_events[target] = event
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        # 跟随者：有界等待探测者；拿不到本轮结果就沿用同目录上一轮结论
+        # （从未探测过按可写处理，健康检查自身的超时/告警兜底）
+        event.wait(_DATA_DIR_PROBE_WAIT_SEC)
+        with _data_dir_probe_lock:
+            cache = _data_dir_probe_cache
+            cached = cache.get(target) if cache is not None else None
+        return cached[1] if cached is not None else None
+    try:
+        problem = probe_data_dir(target_path)
+    except BaseException:
+        with _data_dir_probe_lock:
+            if _data_dir_probe_events.get(target) is event:
+                _data_dir_probe_events.pop(target, None)
+        event.set()
+        raise
     with _data_dir_probe_lock:
-        _data_dir_probe_cache = (now + _DATA_DIR_PROBE_TTL_SEC, problem)
+        if _data_dir_probe_events.get(target) is event:
+            _data_dir_probe_events.pop(target, None)
+        cache = _data_dir_probe_cache
+        if cache is None:
+            cache = {}
+            _data_dir_probe_cache = cache
+        # 截止时间按探测完成时刻计：探测本身超过 TTL 时条目不会立即过期
+        # （此前用探测开始前的时刻，慢盘上缓存永远命中不了）
+        if len(cache) >= 8 and target not in cache:
+            cache.pop(next(iter(cache)), None)
+        cache[target] = (time.monotonic() + _DATA_DIR_PROBE_TTL_SEC, problem)
+    event.set()
     return problem
 
 
@@ -6108,15 +6199,19 @@ def _invalidate_usage_summary_cache(user_id: str) -> None:
 # / 排序切换），命中必须提前失效——指纹只含数据，看不到时间推进。
 # 键为 (user_id, archived_mode)：普通视图与归档视图各占一条，来回切换不再互相
 # 顶掉（此前 archived_mode 在指纹里、单槽位按键删除，切一次视图就全量重算
-# 两次）。按总字节预算 + 空闲 TTL + LRU 逐出：只按用户数封顶时，32 个大型
-# 账号的聚合结果可常驻 GB 级内存（单个 4 万会话账号约 16-60MB），长期闲置
-# 账号也永不回收
+# 两次）。按总字节预算 + 写入后最长 30 分钟的时间兜底（防指纹盲区）+ LRU
+# 逐出：只按用户数封顶时，32 个大型账号的聚合结果可常驻 GB 级内存（单个
+# 4 万会话账号约 16-60MB），长期闲置账号也永不回收
 _SESSIONS_BASE_CACHE: "OrderedDict[tuple[str, str], tuple[tuple[Any, ...], list[dict[str, Any]], int, float, int, float | None]]" = (
     OrderedDict()
 )
 _SESSIONS_BASE_CACHE_MAX = 32
 _SESSIONS_BASE_CACHE_BUDGET_BYTES = 128 * 1024 * 1024
 _SESSIONS_BASE_CACHE_TTL_SEC = 30 * 60.0
+# 查询词槽位的每 (用户, 视图) 配额：q 来自请求参数，单用户连续搜索即可把
+# 其他用户的 (user, exclude/only) 基础聚合挤出全局 32 槽。基础槽重算一次
+# 60k/120k 消息约 0.5-1s，q 槽只服务同一用户的回退输入，先牺牲 q 槽复用
+_SESSIONS_QUERY_SLOTS_PER_USER = 4
 _sessions_base_cache_lock = threading.Lock()
 # 失效代数：重算在缓存锁外进行，期间可能发生导入失效；回锁写回时必须
 # 确认代数未变，否则会以旧快照覆盖「失效后应当重算」的结果（与
@@ -6211,7 +6306,7 @@ def _sessions_base_for_user(
             _SESSIONS_BASE_CACHE.move_to_end(cache_key)
             return cached[1], cached[2]
         if cached is not None:
-            # 指纹不符 / 空闲过期：旧条目随本次重算替换
+            # 指纹不符 / 超过时间兜底：旧条目随本次重算替换
             del _SESSIONS_BASE_CACHE[cache_key]
         generation = (
             _sessions_base_cache_generation
@@ -6264,15 +6359,39 @@ def _sessions_base_for_user(
             entry_bytes,
             boundary_deadline,
         )
+        # 查询词槽位的每用户配额：超过上限时先淘汰本用户最旧的 q 槽，单个
+        # 用户的搜索键击流不能把其他用户的基础聚合挤出全局 32 槽
+        query_prefix = f"{archived_mode}\x00"
+        own_query_keys = [
+            key
+            for key in _SESSIONS_BASE_CACHE
+            if key[0] == str(user_id)
+            and key[1].startswith(query_prefix)
+            and key != cache_key
+        ]
+        while len(own_query_keys) >= _SESSIONS_QUERY_SLOTS_PER_USER:
+            _SESSIONS_BASE_CACHE.pop(own_query_keys.pop(0), None)
         # 总预算 / 用户数封顶，从最久未访问（LRU 头）逐出；至少保留刚写入
         # 的条目（单条超过总预算时宁可短暂超预算，也避免每次请求都重算
-        # 数十秒的聚合）。条目数 ≤ 32，逐出时现算总字节即可
+        # 数十秒的聚合）。全局逐出优先牺牲查询槽：基础聚合更贵且被 /api/status
+        # 复用。条目数 ≤ 32，逐出时现算总字节即可
         while len(_SESSIONS_BASE_CACHE) > 1 and (
             len(_SESSIONS_BASE_CACHE) > _SESSIONS_BASE_CACHE_MAX
             or sum(entry[4] for entry in _SESSIONS_BASE_CACHE.values())
             > _SESSIONS_BASE_CACHE_BUDGET_BYTES
         ):
-            _SESSIONS_BASE_CACHE.popitem(last=False)
+            victim = next(
+                (
+                    key
+                    for key in _SESSIONS_BASE_CACHE
+                    if "\x00" in key[1] and key != cache_key
+                ),
+                None,
+            )
+            if victim is None:
+                # 刚写入的条目在 OrderedDict 末尾；len>1 时 LRU 头不是它
+                victim = next(iter(_SESSIONS_BASE_CACHE))
+            _SESSIONS_BASE_CACHE.pop(victim, None)
     return sessions, archived_count
 
 
@@ -6297,9 +6416,10 @@ def _cached_archived_count(
     """status 的归档会话计数：会话聚合缓存命中时复用其已算结果。
 
     只读 ``(user_id, "exclude")`` 槽位（归档视图槽位驻留时也能命中）；命中
-    条件与 ``_sessions_base_for_user`` 完全同口径（指纹 + 空闲 TTL + LRU
-    提升）。未命中（或指纹不符 / 过期）回退原来的全量扫描——只有存在归档
-    标记时才会扫描，输出整数与 ``_archived_count(data)`` 逐项一致。
+    条件与 ``_sessions_base_for_user`` 完全同口径（指纹 + 写入后最长 30 分钟
+    的时间兜底 + LRU 提升）。未命中（或指纹不符 / 过期）回退原来的全量
+    扫描——只有存在归档标记时才会扫描，输出整数与 ``_archived_count(data)``
+    逐项一致。
     """
     fingerprint = _sessions_base_fingerprint(data, "exclude", session_version)
     now = time.monotonic()
