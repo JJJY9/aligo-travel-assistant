@@ -6563,6 +6563,357 @@ async function scenarioUserSwitchStorageBlocked(source) {
   return { switched, reload: runIn(reloadEnv, "state.userId") };
 }
 
+async function scenarioStoredUserFallbackMixed(source) {
+  // sessionStorage 的非法每标签页身份不能连 localStorage 的合法长期身份一起删
+  const runCase = (prefix) => {
+    const env = buildEnv(prefix + source);
+    return runIn(env, `({
+      userId: state.userId,
+      rejected: state.rejectedUserId,
+      localLeft: localStorage.getItem("aligo.userId"),
+      sessionLeft: sessionStorage.getItem("aligo.userId"),
+    })`);
+  };
+  return {
+    sessionBadLocalGood: runCase(
+      'sessionStorage.setItem("aligo.userId", "con");\n' +
+        'localStorage.setItem("aligo.userId", "alice");\n'
+    ),
+    bothBad: runCase(
+      'sessionStorage.setItem("aligo.userId", "nul");\n' +
+        'localStorage.setItem("aligo.userId", "con");\n'
+    ),
+    localBadOnly: runCase('localStorage.setItem("aligo.userId", "con");\n'),
+  };
+}
+
+async function scenarioUserSwitchSameValuePersist(source) {
+  // 内存身份与输入一致但持久化身份分叉（跨标签页改写 / 深链接 / 写失败）：
+  // 显式点「保存并切换」必须对齐 localStorage，身份未变时不做切换重置
+  const runCase = async (prefix, setup, input) => {
+    const env = buildEnv(prefix + source);
+    const run = (code) => runIn(env, code);
+    run(`
+      document.querySelector = () => null;
+      confirm = () => true;
+      state.busy = false;
+      loadSessions = async () => { throw new Error("same-value path must not reload sessions"); };
+      refreshStatus = () => {};
+      ${setup || ""}
+    `);
+    run(`els.userIdInput.value = ${JSON.stringify(input)};`);
+    await run("saveUser()");
+    return run(`({
+      userId: state.userId,
+      sessionId: state.sessionId,
+      toasts: __toasts.slice(),
+      local: localStorage.getItem("aligo.userId"),
+      session: sessionStorage.getItem("aligo.userId"),
+    })`);
+  };
+  const crossTab = await runCase(
+    'localStorage.setItem("aligo.userId", "bob");\n',
+    'state.userId = "alice"; state.sessionId = "s1";',
+    "alice"
+  );
+  const same = await runCase(
+    'localStorage.setItem("aligo.userId", "alice");\n',
+    'state.userId = "alice";',
+    "alice"
+  );
+  const deepLink = await runCase(
+    'localStorage.setItem("aligo.userId", "alice"); location.search = "?user=bob";\n',
+    'state.sessionId = "s1";',
+    "bob"
+  );
+  // localStorage 可读旧值但写入抛错：对齐失败必须给出「仅当前标签页有效」
+  const failEnv = buildEnv('localStorage.setItem("aligo.userId", "alice");\n' + source);
+  const failRun = (code) => runIn(failEnv, code);
+  const failMap = new Map([["aligo.userId", "alice"]]);
+  failEnv.localStorage = {
+    getItem: (key) => (failMap.has(key) ? failMap.get(key) : null),
+    setItem() {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem: (key) => failMap.delete(key),
+  };
+  failRun(`
+    document.querySelector = () => null;
+    state.userId = "bob";
+    state.busy = false;
+    els.userIdInput.value = "bob";
+    loadSessions = async () => { throw new Error("same-value path must not reload sessions"); };
+    refreshStatus = () => {};
+  `);
+  await failRun("saveUser()");
+  const writeFail = failRun(`({
+    toasts: __toasts.slice(),
+    local: localStorage.getItem("aligo.userId"),
+  })`);
+  return { crossTab, same, deepLink, writeFail };
+}
+
+async function scenarioUserSwitchPartialStorage(source) {
+  const runCase = async (options) => {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      document.querySelector = () => null;
+      confirm = () => true;
+      state.busy = false;
+      state.userId = "alice";
+      els.userIdInput.value = "bob";
+      refreshStatus = () => {};
+      closeMemorySheet = () => {}; renderOverview = () => {};
+      resetTripForm = () => {}; resetKnowledgeForm = () => {}; resetPreferenceForm = () => {};
+      loadSessions = async () => ${options.listFails ? "false" : "true"};
+    `);
+    const localMap = new Map([["aligo.userId", "alice"]]);
+    const sessionMap = new Map([["aligo.userId", "alice"]]);
+    env.localStorage = {
+      getItem: (key) => (localMap.has(key) ? localMap.get(key) : null),
+      setItem(key, value) {
+        if (options.localThrows) throw new Error("QuotaExceededError");
+        localMap.set(key, String(value));
+      },
+      removeItem: (key) => localMap.delete(key),
+    };
+    env.sessionStorage = {
+      getItem: (key) => (sessionMap.has(key) ? sessionMap.get(key) : null),
+      setItem(key, value) {
+        if (options.sessionThrows) throw new Error("QuotaExceededError");
+        sessionMap.set(key, String(value));
+      },
+      removeItem: (key) => sessionMap.delete(key),
+    };
+    await run("saveUser()");
+    return run(`({
+      userId: state.userId,
+      toasts: __toasts.slice(),
+      local: localStorage.getItem("aligo.userId"),
+      session: sessionStorage.getItem("aligo.userId"),
+    })`);
+  };
+  const sessionOnly = await runCase({ sessionThrows: true });
+  const localFailListFail = await runCase({ localThrows: true, listFails: true });
+  // 重载（裸根路径、无 ?user=）只读存储：session 旧值已清除，按 local 恢复
+  const reloadEnv = buildEnv('localStorage.setItem("aligo.userId", "bob");\n' + source);
+  return {
+    sessionOnly,
+    localFailListFail,
+    reload: runIn(reloadEnv, "state.userId"),
+  };
+}
+
+async function scenarioUrlUserDeepLink(source) {
+  // 非法 ?user= 按 README 承诺提示后忽略；有效 ?user= 仍是本标签页临时身份
+  const runCase = (prefix) => {
+    const env = buildEnv(prefix + source);
+    return runIn(env, `({
+      userId: state.userId,
+      rejected: state.urlUserRejected,
+      sessionLeft: sessionStorage.getItem("aligo.userId"),
+      localLeft: localStorage.getItem("aligo.userId"),
+    })`);
+  };
+  const invalid = runCase(
+    'localStorage.setItem("aligo.userId", "u1"); location.search = "?user=con";\n'
+  );
+  const valid = runCase(
+    'localStorage.setItem("aligo.userId", "u1"); location.search = "?user=alice";\n'
+  );
+  const env = buildEnv(
+    'localStorage.setItem("aligo.userId", "u1"); location.search = "?user=con";\n' + source
+  );
+  const run = (code) => runIn(env, code);
+  run(`
+    refreshHealth = async () => {};
+    refreshStatus = async () => {};
+    loadSessions = async () => {};
+    globalThis.__toasts = [];
+  `);
+  await run("init()");
+  return { invalid, valid, toasts: run("__toasts.slice()") };
+}
+
+async function scenarioHistoryRetry(source) {
+  // 会话列表加载失败的空态必须带重试入口，点击后按当前查询词重新取数
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  run(`
+    globalThis.__toasts = [];
+    state.userId = "u1";
+    state.sessions = [];
+    bindEvents();
+  `);
+  const promise = run('loadSessions("", { reset: true })');
+  await tick();
+  env.__requests[0].reject(new Error("boom"));
+  await promise;
+  const failed = run(
+    '({ html: els.history.innerHTML, sessions: state.sessions.length })'
+  );
+  run(`
+    const node = document.createElement("button");
+    node.closest = (selector) =>
+      selector === "[data-history-retry]" ? node : null;
+    els.history.dispatchEvent({ type: "click", target: node });
+  `);
+  await tick();
+  const requested = run("__requests.length");
+  env.__requests[requested - 1].resolve({
+    sessions: [{ session_id: "s1", title: "会话一", updated_at: "" }],
+    total: 1,
+  });
+  await tick();
+  return {
+    failed,
+    requested,
+    after: run('({ sessions: state.sessions.map((s) => s.session_id) })'),
+  };
+}
+
+async function scenarioRenameUnchanged(source) {
+  const build = () => {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      state.userId = "u1";
+      globalThis.__loads = 0;
+      globalThis.__focused = 0;
+      loadSessions = async () => { __loads += 1; };
+      globalThis.__created = [];
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag) => {
+        const node = origCreate(tag);
+        __created.push(node);
+        return node;
+      };
+      globalThis.__titleEl = {
+        replaceWith() {},
+        isConnected: true,
+        focus() { __focused += 1; },
+      };
+      globalThis.__item = {
+        querySelector(selector) {
+          return selector === ".hi-title" ? __titleEl : null;
+        },
+        isConnected: true,
+        focus() {},
+      };
+    `);
+    return { env, run };
+  };
+  const openInput = (run) =>
+    run('startRenameSession(__item, { session_id: "s1", title: "旧标题" })');
+  const pressEnter = (run) =>
+    run(
+      '__created[__created.length - 1].dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });'
+    );
+  // 未修改直接回车：不发 PUT，焦点回到标题
+  {
+    const { run } = build();
+    openInput(run);
+    pressEnter(run);
+    await tick();
+    var unchanged = run(
+      '({ requests: __requests.length, loads: __loads, focused: __focused })'
+    );
+  }
+  // 真实修改：仍发出唯一一条 PUT 且 body 为新标题
+  {
+    const { env, run } = build();
+    openInput(run);
+    run('__created[__created.length - 1].value = "新标题";');
+    pressEnter(run);
+    const request = await waitRequest(env);
+    const body = request.args[1] && JSON.parse(request.args[1].body);
+    request.resolve({ title: "新标题" });
+    await tick();
+    var modified = {
+      body,
+      requests: run("__requests.length"),
+      toasts: run("__toasts.slice()"),
+    };
+  }
+  return { unchanged, modified };
+}
+
+async function scenarioLifecyclePersistence(source) {
+  // 草稿与待对账停止回合：sessionStorage 按用户隔离持久化，刷新后恢复
+  const runCase = (prefix, code) => {
+    const env = buildEnv(prefix + source);
+    return runIn(env, code);
+  };
+  const draftCase = runCase(
+    'localStorage.setItem("aligo.userId", "u1");\n' +
+      'sessionStorage.setItem("aligo.chatDraft", JSON.stringify({userId: "u1", text: "去杭州的草稿"}));\n',
+    `(() => {
+      state.userId = "u1";
+      restoreChatDraft();
+      return {
+        input: els.input.value,
+        left: sessionStorage.getItem("aligo.chatDraft"),
+      };
+    })()`
+  );
+  const draftWrongUser = runCase(
+    'localStorage.setItem("aligo.userId", "u1");\n' +
+      'sessionStorage.setItem("aligo.chatDraft", JSON.stringify({userId: "u0", text: "别人的草稿"}));\n',
+    `(() => {
+      state.userId = "u1";
+      restoreChatDraft();
+      return {
+        input: els.input.value,
+        left: sessionStorage.getItem("aligo.chatDraft"),
+      };
+    })()`
+  );
+  const pendingCase = runCase(
+    'localStorage.setItem("aligo.userId", "u1");\n' +
+      'sessionStorage.setItem("aligo.stoppedTurns", JSON.stringify({userId: "u1", items: [{sessionId: "s1", message: "未落库提问", turnId: "t1", reason: "已停止"}]}));\n',
+    `(() => {
+      state.userId = "u1";
+      restorePendingStoppedTurns();
+      return {
+        pending: state.pendingStoppedTurns.map((item) => ({...item})),
+      };
+    })()`
+  );
+  const persistOnPagehide = runCase(
+    'localStorage.setItem("aligo.userId", "u1");\n',
+    `(() => {
+      globalThis.__winHandlers = {};
+      window.addEventListener = (type, fn) => { __winHandlers[type] = fn; };
+      state.userId = "u1";
+      bindEvents();
+      els.input.value = "未发送的草稿";
+      __winHandlers.pagehide();
+      return sessionStorage.getItem("aligo.chatDraft");
+    })()`
+  );
+  const forgetClears = runCase(
+    'localStorage.setItem("aligo.userId", "u1");\n',
+    `(() => {
+      state.userId = "u1";
+      rememberStoppedTurn("s1", "Q", "t1", "已停止");
+      const afterRemember = sessionStorage.getItem("aligo.stoppedTurns");
+      forgetStoppedTurn("s1", "t1");
+      return {
+        afterRemember: Boolean(afterRemember),
+        afterForget: sessionStorage.getItem("aligo.stoppedTurns"),
+      };
+    })()`
+  );
+  return {
+    draftCase,
+    draftWrongUser,
+    pendingCase,
+    persistOnPagehide,
+    forgetClears,
+  };
+}
+
 async function scenarioDeleteSessionLateResponse(source) {
   // A 的删除成功响应迟到且期间已切到 B：不能改 B 的列表 / 总数 / 游标
   const runCase = async (switchUser) => {
@@ -9010,6 +9361,20 @@ async function main() {
     payload = await scenarioTripImportFailure(source);
   } else if (scenario === "userSwitchStorageBlocked") {
     payload = await scenarioUserSwitchStorageBlocked(source);
+  } else if (scenario === "storedUserFallbackMixed") {
+    payload = await scenarioStoredUserFallbackMixed(source);
+  } else if (scenario === "userSwitchSameValuePersist") {
+    payload = await scenarioUserSwitchSameValuePersist(source);
+  } else if (scenario === "userSwitchPartialStorage") {
+    payload = await scenarioUserSwitchPartialStorage(source);
+  } else if (scenario === "urlUserDeepLink") {
+    payload = await scenarioUrlUserDeepLink(source);
+  } else if (scenario === "historyRetry") {
+    payload = await scenarioHistoryRetry(source);
+  } else if (scenario === "renameUnchanged") {
+    payload = await scenarioRenameUnchanged(source);
+  } else if (scenario === "lifecyclePersistence") {
+    payload = await scenarioLifecyclePersistence(source);
   } else if (scenario === "deleteSessionLateResponse") {
     payload = await scenarioDeleteSessionLateResponse(source);
   } else if (scenario === "sessionDeleteUnknown") {
