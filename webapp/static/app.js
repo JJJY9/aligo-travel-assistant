@@ -1,6 +1,20 @@
 /* Aligo Web 前端（无构建、无外部依赖） */
 "use strict";
 
+// 页面自身的构建版本：取自 <script src=".../app.js?v=X"> 的查询参数（与
+// index.html 的 ?v= 同一来源，发版时由 doctor 校验其等于 APP_VERSION）。
+// 与 /api/health 的 version 比对，可发现「已打开的旧标签页 + 新后端」或
+// 回滚后的版本错配；取不到时为空串（测试 VM / 内联执行），跳过比对。
+const APP_BUILD_VERSION = (() => {
+  try {
+    const script = document.currentScript;
+    const src = script && script.src;
+    return src ? new URL(src, location.href).searchParams.get("v") || "" : "";
+  } catch {
+    return "";
+  }
+})();
+
 const AGENT_NAMES = {
   event_collection: "事项收集",
   preference: "偏好管理",
@@ -576,6 +590,9 @@ let statusRequestId = 0;
 // 健康检查也存在并发（启动 / 回合结束 / 页面重新可见）：只应用最新一次
 // 结果。/api/health 是进程级全局数据，不按用户区分，响应仍可写入
 let healthRequestId = 0;
+// 前后端版本不一致只在同一次页面生命周期提示一次：每次 refreshHealth
+// 都 toast 会淹没其它提示（健康检查会随可见性 / 回合结束反复触发）
+let versionMismatchNotified = false;
 // 运行指标同样会被重复打开面板的结果重叠：只应用最新一次请求
 // （迟到的旧响应 / 失败不能覆盖或清空刚渲染的新指标）
 let metricsRequestId = 0;
@@ -7416,6 +7433,23 @@ async function refreshHealth() {
     // 切换用户不应丢弃一次仍然有效的响应，否则顶栏会长期停在「连接中」
     if (requestId !== healthRequestId) return;
     state.health = data;
+    // 已打开的旧标签页 + 新后端（或回滚）时，顶栏只显示后端版本会让用户
+    // 以为新前端已生效，随后改过的接口以 404 / 缺字段失败。比对自身构建
+    // 版本并提示刷新；只在首次提示，避免每次健康检查重复 toast。
+    const backendVersion = String(data.version || "");
+    const versionMismatch =
+      Boolean(APP_BUILD_VERSION) &&
+      Boolean(backendVersion) &&
+      APP_BUILD_VERSION !== backendVersion;
+    if (versionMismatch && !versionMismatchNotified) {
+      versionMismatchNotified = true;
+      toast(
+        `页面版本 v${APP_BUILD_VERSION} 与后端 v${backendVersion} 不一致，请刷新页面（Ctrl+F5）`,
+      );
+    }
+    const versionTitle = versionMismatch
+      ? `页面 v${APP_BUILD_VERSION} / 后端 v${backendVersion}（需刷新）`
+      : `v${backendVersion}`;
     const breaker = String(data.circuit_breaker || "closed");
     const breakerDown = breaker === "open" || breaker === "half_open";
     if (data.status === "degraded" || breakerDown) {
@@ -7437,9 +7471,7 @@ async function refreshHealth() {
       setHealthState(
         "health warn",
         "降级",
-        `服务降级（${reasonText}）· ${data.model || "模型"} · v${
-          data.version || ""
-        }`,
+        `服务降级（${reasonText}）· ${data.model || "模型"} · ${versionTitle}`,
       );
     } else {
       setHealthState(
@@ -7447,7 +7479,7 @@ async function refreshHealth() {
         "在线",
         `${data.model || "模型"} · ${
           data.has_api_key ? "密钥已配置" : "未配置密钥"
-        } · v${data.version || ""}`,
+        } · ${versionTitle}`,
       );
     }
     if (data.model) els.modelChip.textContent = data.model;
@@ -10291,11 +10323,32 @@ function bindEvents() {
     resizeInput();
     syncSidebarA11y();
   });
+  // 发送按钮在 index.html 里默认 disabled（见 composer 表单说明）：只有
+  // 全部事件绑定成功后这里才按真实忙碌态启用，bindEvents 中途抛错时按钮
+  // 保持禁用，结构性切断「原生表单提交整页刷新丢草稿」的路径
+  els.sendBtn.disabled = state.busy;
 }
 
 /* ---------- 启动 ---------- */
 
 async function init() {
+  // 旧 index.html 配新 app.js（滚动升级 / 旧缓存）时 els 会出现 null：
+  // bindEvents 会在首个 null 上抛错，其后的绑定与初始化全部中止，页面
+  // 静默失效。先探测 DOM 契约：首次自动重载一次（重验证拿到匹配的外壳），
+  // 仍然不一致则给出可操作的提示。
+  const missingIds = Object.keys(els).filter((key) => !els[key]);
+  if (missingIds.length) {
+    const retryKey = "aligo.assetMismatchAt";
+    const last = Number(safeStorageGet("session", retryKey) || 0);
+    if (Date.now() - last > 60000) {
+      safeStorageSet("session", retryKey, String(Date.now()));
+      location.reload();
+      return;
+    }
+    toast("页面资源版本不一致，请强制刷新页面（Ctrl+F5）");
+    return;
+  }
+  safeStorageRemove("session", "aligo.assetMismatchAt");
   welcomeTemplate = els.messages.querySelector("[data-welcome]").cloneNode(true);
   els.userIdInput.value = state.userId;
   // 卸载前没发出去的草稿 / 未完成对账的停止回合：按用户校验后恢复

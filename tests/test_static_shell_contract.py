@@ -52,6 +52,23 @@ def test_static_asset_versions_match_app_version():
         assert f"/static/{name}?v={APP_VERSION}" in html, name
 
 
+def test_send_button_disabled_until_scripts_ready():
+    """app.js 就绪前发送按钮必须禁用：避免原生表单提交整页刷新并丢草稿。"""
+    html = _read("index.html")
+    send = re.search(r'<button[^>]*id="sendBtn"[^>]*>', html)
+    assert send, "未找到 #sendBtn"
+    assert "disabled" in send.group(0), "发送按钮应默认 disabled"
+    assert "<noscript>" in html, "缺少脚本禁用提示"
+    app_js = _read("app.js")
+    assert "els.sendBtn.disabled = state.busy;" in app_js
+    assert "missingIds" in app_js, "init 必须有 DOM 契约守卫"
+    assert "APP_BUILD_VERSION" in app_js, "缺少页面构建版本比对"
+    theme = _read("theme.js")
+    assert "healthText" in theme and '"error"' in theme, (
+        "theme.js 需兜底 app.js 加载失败提示"
+    )
+
+
 def test_theme_storage_key_shared_and_color_scheme_synced():
     theme_js = _read("theme.js")
     app_js = _read("app.js")

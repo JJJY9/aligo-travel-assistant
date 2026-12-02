@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import inspect
 import ipaddress
 import json
 import reprlib
@@ -44,17 +45,20 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Path as ApiPath, Query, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BeforeValidator, BaseModel, Field, ValidationError, field_validator
 from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import (
     DEFAULT_EXCLUDED_CONTENT_TYPES,
     GZipMiddleware,
 )
 from starlette.requests import ClientDisconnect
 from starlette.responses import MalformedRangeHeader
+from starlette.routing import Match, Mount
 from starlette.staticfiles import NotModifiedResponse
 
 from agents.conversation import ConversationRuntime
@@ -864,6 +868,15 @@ class RequestContextMiddleware:
                     # 404/405 可被共享缓存启发式缓存（RFC 9111 §4.2.2）：
                     # docs 开关切换、路由变动后旧错误页会滞留，显式不缓存
                     headers_list.append((b"cache-control", b"no-store"))
+                elif status_code in (301, 302, 303, 307, 308) and not cache_values:
+                    # 非 API / 文档 / 静态路径的补斜杠重定向（如 /metrics/
+                    # -> /metrics）：显式不缓存，避免跳转被代理固化
+                    headers_list.append((b"cache-control", b"no-store"))
+                elif status_code == 416 and not cache_values:
+                    # 越界 Range 的 416 由 Starlette 在 FileResponse 内部重建
+                    # （PlainTextResponse），丢掉入口页的 no-cache；/static
+                    # 的 416 已由上面的静态分支处理
+                    headers_list.append((b"cache-control", b"no-cache"))
                 # 受管响应头一律以中间件为准：内层（未来新增的路由 / 应用级
                 # 中间件 / 异常处理器）若已设置同名头，先去重再追加，避免
                 # X-Frame-Options 出现 SAMEORIGIN + DENY 两个冲突值（浏览器
@@ -1319,7 +1332,19 @@ class SelectiveGZipMiddleware:
     def __init__(self, app: Any, minimum_size: int = 1024) -> None:
         self.app = app
         self.minimum_size = minimum_size
-        self.compressed_app = GZipMiddleware(app, minimum_size=minimum_size)
+        # Starlette 默认 compresslevel=9，且只有 ≥128KiB 的整块 body 才交给
+        # anyio 线程；FileResponse 按 64KiB 分块流式发送，443KB 的 app.js
+        # 每次请求都在事件循环里做 7 次 level-9 压缩（实测约 24ms），未鉴权
+        # 的 /static/app.js?x=<随机> 请求即可持续占用事件循环。降到 level 6
+        # 并把线程阈值降到 32KiB，分块压缩移出事件循环；旧版 Starlette
+        # 没有 thread_minimum_size 参数时保持默认，不影响压缩语义。
+        gzip_kwargs: dict[str, Any] = {
+            "minimum_size": minimum_size,
+            "compresslevel": 6,
+        }
+        if "thread_minimum_size" in inspect.signature(GZipMiddleware).parameters:
+            gzip_kwargs["thread_minimum_size"] = 32 * 1024
+        self.compressed_app = GZipMiddleware(app, **gzip_kwargs)
 
     @staticmethod
     def _header_value(headers: list[tuple[bytes, bytes]], name: bytes) -> bytes:
@@ -1553,6 +1578,22 @@ class _ConditionalFileResponse(FileResponse):
             return []
 
 
+# Web 静态资源的标准 MIME 不交给平台 mimetypes：Windows 的 mimetypes.init()
+# 会读取注册表 HKCR\.<ext>\Content Type 并覆盖内置映射，某些编辑器 / SDK 会把
+# .js 写成 text/plain；叠加全局 nosniff 后浏览器会拒绝执行整页脚本。显式
+# 钉住四种前端资源，未知后缀仍回退 guess_type / octet-stream。
+_WEB_MEDIA_TYPES = {
+    ".html": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+}
+
+
+def _web_media_type(path: Any) -> str | None:
+    return _WEB_MEDIA_TYPES.get(Path(path).suffix.lower())
+
+
 class _ConditionalStaticFiles(StaticFiles):
     """静态文件服务：保留 ETag/304 契约，并评估 If-Match / If-Unmodified-Since。"""
 
@@ -1565,7 +1606,10 @@ class _ConditionalStaticFiles(StaticFiles):
     ) -> Response:
         request_headers = Headers(scope=scope)
         response = _ConditionalFileResponse(
-            full_path, status_code=status_code, stat_result=stat_result
+            full_path,
+            status_code=status_code,
+            stat_result=stat_result,
+            media_type=_web_media_type(full_path),
         )
         if _precondition_failed(response.headers, request_headers):
             return Response(status_code=412)
@@ -6683,10 +6727,56 @@ def create_app(model: Any = None) -> FastAPI:
             content["truncated"] = True
         return JSONResponse(status_code=422, content=content)
 
+    def _allowed_methods_for(request: Request) -> str:
+        """405 响应的 Allow：按完整路由表重算目标资源支持的方法。
+
+        FastAPI 的 APIRoute 只登记显式方法，路由层 405 的 Allow 来自第一个
+        路径部分匹配的路由：参数化路由（PUT /api/trips/{trip_id}）注册在前
+        时 /api/trips/export 的 HEAD/OPTIONS 会错误地报 ``Allow: PUT``；
+        StaticFiles 对非 GET/HEAD 直接抛 405 且完全不带 Allow。RFC 9110
+        §15.5.6 要求 405 MUST 生成 Allow 列出当前支持的方法。
+        """
+        methods: set[str] = set()
+        scope = dict(request.scope)
+        # 静态 Mount 会改写 root_path：按顶层 root 还原后再做全路径匹配
+        scope["root_path"] = request.scope.get(
+            "app_root_path", request.scope.get("root_path", "")
+        )
+        for route in request.app.router.routes:
+            match, _ = route.matches(scope)
+            if match is Match.NONE:
+                continue
+            route_methods = getattr(route, "methods", None)
+            if route_methods:
+                methods.update(route_methods)
+            elif isinstance(route, Mount) and getattr(route, "path", "") == "/static":
+                methods.update({"GET", "HEAD"})
+        return ", ".join(sorted(methods)) or "GET"
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _method_allow_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> Response:
+        # 非 405 原样委托 FastAPI 默认处理器，保持既有 detail / headers 形状
+        if exc.status_code != 405:
+            return await http_exception_handler(request, exc)
+        return JSONResponse(
+            status_code=405,
+            content={"detail": exc.detail},
+            headers={"Allow": _allowed_methods_for(request)},
+        )
+
     static_files: StaticFiles | None = None
     if STATIC_DIR.is_dir():
         static_files = _ConditionalStaticFiles(directory=STATIC_DIR)
         app.mount("/static", static_files, name="static")
+    if not (STATIC_DIR / "index.html").is_file():
+        # 不回滚启动（API 仍可用），但部署漏拷静态外壳时必须留下可查的
+        # 启动日志：/api/health 与 doctor 的版本一致性都不覆盖这一项
+        logger.warning(
+            "Web 前端静态外壳缺失：%s（/ 与 /index.html 将返回 503）",
+            STATIC_DIR / "index.html",
+        )
 
     def _cross_site_side_effect(request: Request) -> None:
         _reject_cross_site_side_effect(request)
@@ -6968,6 +7058,7 @@ def create_app(model: Any = None) -> FastAPI:
         return wrapper
 
     @app.get("/")
+    @app.get("/index.html")
     def index(request: Request) -> Response:
         # 入口页必须每次重新验证：缓存的旧 index.html 搭配新 app.js（新增
         # DOM id）会让 bindEvents 找不到元素、整页脚本中止；带 ETag /
@@ -6975,10 +7066,21 @@ def create_app(model: Any = None) -> FastAPI:
         # stat_result 必须显式传入：FileResponse 只有这样才会在本次构造时
         # 就按与实际发送一致的 mtime-size 口径设置验证器
         path = STATIC_DIR / "index.html"
+        if not path.is_file():
+            # 打包 / 部署漏拷 webapp/static 时 stat() 会抛 FileNotFoundError
+            # 变成 500 堆栈；给出可诊断的 503（与 /api/health 的就绪语义
+            # 分开，不把静态外壳缺失混进服务健康状态）
+            return Response(
+                status_code=503,
+                content="Web 前端资源缺失（webapp/static/index.html）",
+                media_type="text/plain",
+                headers={"Cache-Control": "no-store"},
+            )
         response = _ConditionalFileResponse(
             path,
             headers={"Cache-Control": "no-cache"},
             stat_result=path.stat(),
+            media_type="text/html",
         )
         if _precondition_failed(response.headers, request.headers):
             return Response(status_code=412, headers={"Cache-Control": "no-cache"})
@@ -11846,7 +11948,7 @@ def create_app(model: Any = None) -> FastAPI:
     # 轻量探活路由补 HEAD：导出 / 全库扫描 / 上游查询类 GET 的 HEAD 会完整
     # 执行端点（读库、序列化、gzip）再丢弃 body，没有探测价值——与 SSE
     # 端点同口径。
-    head_probe_paths = {"/", "/api/health", "/api/metrics", "/metrics"}
+    head_probe_paths = {"/", "/index.html", "/api/health", "/api/metrics", "/metrics"}
     for _route in app.routes:
         if getattr(_route, "path", "") not in head_probe_paths:
             continue

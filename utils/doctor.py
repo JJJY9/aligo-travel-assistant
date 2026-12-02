@@ -810,6 +810,11 @@ def check_version_consistency() -> CheckResult:
                     problems.append(f"index.html 静态资源为 {', '.join(mismatched)}")
             else:
                 problems.append("index.html 未找到 ?v= 静态资源版本")
+    elif checked:
+        # 有其它版本来源可核对（pyproject / wheel 元数据）却缺静态外壳：
+        # 部署漏拷 webapp/static 时 Web 端整体不可用（/ 返回 503），
+        # 不能报「版本一致」把问题掩盖过去
+        problems.append("webapp/static/index.html 缺失（Web 前端不可用）")
 
     if problems:
         return CheckResult(

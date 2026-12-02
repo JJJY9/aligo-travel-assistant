@@ -90,6 +90,73 @@ def test_index_page():
     print("✓ 首页可访问（新版界面）")
 
 
+def test_index_html_alias_and_static_shell_guard(monkeypatch, tmp_path):
+    """/index.html 与 / 同内容同缓存策略；静态外壳缺失时回可诊断的 503。"""
+    client = _client()
+    slash = client.get("/")
+    alias = client.get("/index.html")
+    assert alias.status_code == 200
+    assert alias.text == slash.text
+    assert alias.headers.get("cache-control") == "no-cache"
+    assert alias.headers.get("content-type", "").startswith("text/html")
+    assert client.head("/index.html").status_code == 200
+
+    from webapp import server as server_module
+
+    empty = tmp_path / "static"
+    empty.mkdir()
+    monkeypatch.setattr(server_module, "STATIC_DIR", empty)
+    broken = TestClient(create_app(model=UsageTrackingModel(_FakeModel())))
+    for path in ("/", "/index.html"):
+        response = broken.get(path)
+        assert response.status_code == 503, (path, response.status_code)
+        assert "webapp/static/index.html" in response.text
+        assert response.headers.get("cache-control") == "no-store"
+    print("✓ /index.html 别名；静态外壳缺失返回 503")
+
+
+def test_405_allow_lists_supported_methods():
+    """405 的 Allow 必须列出目标资源全部支持的方法（含静态路径）。"""
+    client = _client()
+    export = client.head("/api/trips/export")
+    assert export.status_code == 405
+    assert "GET" in (export.headers.get("allow") or ""), export.headers
+    options = client.options("/api/trips/export")
+    assert options.status_code == 405
+    assert "GET" in (options.headers.get("allow") or ""), options.headers
+    trips = client.options("/api/trips")
+    assert trips.status_code == 405
+    allow = trips.headers.get("allow") or ""
+    assert "GET" in allow and "POST" in allow, trips.headers
+    for method in ("post", "options", "delete"):
+        static = getattr(client, method)("/static/app.js")
+        assert static.status_code == 405, (method, static.status_code)
+        assert static.headers.get("allow") == "GET, HEAD", (method, static.headers)
+    print("✓ 405 Allow 列出目标资源支持的方法")
+
+
+def test_static_assets_pin_web_mime_types():
+    """平台 mimetypes 把 .js/.css 映射成别的类型时仍按标准 Web MIME 下发。"""
+    import mimetypes
+
+    old_js = mimetypes.guess_type("probe.js")[0]
+    old_css = mimetypes.guess_type("probe.css")[0]
+    try:
+        mimetypes.add_type("text/plain", ".js")
+        mimetypes.add_type("text/plain", ".css")
+        client = _client()
+        js = client.get("/static/app.js")
+        css = client.get("/static/style.css")
+        page = client.get("/")
+        assert js.headers["content-type"].startswith("text/javascript")
+        assert css.headers["content-type"].startswith("text/css")
+        assert page.headers["content-type"].startswith("text/html")
+    finally:
+        mimetypes.add_type(old_js or "text/javascript", ".js")
+        mimetypes.add_type(old_css or "text/css", ".css")
+    print("✓ 静态资源固定标准 Web MIME")
+
+
 def test_knowledge_busy_maps_to_503(monkeypatch):
     """知识库写锁超时（导入进行中）：读接口快速 503，不再挂线程等锁。"""
     from utils import knowledge_admin
@@ -22416,12 +22483,20 @@ def test_vary_and_head_encoding_metadata():
         assert "accept-encoding" in (
             identity.headers.get("vary") or ""
         ).lower(), (path, identity.headers)
-    # 小于压缩阈值的小资源仍保留正确的 identity Content-Length
-    small = client.head(
-        "/static/theme.js", headers={"Accept-Encoding": "gzip"}
-    )
-    assert small.status_code == 200
-    assert small.headers.get("content-length") is not None, small.headers
+    # 小于压缩阈值的小资源仍保留正确的 identity Content-Length。
+    # theme.js 已随代码增长超过 1KB 阈值，改用临时探针文件锁定该分支。
+    from webapp import server as server_module
+
+    tiny = Path(server_module.STATIC_DIR) / "_tiny_probe.txt"
+    tiny.write_text("hi", encoding="utf-8")
+    try:
+        small = client.head(
+            "/static/_tiny_probe.txt", headers={"Accept-Encoding": "gzip"}
+        )
+        assert small.status_code == 200
+        assert small.headers.get("content-length") == "2", small.headers
+    finally:
+        tiny.unlink()
     print("✓ 304 / HEAD 的 Vary 与编码元数据一致")
 
 
@@ -24598,16 +24673,25 @@ def test_head_range_matches_get_and_announces_encoding():
     assert "accept-encoding" in (
         head_full.headers.get("vary") or ""
     ).lower()
-    # 小于压缩阈值的资源保留 identity Content-Length（与 GET 同口径，
-    # 不硬编码字节数：Windows / Linux 的行尾转换会让文件大小不同）
-    small_identity = client.get(
-        "/static/theme.js", headers={"Accept-Encoding": "identity"}
-    )
-    small = client.head("/static/theme.js", headers={"Accept-Encoding": "gzip"})
-    assert small.headers.get("content-length") == small_identity.headers.get(
-        "content-length"
-    ), small.headers
-    assert small.headers.get("content-encoding") is None
+    # 小于压缩阈值的资源保留 identity Content-Length（与 GET 同口径）。
+    # theme.js 已随代码增长超过 1KB 阈值，用临时探针文件锁定该分支。
+    from webapp import server as server_module
+
+    tiny = Path(server_module.STATIC_DIR) / "_tiny_probe.txt"
+    tiny.write_text("hi", encoding="utf-8")
+    try:
+        small_identity = client.get(
+            "/static/_tiny_probe.txt", headers={"Accept-Encoding": "identity"}
+        )
+        small = client.head(
+            "/static/_tiny_probe.txt", headers={"Accept-Encoding": "gzip"}
+        )
+        assert small.headers.get("content-length") == small_identity.headers.get(
+            "content-length"
+        ) == "2", small.headers
+        assert small.headers.get("content-encoding") is None
+    finally:
+        tiny.unlink()
     print("✓ HEAD 的 Range/压缩元数据与 GET 同口径")
 
 
@@ -24707,3 +24791,22 @@ def test_error_responses_declare_cache_policy():
     assert api_missing.status_code == 404
     assert "no-store" in (api_missing.headers.get("cache-control") or "")
     print("✓ 404/405 显式声明缓存策略")
+
+
+def test_redirect_and_range_416_declare_cache_policy():
+    """补斜杠 307 与越界 Range 416 同样显式声明缓存策略。"""
+    client = _client()
+    redirect = client.get("/metrics/", follow_redirects=False)
+    assert redirect.status_code == 307, redirect.status_code
+    assert redirect.headers.get("cache-control") == "no-store", redirect.headers
+    for path in ("/", "/static/app.js"):
+        response = client.get(
+            path,
+            headers={"Accept-Encoding": "identity", "Range": "bytes=999999-"},
+        )
+        assert response.status_code == 416, (path, response.status_code)
+        assert "no-cache" in (response.headers.get("cache-control") or ""), (
+            path,
+            response.headers,
+        )
+    print("✓ 307 / 416 显式声明缓存策略")

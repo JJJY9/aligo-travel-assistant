@@ -2700,6 +2700,24 @@ def test_trip_form_reset_clears_field_errors():
     print("✓ 行程表单重置清除字段错误")
 
 
+def test_health_version_mismatch_notice():
+    """页面构建版本与后端不一致时提示刷新，且顶栏如实标注两侧版本。"""
+    results = _run_harness("versionMismatch")
+    first = results["mismatch"]["first"]
+    assert first["toasts"], "版本不一致必须提示刷新"
+    assert "页面版本 v1.0.0" in first["toasts"][0], first["toasts"]
+    assert "v2.0.0" in first["toasts"][0], first["toasts"]
+    assert "页面 v1.0.0" in first["title"], first["title"]
+    assert "后端 v2.0.0" in first["title"], first["title"]
+    second = results["mismatch"]["second"]
+    assert len(second["toasts"]) == 1, "同一次页面生命周期只提示一次"
+    assert results["match"]["toasts"] == [], "同版本不应提示"
+    assert results["match"]["title"].endswith("v2.0.0"), results["match"]["title"]
+    assert results["noBuild"]["toasts"] == [], "取不到构建版本时跳过比对"
+    assert results["noBuild"]["title"].endswith("v2.0.0"), results["noBuild"]["title"]
+    print("✓ 前后端版本不一致时提示刷新（同版本 / 无构建版本不提示）")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -2768,6 +2786,7 @@ if __name__ == "__main__":
     test_user_backup_import_rejects_non_utf8()
     test_user_backup_restore_reports_recovery_incomplete()
     test_chat_done_persisted_signal()
+    test_health_version_mismatch_notice()
     test_search_hit_renders_bounded_window()
     test_silent_reload_restores_expanded_window()
     test_search_failure_restores_previous_query()
