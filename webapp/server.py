@@ -38,6 +38,7 @@ from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal, NoReturn
 from zoneinfo import ZoneInfo
@@ -48,11 +49,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BeforeValidator, BaseModel, Field, ValidationError, field_validator
+from starlette.datastructures import Headers
 from starlette.middleware.gzip import (
     DEFAULT_EXCLUDED_CONTENT_TYPES,
     GZipMiddleware,
 )
 from starlette.requests import ClientDisconnect
+from starlette.responses import MalformedRangeHeader
+from starlette.staticfiles import NotModifiedResponse
 
 from agents.conversation import ConversationRuntime
 from config import (
@@ -845,11 +849,17 @@ class RequestContextMiddleware:
                     # 会暴露全部接口与参数，缓存到浏览器 / 代理没有收益
                     if not cache_values:
                         headers_list.append((b"cache-control", b"no-store"))
-                elif route_path.startswith("/static/"):
+                elif route_path == "/static" or route_path.startswith("/static/"):
                     # 静态资源每次重新验证：ETag 命中只回 304；避免
-                    # 新版 app.js 与旧 index.html 之类的混合缓存
+                    # 新版 app.js 与旧 index.html 之类的混合缓存。裸 /static
+                    # 是尾斜杠被 _route_path 归一后的 307/404，与 /api 同口径
+                    # 也要带缓存策略
                     if not cache_values:
                         headers_list.append((b"cache-control", b"no-cache"))
+                elif status_code in (404, 405) and not cache_values:
+                    # 404/405 可被共享缓存启发式缓存（RFC 9111 §4.2.2）：
+                    # docs 开关切换、路由变动后旧错误页会滞留，显式不缓存
+                    headers_list.append((b"cache-control", b"no-store"))
                 # 受管响应头一律以中间件为准：内层（未来新增的路由 / 应用级
                 # 中间件 / 异常处理器）若已设置同名头，先去重再追加，避免
                 # X-Frame-Options 出现 SAMEORIGIN + DENY 两个冲突值（浏览器
@@ -1314,16 +1324,74 @@ class SelectiveGZipMiddleware:
                 return value
         return b""
 
+    @staticmethod
+    def _weaken_etag(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        """把强 ETag 改成弱验证器（只改一次，已是 W/ 的保持原样）。"""
+        updated: list[tuple[bytes, bytes]] = []
+        for key, value in headers:
+            if key.lower() == b"etag" and not value.strip().startswith(b"W/"):
+                updated.append((key, b"W/" + value))
+            else:
+                updated.append((key, value))
+        return updated
+
+    @classmethod
+    def _gzip_variant_headers(
+        cls, headers: list[tuple[bytes, bytes]]
+    ) -> list[tuple[bytes, bytes]]:
+        """gzip 表示的验证器与 Range 元数据。
+
+        gzip 与 identity 是同一资源的两个字节级表示：同一强 ETag 同时命名
+        两者违反 RFC 9110 §8.8.1；Accept-Ranges / Last-Modified 又会让
+        If-Range 通过校验后拿到 identity 分片（Starlette 对 206 从不压缩），
+        按 gzip 偏移拼接会得到静默损坏的文件。弱 ETag 与 If-Range 的强比较
+        不匹配，续传安全退化为完整 200；If-None-Match 的弱比较不受影响。
+        """
+        filtered = [
+            (key, value)
+            for key, value in headers
+            if key.lower() not in (b"accept-ranges", b"last-modified")
+        ]
+        return cls._weaken_etag(filtered)
+
+    def _would_compress(
+        self, headers: list[tuple[bytes, bytes]]
+    ) -> bool:
+        """与 Starlette GZipResponder 同口径预测 200 响应是否会被压缩。"""
+        media_type = (
+            self._header_value(headers, b"content-type")
+            .split(b";", 1)[0]
+            .strip()
+            .lower()
+            .decode("latin-1")
+        )
+        media_types = {media_type, media_type.partition("/")[0] + "/*"}
+        if not media_types.isdisjoint(DEFAULT_EXCLUDED_CONTENT_TYPES):
+            return False
+        try:
+            length_value = int(
+                self._header_value(headers, b"content-length").strip()
+            )
+        except (TypeError, ValueError):
+            return False
+        return length_value >= self.minimum_size
+
     def _encoding_response_start(
-        self, message: dict[str, Any], canonical: bytes, method: str
+        self,
+        message: dict[str, Any],
+        canonical: bytes,
+        method: str,
+        paths_end: bool,
     ) -> dict[str, Any]:
-        """给 response.start 补 Vary，并修正协商 gzip 时的 HEAD 长度。
+        """给 response.start 补 Vary，并修正编码相关的验证器 / 长度元数据。
 
         Starlette 的 GZipResponder 只在真正压缩 body 时补 ``Vary``；304 /
         HEAD / 小于阈值的响应走未压缩分支，不会带该头（RFC 9110 §15.4.5
         要求 304 生成 200 本会发送的 Vary）。HEAD 与 GET 共用 ETag 时，
         FileResponse 还会报 identity 原始长度；GET 在同样协商下会压缩，
-        RFC 9110 §8.6 禁止 HEAD 声称不同的 Content-Length，这里省略。
+        RFC 9110 §8.6 禁止 HEAD 声称不同的 Content-Length，这里按 GET 口径
+        改写：压缩表示改用弱 ETag 并去掉 Range 元数据，HEAD 的
+        Content-Length 省略但补上与 GET 一致的 Content-Encoding。
         """
         headers = list(message.get("headers") or [])
         vary_index = None
@@ -1335,38 +1403,36 @@ class SelectiveGZipMiddleware:
                 headers[index] = (key, value + b", Accept-Encoding")
         if vary_index is None:
             headers.append((b"vary", b"Accept-Encoding"))
-        if method == "HEAD" and canonical == b"gzip":
-            content_type = (
-                self._header_value(headers, b"content-type")
-                .split(b";", 1)[0]
-                .strip()
-                .lower()
-            )
-            excluded_type = content_type in DEFAULT_EXCLUDED_CONTENT_TYPES or (
-                content_type.startswith((b"audio/", b"image/", b"video/"))
-            )
-            try:
-                length_value = int(
-                    self._header_value(headers, b"content-length").strip()
-                )
-            except (TypeError, ValueError):
-                length_value = None
-            has_encoding = bool(
-                self._header_value(headers, b"content-encoding")
-            )
-            if (
-                not has_encoding
-                and not excluded_type
-                and length_value is not None
-                and length_value >= self.minimum_size
-            ):
-                # GET 在同样协商下会压缩（或分块传输）；HEAD 报 identity
-                # 原始长度违反 RFC 9110 §8.6，省略是合法且兼容的选择
-                headers = [
-                    (key, value)
-                    for key, value in headers
-                    if key.lower() != b"content-length"
-                ]
+        try:
+            status = int(message.get("status") or 200)
+        except (TypeError, ValueError):
+            status = 200
+        has_encoding = bool(self._header_value(headers, b"content-encoding"))
+        # HEAD 的 body 为空，GZipResponder 永远走未压缩分支；按 GET 的实际
+        # 策略预判。pathsend 扩展下 GET 完全不经过压缩，不能预判。
+        head_would_compress = (
+            method == "HEAD"
+            and canonical == b"gzip"
+            and status == 200
+            and not has_encoding
+            and not paths_end
+            and self._would_compress(headers)
+        )
+        if has_encoding or head_would_compress:
+            headers = self._gzip_variant_headers(headers)
+        elif status == 304 and canonical == b"gzip":
+            # 304 没有 body / content-type，无法判断大小；统一弱化，客户端
+            # 拿 W/ 标签重验证时 StaticFiles 会剥掉 W/ 再比较，仍能命中。
+            headers = self._weaken_etag(headers)
+        if head_would_compress:
+            # GET 在同样协商下会压缩（或分块传输）：HEAD 不得报 identity
+            # 原始长度，并应带与 GET 相同的 Content-Encoding
+            headers = [
+                (key, value)
+                for key, value in headers
+                if key.lower() != b"content-length"
+            ]
+            headers.append((b"content-encoding", b"gzip"))
         updated = dict(message)
         updated["headers"] = headers
         return updated
@@ -1395,15 +1461,113 @@ class SelectiveGZipMiddleware:
             if key.lower() != b"accept-encoding"
         ] + [(b"accept-encoding", canonical)]
         method = str(scope.get("method") or "").upper()
+        # pathsend 扩展下 GZipResponder 直接透传文件发送、不会压缩：
+        # HEAD 的压缩预判必须与此一致，否则声称 gzip 而 GET 实际 identity。
+        paths_end = "http.response.pathsend" in (scope.get("extensions") or {})
 
         async def send_with_encoding_headers(message: Any) -> None:
             if message.get("type") == "http.response.start":
                 message = self._encoding_response_start(
-                    message, canonical, method
+                    message, canonical, method, paths_end
                 )
             await send(message)
 
         await self.compressed_app(scope, receive, send_with_encoding_headers)
+
+
+def _http_date(value: str) -> datetime | None:
+    """解析 HTTP-date；非法值返回 None（比较条件时按“不知道”处理）。"""
+    if not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _etag_strong_match(header_value: str, current_etag: str) -> bool:
+    """If-Match 的强比较（RFC 9110 §13.1.1）：弱标签永不匹配，* 匹配现存表示。"""
+    value = header_value.strip()
+    if value == "*":
+        return True
+    current = current_etag.strip()
+    if not current or current.startswith("W/"):
+        return False
+    return any(
+        tag.strip() == current and not tag.strip().startswith("W/")
+        for tag in value.split(",")
+        if tag.strip()
+    )
+
+
+def _precondition_failed(
+    response_headers: Any, request_headers: Any
+) -> bool:
+    """If-Match / If-Unmodified-Since 是否失败（RFC 9110 §13.1.1 / §13.1.4）。
+
+    StaticFiles 与入口页只评估 If-None-Match / If-Modified-Since；
+    If-Match 存在时按 §13.2.2 不再评估 If-Unmodified-Since。
+    """
+    if_match = request_headers.get("if-match")
+    if if_match is not None:
+        return not _etag_strong_match(if_match, response_headers.get("etag", ""))
+    unmodified_since = request_headers.get("if-unmodified-since")
+    if unmodified_since:
+        since = _http_date(unmodified_since)
+        last = _http_date(response_headers.get("last-modified", ""))
+        if since is not None and last is not None and last > since:
+            return True
+    return False
+
+
+class _ConditionalFileResponse(FileResponse):
+    """入口页 / 静态文件的 FileResponse：收紧 If-Range 与畸形 Range 语义。
+
+    - If-Range 只接受强实体标签：Last-Modified 只有秒级精度（RFC 9110
+      §8.8.2.2 视其为弱验证器），同一秒内替换文件后按日期续传会拼出
+      旧/新混合文件。
+    - 不理解的 range 单位 MUST 忽略（RFC 9110 §14.2），畸形 ranges 也按
+      无 Range 处理回完整 200；语法合法但不可满足（越界）仍由基类回 416。
+    """
+
+    def _should_use_range(self, http_if_range: str) -> bool:
+        etag = self.headers.get("etag", "")
+        return bool(etag) and http_if_range == etag and etag.startswith('"')
+
+    @classmethod
+    def _parse_range_header(
+        cls, http_range: str, file_size: int
+    ) -> list[tuple[int, int]]:
+        try:
+            return super()._parse_range_header(http_range, file_size)
+        except MalformedRangeHeader:
+            return []
+
+
+class _ConditionalStaticFiles(StaticFiles):
+    """静态文件服务：保留 ETag/304 契约，并评估 If-Match / If-Unmodified-Since。"""
+
+    def file_response(
+        self,
+        full_path: Any,
+        stat_result: os.stat_result,
+        scope: Any,
+        status_code: int = 200,
+    ) -> Response:
+        request_headers = Headers(scope=scope)
+        response = _ConditionalFileResponse(
+            full_path, status_code=status_code, stat_result=stat_result
+        )
+        if _precondition_failed(response.headers, request_headers):
+            return Response(status_code=412)
+        if self.is_not_modified(response.headers, request_headers):
+            return NotModifiedResponse(response.headers)
+        return response
 
 
 def _text_write_problem(value: object, depth: int = 0) -> str | None:
@@ -6498,7 +6662,7 @@ def create_app(model: Any = None) -> FastAPI:
 
     static_files: StaticFiles | None = None
     if STATIC_DIR.is_dir():
-        static_files = StaticFiles(directory=STATIC_DIR)
+        static_files = _ConditionalStaticFiles(directory=STATIC_DIR)
         app.mount("/static", static_files, name="static")
 
     def _cross_site_side_effect(request: Request) -> None:
@@ -6788,16 +6952,16 @@ def create_app(model: Any = None) -> FastAPI:
         # stat_result 必须显式传入：FileResponse 只有这样才会在本次构造时
         # 就按与实际发送一致的 mtime-size 口径设置验证器
         path = STATIC_DIR / "index.html"
-        response = FileResponse(
+        response = _ConditionalFileResponse(
             path,
             headers={"Cache-Control": "no-cache"},
             stat_result=path.stat(),
         )
+        if _precondition_failed(response.headers, request.headers):
+            return Response(status_code=412, headers={"Cache-Control": "no-cache"})
         if static_files is not None and static_files.is_not_modified(
             response.headers, request.headers
         ):
-            from starlette.staticfiles import NotModifiedResponse
-
             return NotModifiedResponse(response.headers)
         return response
 

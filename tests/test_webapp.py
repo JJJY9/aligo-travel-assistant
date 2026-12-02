@@ -24227,3 +24227,183 @@ def test_timestamp_memos_trim_above_byte_budget(monkeypatch):
     server_module._trim_timestamp_memos()
     assert server_module._cached_chronological_key.cache_info().currsize == 0
     print("✓ 时间戳记忆化缓存超预算清空")
+
+
+def test_gzip_representation_uses_weak_validators():
+    """gzip 与 identity 是两个表示：压缩响应弱 ETag、无 Range 元数据。"""
+    client = _client()
+    for path in ("/", "/static/app.js"):
+        identity = client.get(path, headers={"Accept-Encoding": "identity"})
+        assert identity.status_code == 200
+        strong_etag = identity.headers.get("etag")
+        assert strong_etag and not strong_etag.startswith("W/"), (
+            path,
+            identity.headers,
+        )
+        assert identity.headers.get("accept-ranges") == "bytes"
+        gz = client.get(path, headers={"Accept-Encoding": "gzip"})
+        assert gz.status_code == 200
+        weak_etag = gz.headers.get("etag")
+        assert weak_etag and weak_etag.startswith("W/"), (path, gz.headers)
+        assert gz.headers.get("accept-ranges") is None, (path, gz.headers)
+        assert gz.headers.get("last-modified") is None, (path, gz.headers)
+        assert gz.headers.get("content-encoding") == "gzip"
+        # 304 与 gzip 200 使用同一弱验证器，弱比较重验证仍能命中
+        cond = client.get(
+            path,
+            headers={"Accept-Encoding": "gzip", "If-None-Match": weak_etag},
+        )
+        assert cond.status_code == 304, (path, cond.status_code)
+        assert cond.headers.get("etag") == weak_etag
+        # gzip 变体的弱 ETag 不能通过 If-Range 强比较拿到 identity 分片
+        ranged = client.get(
+            path,
+            headers={
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=0-2047",
+                "If-Range": weak_etag,
+            },
+        )
+        assert ranged.status_code == 200, (path, ranged.status_code)
+        assert ranged.headers.get("content-encoding") == "gzip"
+    print("✓ gzip 表示使用弱 ETag 且 If-Range 不接受跨编码验证器")
+
+
+def test_head_range_matches_get_and_announces_encoding():
+    """HEAD 的 Range/压缩元数据与 GET 同口径，206 的长度不被误删。"""
+    client = _client()
+    path = "/static/app.js"
+    get_range = client.get(
+        path, headers={"Accept-Encoding": "gzip", "Range": "bytes=0-2047"}
+    )
+    head_range = client.head(
+        path, headers={"Accept-Encoding": "gzip", "Range": "bytes=0-2047"}
+    )
+    assert get_range.status_code == 206 and head_range.status_code == 206
+    assert get_range.headers.get("content-range") == head_range.headers.get(
+        "content-range"
+    )
+    assert get_range.headers.get("content-length") == head_range.headers.get(
+        "content-length"
+    ) == "2048"
+    assert get_range.headers.get("content-encoding") is None
+    assert head_range.headers.get("content-encoding") is None
+    # 非 Range 的 HEAD 200 与 GET 同口径：带 Content-Encoding、不报 identity 长度
+    get_full = client.get(path, headers={"Accept-Encoding": "gzip"})
+    head_full = client.head(path, headers={"Accept-Encoding": "gzip"})
+    assert get_full.status_code == head_full.status_code == 200
+    assert get_full.headers.get("content-encoding") == "gzip"
+    assert head_full.headers.get("content-encoding") == "gzip"
+    assert head_full.headers.get("content-length") is None, head_full.headers
+    assert "accept-encoding" in (
+        head_full.headers.get("vary") or ""
+    ).lower()
+    # 小于压缩阈值的资源保留 identity Content-Length（与 GET 同口径，
+    # 不硬编码字节数：Windows / Linux 的行尾转换会让文件大小不同）
+    small_identity = client.get(
+        "/static/theme.js", headers={"Accept-Encoding": "identity"}
+    )
+    small = client.head("/static/theme.js", headers={"Accept-Encoding": "gzip"})
+    assert small.headers.get("content-length") == small_identity.headers.get(
+        "content-length"
+    ), small.headers
+    assert small.headers.get("content-encoding") is None
+    print("✓ HEAD 的 Range/压缩元数据与 GET 同口径")
+
+
+def test_if_match_and_if_unmodified_since_preconditions():
+    """If-Match / If-Unmodified-Since 先于 If-None-Match 评估（RFC 9110）。"""
+    client = _client()
+    for path in ("/", "/static/app.js"):
+        current = client.get(path, headers={"Accept-Encoding": "identity"})
+        assert current.status_code == 200
+        etag = current.headers.get("etag")
+        matched = client.get(
+            path, headers={"Accept-Encoding": "identity", "If-Match": etag}
+        )
+        assert matched.status_code == 200, (path, matched.status_code)
+        star = client.get(
+            path, headers={"Accept-Encoding": "identity", "If-Match": "*"}
+        )
+        assert star.status_code == 200, (path, star.status_code)
+        failed = client.get(
+            path,
+            headers={
+                "Accept-Encoding": "identity",
+                "If-Match": '"definitely-not-current"',
+            },
+        )
+        assert failed.status_code == 412, (path, failed.status_code)
+        stale = client.get(
+            path,
+            headers={
+                "Accept-Encoding": "identity",
+                "If-Unmodified-Since": "Mon, 01 Jan 1990 00:00:00 GMT",
+            },
+        )
+        assert stale.status_code == 412, (path, stale.status_code)
+        # If-Match 存在时不再评估 If-Unmodified-Since，且先于 If-None-Match
+        ordered = client.get(
+            path,
+            headers={
+                "Accept-Encoding": "identity",
+                "If-None-Match": etag,
+                "If-Match": '"nope"',
+            },
+        )
+        assert ordered.status_code == 412, (path, ordered.status_code)
+        assert "no-cache" in (ordered.headers.get("cache-control") or "")
+    print("✓ If-Match / If-Unmodified-Since 先于 If-None-Match 评估")
+
+
+def test_malformed_range_falls_back_to_full_response():
+    """未知 range 单位/畸形区间按无 Range 回完整 200，越界仍 416。"""
+    client = _client()
+    for path in ("/", "/static/app.js"):
+        for value in ("items=0-3", "bytes=abc", "bytes=5-1"):
+            response = client.get(
+                path,
+                headers={"Accept-Encoding": "identity", "Range": value},
+            )
+            assert response.status_code == 200, (path, value, response.status_code)
+            assert response.headers.get("etag"), (path, value)
+        unsatisfiable = client.get(
+            path,
+            headers={"Accept-Encoding": "identity", "Range": "bytes=999999-"},
+        )
+        assert unsatisfiable.status_code == 416, (path, unsatisfiable.status_code)
+        assert (
+            unsatisfiable.headers.get("content-range") or ""
+        ).startswith("bytes */")
+        partial = client.get(
+            path,
+            headers={"Accept-Encoding": "identity", "Range": "bytes=0-3"},
+        )
+        assert partial.status_code == 206, (path, partial.status_code)
+        assert partial.headers.get("content-length") == "4"
+    print("✓ 未知/畸形 Range 忽略后回完整 200，越界仍 416")
+
+
+def test_error_responses_declare_cache_policy():
+    """404/405 也显式声明缓存策略：静态 no-cache，其余 no-store。"""
+    client = _client()
+    trailing = client.get("/static/")
+    assert trailing.status_code == 404
+    assert trailing.headers.get("cache-control") == "no-cache", trailing.headers
+    missing = client.get("/static/nope.js")
+    assert missing.status_code == 404
+    assert missing.headers.get("cache-control") == "no-cache", missing.headers
+    for path in ("/docs", "/redoc", "/openapi.json", "/nope"):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert response.headers.get("cache-control") == "no-store", (
+            path,
+            response.headers,
+        )
+    method = client.post("/")
+    assert method.status_code == 405
+    assert method.headers.get("cache-control") == "no-store", method.headers
+    api_missing = client.get("/api/nope")
+    assert api_missing.status_code == 404
+    assert "no-store" in (api_missing.headers.get("cache-control") or "")
+    print("✓ 404/405 显式声明缓存策略")
