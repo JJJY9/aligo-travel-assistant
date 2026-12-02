@@ -60,6 +60,32 @@ def test_public_bind_warns(monkeypatch, caplog):
     print("✓ 非环回监听地址给出安全警告")
 
 
+def test_startup_failure_hint_conditioned_on_api_key(monkeypatch, capsys):
+    """启动失败提示只在确实缺密钥时引导配置，否则指向 doctor。"""
+
+    def boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, "create_app", boom)
+    monkeypatch.setattr(sys, "argv", ["aligo-web"])
+
+    monkeypatch.setitem(server.LLM_CONFIG, "api_key", "sk-test")
+    with pytest.raises(SystemExit) as exc:
+        server.main()
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "启动失败：boom" in out
+    assert "请先配置 API Key" not in out
+    assert "doctor" in out
+
+    monkeypatch.setitem(server.LLM_CONFIG, "api_key", "")
+    with pytest.raises(SystemExit):
+        server.main()
+    out = capsys.readouterr().out
+    assert "请先配置 API Key" in out
+    print("✓ 启动失败提示按是否配置密钥分支")
+
+
 def test_help_output_survives_non_utf8_code_page():
     """--help 必须早于 argparse 之前切 UTF-8：非 CJK 代码页下中文帮助曾崩溃。
 
@@ -86,6 +112,7 @@ def test_help_output_survives_non_utf8_code_page():
 
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_version_flag": "需要 capsys 夹具",
+    "test_startup_failure_hint_conditioned_on_api_key": "需要 capsys 夹具",
 }
 
 if __name__ == "__main__":

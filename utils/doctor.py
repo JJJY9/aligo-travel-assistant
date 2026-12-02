@@ -1153,6 +1153,34 @@ async def check_llm_connectivity() -> CheckResult:
     return CheckResult("LLM 连通性", STATUS_FAIL, _redact_secret(message)[:150])
 
 
+def probe_data_dir(target: Path | None = None) -> str | None:
+    """探测数据根可写；可写返回 ``None``，否则返回脱敏后的原因。
+
+    与 :func:`check_data_dir` 共用同一探测口径（mkdir + 临时文件真实写），
+    ``/api/health`` 用它把「ALIGO_DATA_DIR 不可用但监控全绿」变成可见的
+    降级状态。失败原因只含脱敏后的路径与异常，不含用户数据。
+    """
+    import os
+    import tempfile
+
+    from utils.paths import default_data_root
+
+    probe_target = Path(target) if target is not None else default_data_root() / "memory"
+    try:
+        probe_target.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=probe_target, prefix=".doctor-", delete=True
+        ):
+            pass
+    except Exception as exc:  # noqa: BLE001 - 可写性检查失败属于检查结果
+        configured = os.environ.get("ALIGO_DATA_DIR") or "未设置"
+        return (
+            f"不可写：{probe_target}（ALIGO_DATA_DIR={configured}）："
+            f"{_redact_secret(exc)[:120]}"
+        )
+    return None
+
+
 def check_data_dir() -> CheckResult:
     """检查运行期数据根可写（长期记忆 / 检查点 / wheel 知识库都在这里）。
 
@@ -1161,26 +1189,12 @@ def check_data_dir() -> CheckResult:
     成功不代表可写（只读挂载 / ACL），用临时文件做一次真实写探测并自动
     删除。
     """
-    import os
-    import tempfile
-
     from utils.paths import default_data_root
 
     target = default_data_root() / "memory"
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=target, prefix=".doctor-", delete=True
-        ):
-            pass
-    except Exception as exc:  # noqa: BLE001 - 可写性检查失败属于检查结果
-        configured = os.environ.get("ALIGO_DATA_DIR") or "未设置"
-        return CheckResult(
-            "数据目录",
-            STATUS_FAIL,
-            f"不可写：{target}（ALIGO_DATA_DIR={configured}）："
-            f"{_redact_secret(exc)[:120]}",
-        )
+    problem = probe_data_dir(target)
+    if problem is not None:
+        return CheckResult("数据目录", STATUS_FAIL, problem)
     return CheckResult("数据目录", STATUS_OK, str(target))
 
 

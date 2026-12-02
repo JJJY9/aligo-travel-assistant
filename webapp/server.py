@@ -101,6 +101,7 @@ from utils.doctor import (
     STATUS_OK,
     STATUS_WARN,
     CheckResult,
+    probe_data_dir,
     run_doctor,
     skill_loadable_count,
 )
@@ -3722,6 +3723,26 @@ _skills_status_cache: dict[
 ] = {}
 _skills_status_cache_lock = threading.Lock()
 
+# 数据目录可写探测：health 会被监控高频轮询，按 60 秒 TTL 复用结果，
+# 避免每个探活请求都在数据目录写一次临时文件
+_DATA_DIR_PROBE_TTL_SEC = 60.0
+_data_dir_probe_cache: tuple[float, str | None] | None = None
+_data_dir_probe_lock = threading.Lock()
+
+
+def _data_dir_status() -> str | None:
+    """数据目录可写性（60 秒 TTL 缓存）；可写返回 None，否则返回原因。"""
+    global _data_dir_probe_cache
+    now = time.monotonic()
+    with _data_dir_probe_lock:
+        cached = _data_dir_probe_cache
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    problem = probe_data_dir(memory_dir())
+    with _data_dir_probe_lock:
+        _data_dir_probe_cache = (now + _DATA_DIR_PROBE_TTL_SEC, problem)
+    return problem
+
 
 def _skills_signature(scripts: dict[str, Path]) -> tuple[Any, ...]:
     """技能目录内容指纹：脚本 / SKILL.md 的 mtime 与大小变化即失效。"""
@@ -4628,6 +4649,10 @@ _CHAT_CAP_PREFIXES = ("聊天消息总数已达上限",)
 # 不能吞成通用「存储暂时不可用」
 _IMPORT_BUSY_PREFIXES = ("另一个导入正在进行",)
 
+# 会话构造期 OSError（数据目录不可建 / 会话存储初始化失败）：属于部署
+# 配置问题，重试不会自愈，必须给出可执行指引而不是通用「存储暂时不可用」
+_DATA_DIR_PREFIXES = ("数据目录或会话存储不可用",)
+
 
 def _persistence_failure_detail(
     exc: Exception, request_id: str | None = None
@@ -4662,6 +4687,12 @@ def _persistence_failure_detail(
     if text.startswith(_IMPORT_BUSY_PREFIXES):
         # 可重试，但保留可行动的原因（另一个导入正在进行）
         return f"另一个导入正在进行，请稍后重试{suffix}"
+    if text.startswith(_DATA_DIR_PREFIXES):
+        # 不回显原始 OSError（含本机路径）：只给可执行的排查方向
+        return (
+            "数据目录不可写或会话存储初始化失败（请检查 ALIGO_DATA_DIR "
+            f"是否指向可写目录，或运行 doctor 排查）{suffix}"
+        )
     return f"存储暂时不可用，请稍后再试{suffix}"
 
 
@@ -6191,6 +6222,15 @@ async def _get_session_marked(
 
         future.add_done_callback(_release_late)
         raise
+    except OSError as exc:
+        # 数据根不可建（错误盘符 / 只读父目录 / 普通文件）时，
+        # LongTermMemory 构造期的 mkdir 抛原始 OSError：转成统一的持久化
+        # 失败，让两个聊天端点按 503 + 归还限流额度 + 可执行提示处理
+        # （此前落到中间件兜底变成通用 500，重试还会耗尽限流额度）
+        raise MemoryPersistenceError(
+            "数据目录或会话存储不可用（请检查 ALIGO_DATA_DIR 是否可写）："
+            f"{exc}"
+        ) from exc
 
 
 async def _cancel_turn_with_budget(runtime: Any, task: "asyncio.Task[Any]") -> None:
@@ -6378,6 +6418,18 @@ def create_app(model: Any = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # 启动期数据目录探测：ALIGO_DATA_DIR 不可用时 Web 仍能启动，但
+        # 所有读写长期记忆的接口会 503——启动日志给出一条可排查的告警
+        # （不阻断启动，避免把「降级可服务」变成「起不来」）
+        try:
+            problem = await asyncio.to_thread(probe_data_dir, memory_dir())
+        except Exception as exc:  # noqa: BLE001 - 探测失败不影响启动
+            logger.debug("数据目录启动探测失败: %s", exc)
+        else:
+            if problem is not None:
+                logger.warning(
+                    "数据目录不可写，长期记忆接口将不可用：%s", problem
+                )
         yield
         # close 会取长期记忆实例锁（迟到写入持锁期间可等数十秒）：放进线程
         # 池避免停机期间冻结事件循环（总退出时长不变，连接由进程退出回收）
@@ -6756,19 +6808,34 @@ def create_app(model: Any = None) -> FastAPI:
         # 技能缺失时对话链路只剩空结果（doctor 的「技能目录」同为 fail）：
         # 健康检查不能继续报 ok，否则监控全绿而线上无法对话
         skills_ok, skills_count, skills_found, skills_loadable = _skills_status()
+        storage = describe_backends(wait_for_create=False)
+        # 数据目录不可写：JSON 长期后端的所有数据写读都会 503（README 的
+        # ALIGO_DATA_DIR 契约），健康检查不能继续报 ok。PostgreSQL 后端
+        # 不依赖本地数据目录读写用户数据，只暴露 data_dir_ok 供诊断。
+        # 失败原因不进响应体（不回显本机路径），细节在启动日志与 doctor。
+        data_dir_ok = _data_dir_status() is None
+        data_dir_blocks = not data_dir_ok and storage.get("long_term") == "json"
         return {
             # 熔断打开 / 半开说明服务已无法正常对话（半开期只有单个试探
             # 回合放行、其余对话请求 503）：健康检查不能继续报 ok
             "status": (
                 "degraded"
-                if breaker_state in ("open", "half_open") or not skills_ok
+                if breaker_state in ("open", "half_open")
+                or not skills_ok
+                or data_dir_blocks
                 else "ok"
             ),
             "circuit_breaker": breaker_state,
             "version": APP_VERSION,
             "model": LLM_CONFIG.get("model_name", ""),
             "has_api_key": bool(LLM_CONFIG.get("api_key")),
-            "storage": describe_backends(wait_for_create=False),
+            "storage": storage,
+            "data_dir_ok": data_dir_ok,
+            "data_dir_error": (
+                None
+                if data_dir_ok
+                else "数据目录不可写（请检查 ALIGO_DATA_DIR 或运行 doctor 排查）"
+            ),
             "rate_limit": rate["backend"],
             "rate_limit_configured": rate["configured"],
             "rate_limit_degraded": rate["degraded"],
@@ -7584,6 +7651,17 @@ def create_app(model: Any = None) -> FastAPI:
         # 一样剥离 NUL，否则导出→导入会静默丢片段。单遍清洗（strip_nuls）
         # 与「先 sanitize 再整树 strip_nul」逐字节等价，省一份全量深拷贝
         documents = sanitize_json(documents, strip_nuls=True)
+        if not documents:
+            # 空集合导出会产出 documents:[] 的「成功」备份，而 CLI kb-import
+            # 与 POST /api/knowledge/import 都拒绝空数组：导出→导入自检必然
+            # 失败。与 cli kb 的空集合健康门禁同口径，按不可用处理
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "知识集合为空，请运行初始化脚本写入内置知识："
+                    f"{knowledge_init_command()}"
+                ),
+            )
         # 知识库合法上限约 5 万行 ×（400 字正文 + 10×200 字元数据）：整库
         # indent=2 序列化会在内存里同时驻留整串 str 与完整 bytes（实测
         # 5000 行峰值 ~66MB，线性外推单请求 ~0.9GB），两个导出槽并发即可
@@ -11595,7 +11673,17 @@ def main() -> None:
         application = create_app()
     except Exception as exc:  # noqa: BLE001 - 启动失败时给出友好提示
         print(f"启动失败：{exc}")
-        print("请先配置 API Key（环境变量 LLM_API_KEY，或创建 config_local.py）")
+        # 与 CLI 交互模式同口径：只有确实没配置密钥时才引导配置，
+        # 否则已配置密钥的用户会被带向错误的排查方向
+        if not LLM_CONFIG.get("api_key"):
+            print(
+                "请先配置 API Key（环境变量 LLM_API_KEY，或创建 config_local.py）"
+            )
+        else:
+            print(
+                "密钥已配置，请运行 python cli.py doctor 查看环境自检；"
+                "上面的错误不是密钥缺失"
+            )
         raise SystemExit(1) from exc
 
     uvicorn.run(

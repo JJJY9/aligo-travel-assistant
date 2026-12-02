@@ -2096,12 +2096,18 @@ class AligoCLI:
         prefs = await asyncio.to_thread(
             self.memory_manager.long_term.get_preference
         )
+        visible = visible_preferences(prefs)
+        if not visible:
+            # 空账号只打印一张零数据表格会让用户分不清「没有偏好」与
+            # 「命令失败」；与一次性命令 preferences-list 的空态同口径
+            self.console.print("还没有偏好记录", style="dim")
+            return
 
         table = Table(title="用户偏好", show_header=True, header_style="bold magenta")
         table.add_column("类型", style="cyan")
         table.add_column("值", style="white")
 
-        for key, value in visible_preferences(prefs).items():
+        for key, value in visible.items():
             # 0 / False 是合法偏好值（预算为 0、不要靠窗）：真值判断会把
             # 整行藏掉，与 standalone preferences 和 Web 面板不一致；
             # 类型名与取值渲染也复用一次性命令的口径（中文标签、是 / 否），
@@ -2512,6 +2518,26 @@ def run_health_check_standalone(as_json: bool = False) -> int:
         message = (
             "缺少运行时依赖，无法执行健康检查"
             f"（{dependency_install_command()}）"
+        )
+        if as_json:
+            print(
+                json.dumps(
+                    {"ok": False, "message": message},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"FAIL: {message}")
+        return 1
+
+    if not LLM_CONFIG["api_key"]:
+        # 全新机器常见的空状态：未配置密钥时不能把 SDK 的英文
+        # Missing credentials 原文抛给首启用户（doctor 与交互模式都是
+        # 中文引导），也无需真的发起一次注定失败的探测
+        message = (
+            "未配置 API Key：请设置环境变量 LLM_API_KEY，"
+            '或创建 config_local.py（内容：API_KEY = "sk-..."）'
         )
         if as_json:
             print(
@@ -3742,6 +3768,17 @@ def run_knowledge_export_standalone(
     from utils.json_safe import sanitize_json, strip_nul
 
     documents = strip_nul(sanitize_json(documents))
+
+    if not documents:
+        # 空集合写出的 documents:[] 备份会被 kb-import / web 导入端拒绝
+        # （空数组即错误），导出→导入自检必然失败；与 cli kb 的空集合
+        # 健康门禁（退出码 1）同口径，导出端直接拒绝
+        from utils.skill_paths import knowledge_init_command
+
+        return _fail(
+            "导出失败：知识集合为空，请运行初始化脚本写入内置知识："
+            f"{knowledge_init_command()}"
+        )
 
     from datetime import datetime, timezone
 
@@ -6123,6 +6160,13 @@ def run_sessions_list_standalone(
         if needle:
             print(
                 f"用户 {user_id}：没有匹配{keyword}的{scope}会话"
+                f"（共 {total_all} 个，归档 {archived_total} 个）"
+            )
+        elif include_all:
+            # scope 为「全部」时不能拼成「没有全部会话」：空账号就是
+            # 任何会话都没有，与查询条件无关
+            print(
+                f"用户 {user_id}：没有任何会话"
                 f"（共 {total_all} 个，归档 {archived_total} 个）"
             )
         else:

@@ -3782,6 +3782,40 @@ async function scenarioA11yRound(source) {
   return results;
 }
 
+async function scenarioHistoryEmptyArchived(source) {
+  // 全部会话已归档：默认视图的空态不能再说「还没有历史对话」——
+  // 与「已归档（N）」开关、概览消息统计矛盾；可见文案与读屏播报同口径
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const renderOnce = (archivedCount, showArchived, searchQuery) => run(`(() => {
+    state.sessions = [];
+    state.sessionTotal = 0;
+    state.showArchived = ${showArchived};
+    state.searchQuery = ${JSON.stringify(searchQuery)};
+    state.sessionsLoadedQuery = ${JSON.stringify(searchQuery)};
+    state.sessionsLoadedArchived = ${showArchived};
+    state.archivedCount = ${archivedCount};
+    state.archivedMatches = 0;
+    els.history = document.createElement("div");
+    els.historyStatus = { textContent: "" };
+    renderHistory = __origRenderHistory;
+    renderHistory();
+    const empty = els.history.children.find(
+      (n) => n && String(n.className || "").includes("history-empty"),
+    );
+    return {
+      text: empty ? empty.textContent : "",
+      status: els.historyStatus.textContent,
+    };
+  })()`);
+  return {
+    all_archived: await renderOnce(3, false, ""),
+    no_archived: await renderOnce(0, false, ""),
+    search: await renderOnce(3, false, "行程"),
+    archived_view: await renderOnce(3, true, ""),
+  };
+}
+
 async function scenarioInitStale(source) {
   const env = buildEnv(source);
   return runIn(
@@ -8910,6 +8944,8 @@ async function main() {
     payload = await scenarioHealthRefresh(source);
   } else if (scenario === "a11yRound") {
     payload = await scenarioA11yRound(source);
+  } else if (scenario === "historyEmptyArchived") {
+    payload = await scenarioHistoryEmptyArchived(source);
   } else if (scenario === "webappRound") {
     payload = await scenarioWebappRound(source);
   } else if (scenario === "stopReconcileParked") {

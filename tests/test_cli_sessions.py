@@ -245,6 +245,22 @@ def test_empty_sessions(monkeypatch):
     print("✓ 无会话时正常返回")
 
 
+def test_empty_sessions_all(monkeypatch):
+    """空账号 --all 不能输出语法不通的「没有全部会话」，JSON 契约保持。"""
+    fake = _FakeStore([])
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
+    code, out = _run_list("u1", include_all=True)
+    assert code == 0
+    assert "没有全部会话" not in out
+    assert "没有任何会话" in out
+    code, out = _run_list("u1", include_all=True, query="行程")
+    assert code == 0 and "没有匹配" in out, out
+    code, out = _run_list("u1", include_all=True, as_json=True)
+    payload = json.loads(out)
+    assert payload["total"] == 0 and payload["sessions"] == []
+    print("✓ 空账号 --all 文案与 JSON 契约")
+
+
 def test_invalid_user_id(monkeypatch):
     called = {"n": 0}
 

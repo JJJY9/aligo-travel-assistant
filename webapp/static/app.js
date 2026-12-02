@@ -3321,6 +3321,19 @@ function historyRenderSignature() {
   });
 }
 
+function historyEmptyText() {
+  // 全部会话都已归档时默认视图为空：不能说「还没有历史对话」，
+  // 否则与「已归档（N）」开关和概览消息统计自相矛盾
+  if (state.showArchived) {
+    return state.searchQuery ? "没有匹配的归档会话" : "还没有归档的会话";
+  }
+  if (state.searchQuery) return "没有匹配的对话";
+  const archived = Number(state.archivedCount || 0);
+  return archived > 0
+    ? `还没有未归档的对话（已归档 ${archived} 条）`
+    : "还没有历史对话";
+}
+
 function renderHistory() {
   const focused = document.activeElement;
   const focusInfo =
@@ -3379,11 +3392,7 @@ function renderHistory() {
   if (!state.sessions.length) {
     const empty = document.createElement("div");
     empty.className = "history-empty";
-    if (state.showArchived) {
-      empty.textContent = state.searchQuery ? "没有匹配的归档会话" : "还没有归档的会话";
-    } else {
-      empty.textContent = state.searchQuery ? "没有匹配的对话" : "还没有历史对话";
-    }
+    empty.textContent = historyEmptyText();
     els.history.appendChild(empty);
     appendArchivedHint();
     announceHistoryListSummary();
@@ -3454,11 +3463,7 @@ function announceHistoryListSummary() {
   if (!aligned) return;
   let text;
   if (!state.sessions.length) {
-    if (state.showArchived) {
-      text = state.searchQuery ? "没有匹配的归档会话" : "还没有归档的会话";
-    } else {
-      text = state.searchQuery ? "没有匹配的对话" : "还没有历史对话";
-    }
+    text = historyEmptyText();
   } else {
     const shown = state.sessions.length;
     const total = Number(state.sessionTotal || shown);
