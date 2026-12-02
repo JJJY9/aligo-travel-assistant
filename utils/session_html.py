@@ -9,7 +9,7 @@ from typing import Any
 
 from utils.stored_message import render_stored_message
 from utils.session_title import DEFAULT_SESSION_TITLE, session_title_from_content
-from utils.console import strip_terminal_controls
+from utils.console import normalize_line_separators, strip_terminal_controls
 
 _TEMPLATE = """<!doctype html>
 <html lang="zh-CN">
@@ -61,7 +61,7 @@ _TEMPLATE = """<!doctype html>
 
 def _escape(text: str) -> str:
     return (
-        strip_terminal_controls(str(text))
+        strip_terminal_controls(normalize_line_separators(str(text)))
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")

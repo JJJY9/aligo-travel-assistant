@@ -764,6 +764,65 @@ def test_collection_export_parses_each_timestamp_once():
     print("✓ 合集导出每条时间戳只解析一次")
 
 
+def test_title_and_preview_truncation_respects_grapheme_clusters():
+    """按码点硬切会切开 ZWJ emoji / 组合附加符，标题与预览按字素簇截断。"""
+    from utils.session_title import (
+        normalized_preview_from_content,
+        session_title_from_content,
+    )
+
+    family = "\U0001F468‍\U0001F469‍\U0001F467‍\U0001F466"
+    assert session_title_from_content(family * 6) == family * 5
+    # 组合重音不拆开：39 个 x 后放不下完整的 é 簇时停在 39
+    assert session_title_from_content("x" * 39 + "e" + chr(0x301)) == "x" * 39
+    preview = normalized_preview_from_content("x" * 38 + family * 3, 40)
+    assert preview == "x" * 38 + "…", preview
+    print("✓ 标题 / 预览截断不切开字素簇")
+
+
+def test_invisible_title_does_not_block_fallback():
+    """纯零宽 / 双向符不构成标题：否则列表显示空白且阻断后续真实提问。"""
+    from utils.session_title import (
+        auto_title_from_messages,
+        session_title_from_content,
+    )
+
+    assert (
+        session_title_from_content(chr(0x200B) * 50 + "北京出差") == "北京出差"
+    )
+    for code_point in (0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF, 0x00AD):
+        assert session_title_from_content(chr(code_point) * 50) == ""
+    assert (
+        auto_title_from_messages(
+            [
+                {"role": "user", "content": chr(0x200B)},
+                {"role": "user", "content": "真实问题"},
+            ]
+        )
+        == "真实问题"
+    )
+    print("✓ 不可见字符不阻断标题回退")
+
+
+def test_body_normalizes_cr_and_unicode_line_separators():
+    """孤立 CR 与 U+2028 / U+2029 不能粘连词或伪造 Markdown 结构。"""
+    from utils.session_markdown import sanitize_body, sanitize_title
+
+    assert sanitize_body("北京\r上海") == "> 北京\n> 上海"
+    assert sanitize_title("北京\r上海") == "北京 上海"
+    body = sanitize_body(
+        "hi"
+        + chr(0x2028)
+        + "---"
+        + chr(0x2029)
+        + "## 伪造会话"
+    )
+    assert chr(0x2028) not in body and chr(0x2029) not in body, body
+    assert body.splitlines()[0] == "> hi"
+    assert all(line.startswith(">") for line in body.splitlines()), body
+    print("✓ 导出换行归一覆盖 CR / U+2028 / U+2029")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -807,4 +866,7 @@ if __name__ == "__main__":
     test_preview_scan_matches_join_and_stops_on_huge_message()
     test_title_scan_bounds_memory_on_long_unbroken_token()
     test_auto_title_skips_blank_user_messages()
+    test_title_and_preview_truncation_respects_grapheme_clusters()
+    test_invisible_title_does_not_block_fallback()
+    test_body_normalizes_cr_and_unicode_line_separators()
     print("\n全部通过")

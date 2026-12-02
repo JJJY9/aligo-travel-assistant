@@ -8,9 +8,26 @@
 一块，查询「住宿标准」时目标片段排不进 Top-5。
 """
 import re
+import unicodedata
 
 # 语义边界：一级章节标题（一、二、三…）、FAQ 题号（Q1:）、Markdown 标题
 _SECTION_RE = re.compile(r"^\s*(?:[一二三四五六七八九十]+、|Q\d+\s*[:：]|#{1,3}\s)")
+
+
+def _has_indexable_content(chunk: str) -> bool:
+    """分片是否含可索引内容：排除纯空白 / 标点 / 控制符。
+
+    旧实现用 ``any(char.isalnum())``，会把纯 emoji（So）、货币符号（Sc）、
+    组合符（M）分片一并丢掉——混排文档里「😀😀…」这类列表项或符号表格
+    会整段从知识库消失。标点（P）、分隔符（Z）与控制 / 格式符（C）仍然
+    不入索引，纯标点文档保持原有空结果。
+    """
+    for char in chunk:
+        if char.isspace():
+            continue
+        if unicodedata.category(char)[0] not in "PZC":
+            return True
+    return False
 
 
 def _split_long_paragraph(paragraph: str, max_chars: int) -> list[str]:
@@ -212,10 +229,11 @@ def split_text(text: str, max_chars: int = 400) -> list[str]:
     flush()
     merged = _merge_short_chunks(chunks, max_chars=max_chars)
     # 定长硬切可能产生纯空白 / 纯标点分片：没有实际内容就不该进向量库
-    # （它们同样会编码成向量并占用检索名额）；与
-    # knowledge_admin._chunk_documents 的过滤口径保持一致
+    # （它们同样会编码成向量并占用检索名额）；emoji / 符号 / 组合符是
+    # 真实内容，不能按 isalnum 误删。与 knowledge_admin._chunk_documents
+    # 的过滤口径保持一致
     return [
         chunk
         for chunk in merged
-        if chunk.strip() and any(char.isalnum() for char in chunk)
+        if chunk.strip() and _has_indexable_content(chunk)
     ]

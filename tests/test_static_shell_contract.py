@@ -250,6 +250,21 @@ def test_collapse_buttons_expose_expanded_state():
         assert target in defined, f"aria-controls 指向不存在的 id：{target}"
 
 
+def test_textarea_maxlength_uses_utf16_double_bound():
+    """maxlength 按 UTF-16 码元计：静态与动态上限均为服务端码点上限的 2 倍。"""
+    html = _read("index.html")
+    source = _read("app.js")
+    input_tag = re.search(r'<textarea[^>]*id="input"[^>]*>', html).group(0)
+    kb_tag = re.search(
+        r'<textarea[^>]*id="kbContent"[^>]*>', html, re.S
+    ).group(0)
+    assert 'maxlength="8000"' in input_tag, input_tag
+    assert 'maxlength="4000"' in kb_tag, kb_tag
+    assert "input.maxLength = CHAT_MESSAGE_MAX * 2" in source
+    assert "els.kbContent.maxLength = KB_JOINED_MAX_CHARS * 2" in source
+    print("✓ textarea maxlength 按 UTF-16 码元放大 2 倍")
+
+
 def test_rename_input_has_accessible_name():
     source = _read("app.js")
     assert "重命名会话：${session.title || \"新对话\"}（回车保存，Esc 取消）" in source

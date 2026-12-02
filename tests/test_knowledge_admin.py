@@ -4735,6 +4735,19 @@ def test_update_document_crlf_saved_from_panel_is_unchanged(monkeypatch):
     print("✓ CRLF 片段经面板保存不再误报冲突")
 
 
+def test_search_hit_covers_compat_invisible_and_nfd(monkeypatch):
+    """知识搜索：①/㎏/㈱、NFD 组合重音与零宽格式符都能命中。"""
+    from utils.knowledge_admin import _search_hit
+
+    assert _search_hit("1", "费用①项")
+    assert _search_hit("kg", "重量㎏")
+    assert _search_hit("株", "㈱东京")
+    assert _search_hit("Café", "Cafe" + chr(0x301))
+    assert _search_hit("北京", "北" + chr(0x200B) + "京住宿标准")
+    assert not _search_hit("广州", "北京住宿标准")
+    print("✓ 知识搜索覆盖兼容字符 / NFD / 零宽格式符")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -4764,6 +4777,7 @@ if __name__ == "__main__":
     for case in (
         test_list_documents_parses_sorts_and_filters,
         test_list_documents_search_ignores_metadata_keys,
+        test_search_hit_covers_compat_invisible_and_nfd,
         test_cleanup_loads_collection_outside_write_lock,
         test_update_allows_legacy_extra_metadata_keys,
         test_list_documents_pages_full_scan,

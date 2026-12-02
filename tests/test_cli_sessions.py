@@ -1742,6 +1742,31 @@ def test_session_show_allows_device_like_session_id(monkeypatch):
     assert code == 1 and "用户 ID" in out.getvalue()
     print("✓ 会话 ID 允许设备名，用户 ID 仍拒绝")
 
+def test_session_show_strips_display_format_controls(monkeypatch):
+    """打捞入口允许的会话 ID 在文本输出里剥双向 / 行分隔符，JSON 保真。"""
+    import json as _json
+
+    evil_id = "s1" + chr(0x2028) + "FAKE" + chr(0x202E)
+    store = _FakeStore([_message("user", "hi", evil_id)])
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_session_show_standalone("u1", evil_id)
+    text = out.getvalue()
+    assert code == 0, text
+    assert chr(0x2028) not in text and chr(0x202E) not in text, repr(text)
+    assert "s1FAKE" in text
+    # JSON 是身份数据，必须保留可复制 / 可删除的原始 ID
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_session_show_standalone("u1", evil_id, as_json=True)
+    data = _json.loads(out.getvalue())
+    assert code == 0 and data["session_id"] == evil_id
+    print("✓ session-show 文本输出剥离显示格式符，JSON 保真")
+
+
 def test_session_title_newline_cannot_forge_rows(monkeypatch):
     """标题里的换行不能伪造会话列表 / 详情里的行。"""
     fake_title = "标题Z\n  [置顶] fake  888 条"

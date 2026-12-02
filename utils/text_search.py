@@ -11,13 +11,16 @@ import bisect
 import re
 import unicodedata
 
+from utils.invisible_text import strip_invisible_format
+
 
 def ci_find(haystack: str, needle: str) -> int:
     """大小写不敏感查找，返回**原文**下标；未命中返回 -1。
 
     ``lower()`` 可能改变字符串长度（如土耳其语 ``İ`` 小写后是两个码点），
-    用 lower 串里的下标去切原文会让窗口整体错位；长度变化时改用正则
-    在原文上定位（re.IGNORECASE 返回的就是原文下标）。
+    用 lower 串里的下标去切原文会让窗口整体错位；改用 ``casefold``
+    （覆盖 ß→ss、连字等多字符折叠）并按逐字符折叠宽度映射回原文下标。
+    仍有未覆盖的边界（正则语义差异）时退回 ``re.IGNORECASE``。
 
     无大小写区分的关键字（中文 / 数字 / 符号）忽略大小写等价于精确查找：
     直接走 C 层 ``str.find``，不再对每条未命中的消息做 re.escape+re.search
@@ -27,10 +30,21 @@ def ci_find(haystack: str, needle: str) -> int:
         return -1
     if needle == needle.lower() == needle.upper():
         return haystack.find(needle)
-    lowered = haystack.lower()
-    index = lowered.find(needle.lower())
-    if index >= 0 and len(lowered) == len(haystack):
-        return index
+    folded_haystack = haystack.casefold()
+    folded_needle = needle.casefold()
+    index = folded_haystack.find(folded_needle) if folded_needle else -1
+    if index >= 0:
+        if len(folded_haystack) == len(haystack):
+            return index
+        # casefold 逐字符展开（ß→ss、İ→i+组合点），宽度和不变；命中的折叠
+        # 下标落在哪个原字符的展开区间内就返回该字符的原文下标。
+        position = 0
+        for original_index, char in enumerate(haystack):
+            width = len(char.casefold())
+            if position + width > index:
+                return original_index
+            position += width
+        return -1
     match = re.search(re.escape(needle), haystack, re.IGNORECASE)
     return match.start() if match else -1
 
@@ -81,9 +95,6 @@ _MARKDOWN_SNIPPET_PREFIX = re.compile(
     r"^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)"
 )
 _MARKDOWN_TABLE_SEPARATOR = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
-# 全角字母 / 数字 / 表意空格：只有这些兼容字符需要 NFKC 兜底匹配；
-# 中文常用全角标点（，：！）不在此列，避免对每条未命中消息都做 NFKC
-_FULLWIDTH_ALNUM = re.compile("[０-９Ａ-Ｚａ-ｚ　]")
 # NFKC 兜底只对不超过 2MB 的消息重排整条文本：更大的消息保持有界开销
 _NFKC_HAYSTACK_LIMIT = 2 * 1024 * 1024
 # 可见文本兜底最多探测的「首词」命中位置数：防止单条消息里首词高频出现
@@ -249,11 +260,12 @@ def _visible_match_snippet(haystack: str, needle: str, radius: int) -> str:
 
 
 def _nfkc_match_snippet(haystack: str, needle: str, radius: int) -> str:
-    """全角 / 半角兼容字符的兜底匹配（输入法全角模式与半角正文互搜）。
+    """兼容字符与不可见格式符的兜底匹配（输入法全角模式 / 零宽字符）。
 
-    只在上述精确 / 空白 / 可见文本路径全部未命中时调用：查询侧含全角
-    字母数字时 NFKC 查询本身即可命中半角正文；正文侧含全角兼容字符时
-    才重排（有长度上限），中文全角标点不在触发集合内，避免热点路径退化。
+    只在上述精确 / 空白 / 可见文本路径全部未命中时调用：查询侧含兼容字符
+    时 NFKC 查询本身即可命中；正文侧只要不是 NFKC 规范形式才重排（有长度
+    上限）。零宽空格等格式符夹在正文中间会让逐字符匹配断开，这里最后再
+    按不可见字符口径重试一次。
     """
     norm_needle = " ".join(unicodedata.normalize("NFKC", needle).split())
     if not norm_needle:
@@ -261,7 +273,9 @@ def _nfkc_match_snippet(haystack: str, needle: str, radius: int) -> str:
     candidates: list[tuple[str, str]] = []
     if norm_needle != needle:
         candidates.append((haystack, norm_needle))
-    if len(haystack) <= _NFKC_HAYSTACK_LIMIT and _FULLWIDTH_ALNUM.search(haystack):
+    if len(haystack) <= _NFKC_HAYSTACK_LIMIT and not unicodedata.is_normalized(
+        "NFKC", haystack
+    ):
         norm_hay = " ".join(
             unicodedata.normalize("NFKC", collapsed_whitespace(haystack)).split()
         )
@@ -277,6 +291,24 @@ def _nfkc_match_snippet(haystack: str, needle: str, radius: int) -> str:
         result = _visible_match_snippet(text_variant, needle_variant, radius)
         if result:
             return result
+    if len(haystack) <= _NFKC_HAYSTACK_LIMIT:
+        stripped_haystack = strip_invisible_format(haystack)
+        stripped_needle = strip_invisible_format(needle)
+        if stripped_needle and (
+            stripped_haystack != haystack or stripped_needle != needle
+        ):
+            position = ci_find(stripped_haystack, stripped_needle)
+            if position >= 0:
+                result = _snippet_from_position(
+                    stripped_haystack, stripped_needle, position, radius
+                )
+                if result:
+                    return result
+            result = _visible_match_snippet(
+                stripped_haystack, stripped_needle, radius
+            )
+            if result:
+                return result
     return ""
 
 
@@ -308,7 +340,7 @@ def visible_match_snippet(text: object, needle: str, radius: int = 36) -> str:
 
 
 def title_matches_query(title: object, needle: str) -> bool:
-    """标题是否命中查询（空白折叠 + NFKC 兜底，标题很短可整条归一）。"""
+    """标题是否命中查询（空白折叠 + NFKC / 不可见格式符兜底）。"""
     collapsed = " ".join(str(title or "").split())
     if not needle:
         return True
@@ -316,4 +348,12 @@ def title_matches_query(title: object, needle: str) -> bool:
         return True
     norm_title = " ".join(unicodedata.normalize("NFKC", collapsed).split())
     norm_needle = " ".join(unicodedata.normalize("NFKC", needle).split())
-    return ci_find(norm_title, norm_needle) >= 0
+    if ci_find(norm_title, norm_needle) >= 0:
+        return True
+    stripped_title = strip_invisible_format(norm_title)
+    stripped_needle = strip_invisible_format(norm_needle)
+    if stripped_needle and (
+        stripped_title != norm_title or stripped_needle != norm_needle
+    ):
+        return ci_find(stripped_title, stripped_needle) >= 0
+    return False

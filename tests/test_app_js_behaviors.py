@@ -2205,11 +2205,11 @@ def test_memory_sheet_backdrop_drag_does_not_close():
 def test_kb_content_limits_and_legacy_draft():
     """单分片编辑按 PUT 上限放行；404 保留的长草稿不被 2000 上限锁住。"""
     data = _run_harness("kbContentLimits")
-    assert data["edit_max"] == 20100, data
-    assert data["reset_max"] == 2000, data
-    assert data["long_edit"] == {"max": 20100, "len": 3000, "editing": 7}, data
+    assert data["edit_max"] == 40200, data
+    assert data["reset_max"] == 4000, data
+    assert data["long_edit"] == {"max": 40200, "len": 3000, "editing": 7}, data
     after = data["after_404"]
-    assert after["max"] == 20100 and after["len"] == 3000, data
+    assert after["max"] == 40200 and after["len"] == 3000, data
     assert after["editing"] is None, data
     assert any("可重新添加" in item for item in after["toasts"]), after
     blocked = data["add_blocked"]

@@ -283,6 +283,17 @@ def test_normalize_date_defaults_to_request_clock():
     print("✓ normalize_date 缺省与请求时钟同口径")
 
 
+def test_date_accepts_fullwidth_separators():
+    """输入法全角模式下的日期分隔符（－／．）与半角同口径。"""
+    from utils.entity_normalize import normalize_date
+
+    for separator in ("－", "／", "．"):
+        text = "２０２６" + separator + "０３" + separator + "１２"
+        assert normalize_date(text) == "2026-03-12", text
+    assert normalize_date("2026年3月12日") == "2026-03-12"
+    print("✓ 全角日期分隔符与半角同口径")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -303,4 +314,5 @@ if __name__ == "__main__":
     test_event_range_containing_today_across_new_year()
     test_truncated_iso_dates_are_rejected_not_folded()
     test_normalize_date_defaults_to_request_clock()
+    test_date_accepts_fullwidth_separators()
     print("\n全部通过")

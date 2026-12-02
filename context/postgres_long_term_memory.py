@@ -28,6 +28,7 @@ from utils.chat_import import (
     session_dedupe_key,
 )
 from utils.errors import MemoryPersistenceError, PartialImportError
+from utils.entity_normalize import normalize_city
 from utils.log_redact import redact_secret
 from utils.preference_values import (
     canonical_preference_value,
@@ -3221,9 +3222,10 @@ class PostgresLongTermMemory:
                 continue
             if not _trip_start_is_valid(start_date):
                 continue
-            # 与 JSON 后端 / 到访城市同口径：前导 / 尾部空白折叠后再计数，
-            # 备份保真保留的 " 上海" 与 "上海" 合并成同一目的地
-            key = str(destination).strip()
+            # 与 JSON 后端 / 到访城市同口径：按城市身份口径（strip +
+            # 行政后缀）计数，备份保真的 " 上海" 与「杭州市」合并成同一
+            # 目的地，避免面板出现两条同名 chip
+            key = normalize_city(destination)
             if not key:
                 continue
             counts[key] = counts.get(key, 0) + 1

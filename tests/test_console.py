@@ -689,6 +689,36 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_auto_decode_input_textio_properties": "需要 tmp_path 夹具",
 }
 
+def test_display_format_controls_cover_all_invisible_cf():
+    """显示层剥离覆盖 Unicode Tag / 简写 / 乐谱等默认忽略格式符。"""
+    from utils.console import strip_display_format_controls
+
+    for code_point in (
+        0x180E,
+        0x2061,
+        0x2064,
+        0x206A,
+        0x206F,
+        0x1BCA0,
+        0x1D173,
+        0xFFF9,
+        0xFFFB,
+        0xE0001,
+        0xE0041,
+        0xE007F,
+    ):
+        assert (
+            strip_display_format_controls("a" + chr(code_point) + "b") == "ab"
+        ), hex(code_point)
+    # 文字整形 / emoji ZWJ 序列必须保留
+    family = "👨‍👩‍👧"
+    assert strip_display_format_controls("a" + chr(0x200C) + "b") == (
+        "a" + chr(0x200C) + "b"
+    )
+    assert strip_display_format_controls(family) == family
+    print("✓ 显示层剥离覆盖 Tag / 简写 / 乐谱格式符，保留 ZWJ")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -740,6 +770,7 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_utf16_readline_uses_single_chunk_reads()
+    test_display_format_controls_cover_all_invisible_cf()
     test_pythonutf8_mode_gbk_pipe_decoded_in_subprocess()
     test_gbk_utf8_ambiguous_first_line_is_rejected()
     test_gbk_ambiguity_on_later_lines_warns_once()

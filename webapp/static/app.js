@@ -586,10 +586,17 @@ function capAtCodePointBoundary(text, max) {
 // 提问长度按码点计数（服务端同口径）。先做 O(1) 上界：UTF-16 长度超过
 // 两倍上限时码点数必然超限，无需把整段（重新生成时可能来自备份恢复的
 // 超大历史提问）展开成码点数组
-function exceedsChatMessageLimit(text) {
+function exceedsCodePointLimit(text, limit) {
+  // 先按 UTF-16 长度做 O(1) 上界判断（每个码点最多 2 个码元），只在接近
+  // 上限时才展开 Array.from 精确计数：星面字符（emoji 等）在浏览器里
+  // 占 2 个码元，直接用 String.length 会把 2000 个 emoji 当成 4000 字。
   const source = String(text == null ? "" : text);
-  if (source.length > CHAT_MESSAGE_MAX * 2) return true;
-  return Array.from(source).length > CHAT_MESSAGE_MAX;
+  if (source.length > limit * 2) return true;
+  return Array.from(source).length > limit;
+}
+
+function exceedsChatMessageLimit(text) {
+  return exceedsCodePointLimit(text, CHAT_MESSAGE_MAX);
 }
 
 function clockNow() {
@@ -1238,7 +1245,7 @@ function startEditUserNode(node, originalText) {
   form.className = "user-edit-form";
   const input = document.createElement("textarea");
   input.className = "user-edit-input";
-  input.maxLength = 4000;
+  input.maxLength = CHAT_MESSAGE_MAX * 2;
   input.value = originalText;
   input.dataset.saving = "0";
   input.setAttribute("aria-label", "编辑提问");
@@ -2139,9 +2146,10 @@ async function importTripsFromFile(file) {
       toast("文件为空，没有可导入的行程");
       return;
     }
-    if (text.length > 500_000) {
-      // 与 POST /api/trips/import 的 content 上限一致（50 万字符：
-      // JSON 序列化后中文约 1.5 MB，仍在 2 MB 请求体上限内）
+    if (exceedsCodePointLimit(text, 500_000)) {
+      // 与 POST /api/trips/import 的 content 上限一致（50 万字符：按码点
+      // 计，emoji 不被 UTF-16 码元双倍计数；JSON 序列化后中文约 1.5 MB，
+      // 仍在 2 MB 请求体上限内）
       toast("文件过大（超过 50 万字符），请拆分后再导入");
       return;
     }
@@ -6398,6 +6406,9 @@ function normalizeISODate(value) {
   // ASCII，不转就出现「后端算进行中、前端无徽标」
   const text = String(value || "")
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/－/g, "-")
+    .replace(/／/g, "/")
+    .replace(/．/g, ".")
     .trim();
   const match = text.match(
     /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$/,
@@ -8495,7 +8506,7 @@ async function startEditKnowledge(doc) {
   // 编辑路径（单分片与多分片）都是整份 PUT：上限统一按 JOINED_MAX_CHARS。
   // 单分片仍按 2000 限制时，把短片段扩充成长文档会在粘贴时被浏览器静默
   // 截断、保存却提示成功，超出部分无任何提示地丢失
-  els.kbContent.maxLength = KB_JOINED_MAX_CHARS;
+  els.kbContent.maxLength = KB_JOINED_MAX_CHARS * 2;
   els.kbContent.placeholder =
     groupParts > 1
       ? `正在编辑整份文档（${groupParts} 片），保存后整组替换`
@@ -8529,8 +8540,11 @@ function resetKnowledgeForm({ clear = true } = {}) {
   // 404 / 保存失败会保留超长草稿（clear=false）：按保留内容恢复上限，
   // 否则 textarea 显示 3000 字却被 maxLength=2000 锁住、打字被拦
   const retained = clear ? "" : els.kbContent.value;
+  // maxlength 按 UTF-16 码元计：上限统一放大 2×，让按码点计的星面字符
+  // 不被浏览器提前截断；是否算「超长草稿」仍按码点判断
+  const retainedChars = Array.from(retained).length;
   els.kbContent.maxLength =
-    retained.length > KB_ADD_MAX_CHARS ? KB_JOINED_MAX_CHARS : KB_ADD_MAX_CHARS;
+    (retainedChars > KB_ADD_MAX_CHARS ? KB_JOINED_MAX_CHARS : KB_ADD_MAX_CHARS) * 2;
   els.kbContent.placeholder = "新增知识片段，例如：一线城市住宿标准为每晚 600 元";
   els.kbSubmit.textContent = "添加片段";
   els.kbCancel.hidden = true;
@@ -8569,14 +8583,16 @@ async function addKnowledgeDocument(event) {
   const editingGroupParts = state.kbEditingGroupParts;
   // 新增路径的 2000 字上限不能只靠 textarea 的 maxlength：404 / 保存失败
   // 保留下来的超长编辑草稿会被 resetKnowledgeForm 恢复成可编辑（>2000），
-  // 作为新增提交时只得到服务端英文 422。这里按真实正文再拦一次
-  if (!editingId && content.length > KB_ADD_MAX_CHARS) {
+  // 作为新增提交时只得到服务端英文 422。这里按真实正文再拦一次（按码点
+  // 计数，与服务端 Pydantic max_length 同口径）
+  const contentChars = Array.from(content).length;
+  if (!editingId && contentChars > KB_ADD_MAX_CHARS) {
     markFieldError(
       els.kbContent,
-      `新增片段最多 ${KB_ADD_MAX_CHARS} 字（当前 ${content.length} 字），请拆分为多条后添加`,
+      `新增片段最多 ${KB_ADD_MAX_CHARS} 字（当前 ${contentChars} 字），请拆分为多条后添加`,
     );
     toast(
-      `新增片段最多 ${KB_ADD_MAX_CHARS} 字（当前 ${content.length} 字），请拆分为多条后添加`,
+      `新增片段最多 ${KB_ADD_MAX_CHARS} 字（当前 ${contentChars} 字），请拆分为多条后添加`,
     );
     return;
   }

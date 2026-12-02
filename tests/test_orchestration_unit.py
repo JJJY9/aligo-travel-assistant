@@ -671,6 +671,34 @@ def test_retry_cache_reuses_completed_agents():
     print("✓ 整轮重试复用已完成智能体，仅重跑失败者")
 
 
+def test_agent_failure_log_strips_terminal_and_line_controls(caplog):
+    """上游错误体里的 ESC / C1 / U+2028 不能注入日志行或终端。"""
+    import logging
+
+    from agents.orchestration_agent import OrchestrationAgent
+
+    payload = (
+        "\x1b]52;c;ZXZpbA==\x07" + chr(0x2028) + "\x9b31mFAKE"
+    )
+
+    class Boom(_StubAgent):
+        async def reply(self, x):
+            raise RuntimeError(payload)
+
+    orchestrator = OrchestrationAgent(agent_registry={"boom": Boom("boom")})
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            orchestrator.reply(
+                _intent([{"agent_name": "boom", "priority": 1}])
+            )
+        )
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    for control in ("\x1b", "\x07", chr(0x2028), "\x9b"):
+        assert control not in text, repr(text)
+    assert "FAKE" in text, repr(text)
+    print("✓ 智能体失败日志剥离 ESC / C1 / U+2028")
+
+
 def test_retry_cache_reruns_downstream_when_upstream_result_changes():
     """上游由失败重跑为成功时，下游不能复用基于失败上游的旧结果。"""
     calls = {"event": 0, "plan": 0, "budget": 0}
