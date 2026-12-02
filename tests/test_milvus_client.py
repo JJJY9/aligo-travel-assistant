@@ -8,6 +8,7 @@ Milvus 客户端工具测试（无需 pymilvus / 网络）
 """
 import os
 import sys
+import threading
 
 import pytest
 
@@ -121,6 +122,126 @@ def test_client_creation_retry_failure_propagates(monkeypatch):
     finally:
         mc.reset_milvus_client(path)
     print("✓ 重试仍失败时向上抛出，不缓存坏客户端")
+
+
+def test_failure_cooldown_skips_repeated_creation(monkeypatch):
+    """库打不开时冷却期内不再逐请求重试（此前每个请求至少 0.5s）。"""
+    from utils import milvus_client as mc
+
+    calls = {"n": 0}
+
+    def always_fail(db_path):
+        calls["n"] += 1
+        raise RuntimeError("still locked")
+
+    monkeypatch.setattr(mc, "_create_client", always_fail)
+    monkeypatch.setattr(mc.time, "sleep", lambda _seconds: None)
+
+    path = "cooldown-test.db"
+    try:
+        with pytest.raises(RuntimeError, match="still locked"):
+            mc.get_milvus_client(path)
+        assert calls["n"] == 2, "一次创建 + 一次重试"
+        with pytest.raises(RuntimeError, match="still locked"):
+            mc.get_milvus_client(path)
+        assert calls["n"] == 2, "冷却期内必须直接失败，不得再次创建"
+        # reset 清冷却：重连路径复位后应立即允许重新尝试
+        mc.reset_milvus_client(path)
+
+        class _Client:
+            def close(self):
+                pass
+
+        monkeypatch.setattr(mc, "_create_client", lambda _path: _Client())
+        assert isinstance(mc.get_milvus_client(path), _Client)
+    finally:
+        mc.reset_milvus_client(path)
+        mc.shutdown_milvus_clients()
+    print("✓ 创建失败进入冷却，reset 后立即恢复")
+
+
+def test_client_creation_is_single_flight(monkeypatch):
+    """并发首载只放行一个创建者，其余等待并复用同一客户端。"""
+    from utils import milvus_client as mc
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    class _Client:
+        def close(self):
+            pass
+
+    def fake_create(db_path):
+        calls.append(db_path)
+        started.set()
+        assert release.wait(5), "测试没有及时放行创建"
+        return _Client()
+
+    monkeypatch.setattr(mc, "_create_client", fake_create)
+
+    path = "single-flight-test.db"
+    results = []
+
+    def worker():
+        results.append(mc.get_milvus_client(path))
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    try:
+        for thread in threads:
+            thread.start()
+        assert started.wait(5), "创建者没有启动"
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        assert len(results) == 5
+        assert all(result is results[0] for result in results)
+        assert calls == [path], f"只允许一次真实创建，实际 {calls}"
+    finally:
+        release.set()
+        mc.reset_milvus_client(path)
+        mc.shutdown_milvus_clients()
+    print("✓ 并发首载单飞，只创建一次")
+
+
+def test_watermark_migrates_across_client_reset(monkeypatch):
+    """自动重连换新客户端后，已删除的高位 id 不得重新发放。"""
+    from utils import milvus_client as mc
+
+    class _Client:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def load_collection(self, name):
+            pass
+
+        def query(self, **kwargs):
+            return list(self.rows)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mc, "_release_local_server", lambda _path: None)
+
+    path = "watermark-reset-test.db"
+    first = _Client([{"id": 7}])
+    monkeypatch.setattr(mc, "_create_client", lambda _path: first)
+    try:
+        assert mc.get_milvus_client(path) is first
+        assert mc.next_entity_id(first, "knowledge") == 8
+        mc.record_used_entity_id(first, "knowledge", 10)
+        mc.reset_milvus_client(path)
+
+        second = _Client([])
+        monkeypatch.setattr(mc, "_create_client", lambda _path: second)
+        assert mc.get_milvus_client(path) is second
+        assert mc.next_entity_id(second, "knowledge") == 11, (
+            "reset 后水位必须迁移：10 已登记，下一批 id 从 11 起"
+        )
+    finally:
+        mc.reset_milvus_client(path)
+        mc.shutdown_milvus_clients()
+    print("✓ 重连后 id 水位延续，不复用已删除的高位 id")
 
 
 def test_large_collection_paginates_beyond_query_limit():
@@ -341,6 +462,9 @@ if __name__ == "__main__":
     for patched_case in (
         test_client_creation_retries_transient_failure,
         test_client_creation_retry_failure_propagates,
+        test_failure_cooldown_skips_repeated_creation,
+        test_client_creation_is_single_flight,
+        test_watermark_migrates_across_client_reset,
         test_client_uses_dedicated_connection_on_pymilvus3,
         test_milvus_locked_error_has_actionable_message,
         test_lock_probe_detects_and_releases,

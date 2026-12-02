@@ -4932,7 +4932,7 @@ def test_probe_embedding_model_path_fallback(monkeypatch):
         staticmethod(lambda value: True),
     )
     monkeypatch.setattr(
-        em, "get_embedding_model", lambda path: calls.append(path) or object()
+        em, "get_embedding_model", lambda path, **_kwargs: calls.append(path) or object()
     )
     monkeypatch.setattr(em, "embedding_dimension", lambda model: 512)
     module._probe_embedding_model()

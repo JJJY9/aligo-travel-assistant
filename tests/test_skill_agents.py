@@ -2636,7 +2636,7 @@ def test_rag_requires_initialized_knowledge_base(monkeypatch, tmp_path):
     # CI 未安装 RAG 可选依赖：构造函数会在依赖分支提前返回，这里按已安装处理
     monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
     monkeypatch.setattr(
-        module, "get_embedding_model", lambda name: _RagFakeEmbedding()
+        module, "get_embedding_model", lambda name, **_kwargs: _RagFakeEmbedding()
     )
     monkeypatch.setattr(
         module, "get_milvus_client", lambda path: _RagFakeClient()
@@ -2661,7 +2661,7 @@ def test_rag_empty_collection_not_available(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
     loaded = []
 
-    def _should_not_load(name):
+    def _should_not_load(name, **_kwargs):
         loaded.append(name)
         raise AssertionError("空集合不能加载（或联网下载）嵌入模型")
 
@@ -2689,12 +2689,12 @@ def test_rag_stats_failure_fails_open(monkeypatch, tmp_path):
     module = _load_skill_module("ask-question")
     monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
     monkeypatch.setattr(
-        module, "get_embedding_model", lambda name: _RagFakeEmbedding()
+        module, "get_embedding_model", lambda name, **_kwargs: _RagFakeEmbedding()
     )
     client = _RagFakeClient()
     client.exists = True
 
-    def _boom(name):
+    def _boom(name, **_kwargs):
         raise RuntimeError("stats down")
 
     client.get_collection_stats = _boom
@@ -2762,7 +2762,7 @@ def test_rag_explicit_embedding_model_id_not_replaced(monkeypatch, tmp_path):
     (tmp_path / "milvus_lite.db").write_bytes(b"")
     captured = {}
 
-    def fake_get_embedding_model(name):
+    def fake_get_embedding_model(name, **_kwargs):
         captured["name"] = name
         return _RagFakeEmbedding()
 
@@ -2796,7 +2796,7 @@ def test_rag_existing_db_without_collection_not_created(monkeypatch, tmp_path):
     module = _load_skill_module("ask-question")
     monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
     monkeypatch.setattr(
-        module, "get_embedding_model", lambda name: _RagFakeEmbedding()
+        module, "get_embedding_model", lambda name, **_kwargs: _RagFakeEmbedding()
     )
     client = _RagFakeClient()
     monkeypatch.setattr(module, "get_milvus_client", lambda path: client)
@@ -2814,7 +2814,7 @@ def test_rag_missing_collection_skips_model_load(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
     loaded = []
 
-    def _boom(name):
+    def _boom(name, **_kwargs):
         loaded.append(name)
         raise RuntimeError("model download failed")
 
@@ -3774,7 +3774,7 @@ def test_rag_collection_created_once(monkeypatch, tmp_path):
     (tmp_path / "milvus_lite.db").write_bytes(b"")
     client = _RagFakeClient()
     monkeypatch.setattr(
-        module, "get_embedding_model", lambda name: _RagFakeEmbedding()
+        module, "get_embedding_model", lambda name, **_kwargs: _RagFakeEmbedding()
     )
     monkeypatch.setattr(module, "get_milvus_client", lambda path: client)
     module.RAGKnowledgeAgent(

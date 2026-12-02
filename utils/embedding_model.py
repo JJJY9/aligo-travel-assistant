@@ -299,8 +299,13 @@ def configured_embedding_problem() -> str | None:
     )
 
 
-def get_embedding_model(model_path: str) -> Any:
+def get_embedding_model(model_path: str, cache_key: str | None = None) -> Any:
     """返回共享的 SentenceTransformer（首次调用时加载并缓存）。
+
+    ``cache_key`` 是「模型身份」（通常是 RAG_CONFIG 里的原始配置值）：同一
+    配置在本地目录补下载前后会解析成 HF 模型 ID 或绝对路径，若按实际加载
+    来源做键，会在运行期加载第二份相同权重（约 90 MB）。调用方传入配置
+    身份即可始终命中同一缓存项；省略时沿用 ``str(model_path)``。
 
     加载失败在冷却窗口（30 秒）内直接按上次错误快速失败，避免每个请求
     都重跑一次完整的加载 / 下载。并发首载的其它线程最多排队
@@ -308,7 +313,7 @@ def get_embedding_model(model_path: str) -> Any:
     「加载中」，不写失败冷却），避免把唯一 RAG 加载 worker 与请求线程
     无界钉在分钟级下载上。
     """
-    key = str(model_path)
+    key = str(cache_key) if cache_key is not None else str(model_path)
     model = _MODELS.get(key)
     if model is not None:
         return model
@@ -329,9 +334,9 @@ def get_embedding_model(model_path: str) -> Any:
                 del _FAILURES[key]
             from sentence_transformers import SentenceTransformer
 
-            logger.info("Loading shared embedding model: %s", key)
+            logger.info("Loading shared embedding model: %s", model_path)
             try:
-                model = SentenceTransformer(key)
+                model = SentenceTransformer(str(model_path))
             except Exception as exc:
                 _FAILURES[key] = (time.monotonic(), str(exc))
                 raise

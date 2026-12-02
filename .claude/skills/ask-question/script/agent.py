@@ -337,8 +337,12 @@ class RAGKnowledgeAgent(AgentBase):
             )
             model_path_or_id = "BAAI/bge-small-zh-v1.5"
         logger.info(f"Loading embedding model: {model_path_or_id}")
-        # 进程内共享同一份嵌入模型：每个会话各建一份会重复占用 ~90 MB
-        self.embedding_model = get_embedding_model(model_path_or_id)
+        # 进程内共享同一份嵌入模型：每个会话各建一份会重复占用 ~90 MB。
+        # 缓存身份用配置值而不是解析结果：本地模型目录补下载前后同一配置会
+        # 解析成 HF ID / 绝对路径，按来源做键会重复加载同一份权重
+        self.embedding_model = get_embedding_model(
+            model_path_or_id, cache_key=str(embedding_model)
+        )
         # sentence-transformers 6.x 更名 get_embedding_dimension：统一走兼容 helper
         dim = embedding_dimension(self.embedding_model)
         if dim is None:

@@ -62,6 +62,37 @@ def test_dimension_unknown_or_broken_returns_none():
     print("✓ 缺失 / 异常 / 非法返回值按未知处理")
 
 
+def test_cache_key_unifies_hf_id_and_local_path(monkeypatch):
+    """同一配置身份先解析到 HF ID、后解析到本地路径时只加载一份模型。"""
+    embedding_model.reset_embedding_models()
+    constructed = []
+
+    class Fake:
+        def __init__(self, path):
+            constructed.append(path)
+
+        def get_embedding_dimension(self):
+            return 512
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = Fake  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+    try:
+        first = embedding_model.get_embedding_model(
+            "BAAI/bge-small-zh-v1.5", cache_key="data/models/bge-small-zh-v1.5"
+        )
+        second = embedding_model.get_embedding_model(
+            "D:/models/bge-small-zh-v1.5",
+            cache_key="data/models/bge-small-zh-v1.5",
+        )
+        assert first is second, "同一配置身份必须命中同一缓存项"
+        assert constructed == ["BAAI/bge-small-zh-v1.5"], constructed
+        assert embedding_model.peek_embedding_dim() == 512
+    finally:
+        embedding_model.reset_embedding_models()
+    print("✓ 同一配置身份只加载一份嵌入模型")
+
+
 def test_peek_uses_new_method(monkeypatch):
     """peek_embedding_dim 同样走兼容 helper（只提供新名也能探测）。"""
     embedding_model.reset_embedding_models()
@@ -203,6 +234,11 @@ if __name__ == "__main__":
     test_dimension_prefers_new_method()
     test_dimension_falls_back_to_old_method()
     test_dimension_unknown_or_broken_returns_none()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_cache_key_unifies_hf_id_and_local_path(mp)
+    finally:
+        mp.undo()
     mp = pytest.MonkeyPatch()
     try:
         test_peek_uses_new_method(mp)

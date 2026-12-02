@@ -994,6 +994,68 @@ def test_health_data_dir_probe_cached(monkeypatch):
     print("✓ 数据目录探测按 TTL 缓存")
 
 
+def test_data_dir_probe_cached_per_directory(monkeypatch, tmp_path):
+    """运行期切换数据根后旧目录的探测结果不能回答新目录。"""
+    from webapp import server as server_module
+
+    calls = []
+
+    def probe(target=None):
+        calls.append(str(target))
+        return None
+
+    monkeypatch.setattr(server_module, "probe_data_dir", probe)
+    monkeypatch.setattr(server_module, "_data_dir_probe_cache", None)
+    first = tmp_path / "memory-a"
+    second = tmp_path / "memory-b"
+    monkeypatch.setattr(server_module, "memory_dir", lambda: first)
+    assert server_module._data_dir_status() is None
+    assert server_module._data_dir_status() is None
+    assert calls == [str(first)], calls
+    monkeypatch.setattr(server_module, "memory_dir", lambda: second)
+    assert server_module._data_dir_status() is None
+    assert calls == [str(first), str(second)], "切换目录后必须重新探测"
+    print("✓ 数据目录探测按目录分键")
+
+
+def test_data_dir_probe_is_single_flight(monkeypatch, tmp_path):
+    """慢盘上并发健康抓取只执行一次阻塞探测。"""
+    from webapp import server as server_module
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def probe(target=None):
+        calls.append(str(target))
+        started.set()
+        assert release.wait(5), "测试没有及时放行探测"
+        return None
+
+    monkeypatch.setattr(server_module, "probe_data_dir", probe)
+    monkeypatch.setattr(server_module, "_data_dir_probe_cache", None)
+    monkeypatch.setattr(server_module, "memory_dir", lambda: tmp_path)
+
+    results = []
+
+    def worker():
+        results.append(server_module._data_dir_status())
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        assert started.wait(5), "探测者没有启动"
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        assert calls == [str(tmp_path)], f"只允许一次真实探测，实际 {calls}"
+        assert results == [None, None, None, None], results
+    finally:
+        release.set()
+    print("✓ 数据目录探测单飞，并发请求不再各自写盘")
+
+
 def test_lifespan_warns_when_data_dir_unwritable(monkeypatch, caplog):
     """启动期探测数据目录：不可写时只记一条告警，不阻断启动。"""
     from webapp import server as server_module
@@ -15070,6 +15132,32 @@ def test_session_lru_skips_in_use_sessions():
     print("✓ 会话 LRU 跳过在用会话 / 全部在用容量拒绝 / 泄漏回收")
 
 
+def test_idle_sessions_are_evicted_and_touched_on_hit():
+    """空闲超过 TTL 的会话被回收；命中会话会刷新空闲计时。"""
+    state = create_app(model=UsageTrackingModel(_FakeModel())).state.aligo
+    closed = []
+    idle = state.get_session("u-idle", "old")
+    idle.close = lambda: closed.append(idle)
+    busy = state.get_session("u-idle", "busy", True)
+    busy.close = lambda: closed.append(busy)
+
+    stale_at = idle.last_used_at - state.session_idle_ttl_sec - 1
+    idle.last_used_at = stale_at
+    assert state.get_session("u-idle", "old") is idle
+    assert idle.last_used_at > stale_at, "命中必须刷新空闲计时"
+
+    idle.last_used_at -= state.session_idle_ttl_sec + 1
+    busy.last_used_at -= state.session_idle_ttl_sec + 1
+    state.get_session("u-idle", "fresh")
+    assert state._session_key("u-idle", "old") not in state.sessions
+    assert idle in closed, "空闲回收同样要 close"
+    assert state._session_key("u-idle", "busy") in state.sessions, (
+        "在用会话不能被空闲回收"
+    )
+    busy.end_turn()
+    print("✓ 空闲会话按 TTL 回收，命中刷新计时")
+
+
 def test_session_capacity_postcheck_rejects_after_construction(monkeypatch):
     """预检放行后构造期间槽位被并发占满：复检拒绝、缓存不污染并回收候选。"""
     from webapp import server as server_module
@@ -20059,6 +20147,9 @@ def test_quarantine_probe_runs_outside_sessions_lock(monkeypatch):
         def _evict_over_limit_locked(self, key, evicted):
             pass
 
+        def _evict_idle_locked(self, key, evicted):
+            pass
+
     app_state = _StubApp()
 
     class _FakeSession:
@@ -23030,7 +23121,7 @@ def test_cached_archived_count_reuses_sessions_cache(monkeypatch):
 
 
 def test_sessions_base_cache_ttl_and_budget_eviction(monkeypatch):
-    """会话聚合缓存按空闲 TTL 失效、按总字节预算逐出 LRU 头。"""
+    """会话聚合缓存按写入时间兜底失效、按总字节预算逐出 LRU 头。"""
     from webapp import server as server_module
 
     data_a = _sessions_cache_test_data("s-a", archived=False)
@@ -23040,7 +23131,7 @@ def test_sessions_base_cache_ttl_and_budget_eviction(monkeypatch):
         first, _ = server_module._sessions_base_for_user("u-a", data_a, "exclude")
         monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_TTL_SEC", -1.0)
         fresh, _ = server_module._sessions_base_for_user("u-a", data_a, "exclude")
-        assert fresh is not first, "空闲 TTL 过期后必须重新聚合"
+        assert fresh is not first, "超过时间兜底后必须重新聚合"
         monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_TTL_SEC", 1800.0)
         monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_BUDGET_BYTES", 1)
         server_module._sessions_base_for_user("u-b", data_b, "exclude")
@@ -23050,7 +23141,45 @@ def test_sessions_base_cache_ttl_and_budget_eviction(monkeypatch):
         )
     finally:
         server_module._SESSIONS_BASE_CACHE.clear()
-    print("✓ 会话聚合缓存有 TTL 与总字节预算")
+    print("✓ 会话聚合缓存有时间兜底与总字节预算")
+
+
+def test_sessions_query_cache_slots_are_fair(monkeypatch):
+    """单个用户的搜索键击不能逐出其他用户的基础聚合槽位。"""
+    from webapp import server as server_module
+
+    server_module._SESSIONS_BASE_CACHE.clear()
+    try:
+        data_a = _sessions_cache_test_data("s-a", archived=False)
+        data_b = _sessions_cache_test_data("s-b", archived=False)
+        server_module._sessions_base_for_user("u-a", data_a, "exclude")
+        server_module._sessions_base_for_user("u-b", data_b, "exclude")
+        for index in range(10):
+            server_module._sessions_base_for_user(
+                "u-b", data_b, "exclude", query=f"kw{index}"
+            )
+        assert ("u-a", "exclude") in server_module._SESSIONS_BASE_CACHE, (
+            "他人搜索不得逐出基础聚合"
+        )
+        q_keys = [
+            key
+            for key in server_module._SESSIONS_BASE_CACHE
+            if key[0] == "u-b" and "\x00" in key[1]
+        ]
+        assert len(q_keys) <= server_module._SESSIONS_QUERY_SLOTS_PER_USER, q_keys
+        # 全局容量吃紧时优先牺牲查询槽，保留各用户的基础槽
+        monkeypatch.setattr(server_module, "_SESSIONS_BASE_CACHE_MAX", 3)
+        server_module._sessions_base_for_user(
+            "u-c", _sessions_cache_test_data("s-c", archived=False), "exclude"
+        )
+        for expected in (("u-a", "exclude"), ("u-b", "exclude"), ("u-c", "exclude")):
+            assert expected in server_module._SESSIONS_BASE_CACHE, expected
+        assert not any(
+            "\x00" in key[1] for key in server_module._SESSIONS_BASE_CACHE
+        ), "全局逐出应先淘汰查询槽"
+    finally:
+        server_module._SESSIONS_BASE_CACHE.clear()
+    print("✓ 查询槽按用户配额、全局逐出先牺牲查询槽")
 
 
 def test_delete_session_opens_store_once(monkeypatch):
@@ -23920,7 +24049,7 @@ def test_sessions_base_cache_keeps_both_archived_modes(monkeypatch):
 
 
 def test_cached_archived_count_respects_ttl(monkeypatch):
-    """归档计数缓存命中同样受空闲 TTL 约束，过期回退全量扫描。"""
+    """归档计数缓存命中同样受写入后时间兜底约束，过期回退全量扫描。"""
     from webapp import server as server_module
 
     data = {
@@ -23941,7 +24070,7 @@ def test_cached_archived_count_respects_ttl(monkeypatch):
     )
     assert server_module._cached_archived_count("u-ttl", data) == 7
     assert calls, "过期缓存必须回退全量扫描"
-    print("✓ 归档计数缓存受空闲 TTL 约束")
+    print("✓ 归档计数缓存受写入后时间兜底约束")
 
 
 def test_sessions_whitespace_query_uses_cached_path(monkeypatch):
