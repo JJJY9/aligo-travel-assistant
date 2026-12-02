@@ -4358,7 +4358,8 @@ async function scenarioEditorsRound2(source) {
     plainList: preferenceOutputValue(["汉庭"], "汉庭、如家"),
   })`);
   // 对象 / 对象数组内的非有限数（1e999 经 JSON.parse 变成 Infinity）不能
-  // 序列化成 null 落库：与数字标量分支同口径判为格式无效
+  // 序列化成 null 落库：与数字标量分支同口径判为格式无效；超过 2^53-1
+  // 的整数经 JSON.parse 会被舍入，同样不能回存
   results.prefNestedNonFinite = run(`({
     objectOverflow: preferenceOutputValue({ a: 1 }, '{"a": 1e999}'),
     arrayOverflow: preferenceOutputValue(
@@ -4366,6 +4367,7 @@ async function scenarioEditorsRound2(source) {
       '[{"name":"汉庭","level":1e999}]',
     ),
     flatOverflow: preferenceOutputValue([{ name: "汉庭" }], "[1e999]"),
+    objectUnsafeInt: preferenceOutputValue({ a: 1 }, '{"a": 9007199254740993}'),
     normal: preferenceOutputValue({ a: 1 }, '{"a": 2}'),
   })`);
 
@@ -4657,9 +4659,10 @@ async function scenarioEditorsRound2(source) {
   run('prefWritesInFlight.delete("home_location")');
 
   // 数值偏好编辑拒绝非有限数（Infinity / 1e999 序列化成 null 会被
-  // 服务端按空值拒绝）
+  // 服务端按空值拒绝）与超 2^53-1 整数（JSON.parse 舍入后回存即改值）
   results.prefScalarFinite = run(`({
     infinity: preferenceOutputValue(3, "1e999"),
+    unsafeInt: preferenceOutputValue(3, "9007199254740993"),
     normal: preferenceOutputValue(3, "4.5"),
   })`);
 

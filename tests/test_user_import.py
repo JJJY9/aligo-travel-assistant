@@ -2908,6 +2908,23 @@ def test_parse_rejects_non_finite_preference_values():
     print("✓ 非有限数偏好值被拒绝")
 
 
+def test_parse_rejects_unsafe_integer_preference_values():
+    """超过 2^53-1 的整数偏好恢复后会被浏览器舍入成僵尸值，导入时跳过。"""
+    big = "1" + "0" * 400
+    text = (
+        '{"preferences": {"big": '
+        + big
+        + ', "edge": 9007199254740991, "normal": 2}}'
+    )
+    sections, errors = parse_user_export(text)
+    prefs = sections.get("preferences", {})
+    assert "big" not in prefs, prefs
+    assert prefs.get("edge") == 9007199254740991, prefs
+    assert prefs.get("normal") == 2, prefs
+    assert any("安全表示范围" in error for error in errors), errors
+    print("✓ 超安全整数偏好值被拒绝")
+
+
 def test_parse_rejects_non_finite_unknown_meta_keys():
     """已知字段之外的 _meta 数值（usage.time 等）非有限数同样拒绝。"""
     content = json.dumps({"results": [], "_meta": {"usage": {"time": float("nan")}}})

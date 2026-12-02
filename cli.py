@@ -52,6 +52,7 @@ from utils.llm_resilience import RetryBudgetExhausted, retry_with_backoff
 from utils.llm_resilience import run_health_check as check_llm_health
 from utils.preference_values import (
     EXPLANATORY_PREF_KEYS,
+    JSON_SAFE_INT_MAX,
     has_preference_value,
     is_blank_pref_item,
     is_manageable_pref_type,
@@ -8509,6 +8510,14 @@ def _pref_value_problem(value: Any, depth: int = 0) -> str | None:
         return "偏好值不能为空（清空请使用 pref-delete）" if depth == 0 else None
     if isinstance(value, float) and not math.isfinite(value):
         return "偏好值不能包含 NaN / Infinity（非有限数）"
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and abs(value) > JSON_SAFE_INT_MAX
+    ):
+        # 与 Web PUT / 存储层同口径：超过浏览器安全整数的值在面板
+        # JSON.parse 后会被舍入，行内编辑的 expect 永远对不上（409）
+        return "偏好值整数超出安全表示范围（绝对值大于 2^53-1）"
     if isinstance(value, str):
         # Web PUT 会 422：NUL 在 PostgreSQL 必然写入失败、JSON 后端写出后
         # 导出又被静默清空；孤立代理项在 UTF-8 序列化时抛错
@@ -8611,6 +8620,10 @@ def run_preference_set_standalone(
         except RecursionError:
             return _fail("偏好值嵌套过深")
         except (json.JSONDecodeError, ValueError) as exc:
+            # 解析器把 1e999 这类溢出字面量按「非有限数」拒绝（与字面量
+            # NaN/Infinity 同口径）：沿用既有提示文案
+            if "非法 JSON 数值" in str(exc):
+                return _fail("偏好值不能包含 NaN / Infinity（非有限数）")
             return _fail(f"--json-value 需要合法的 JSON 值：{exc}")
         problem = _pref_value_problem(parsed)
         if problem:

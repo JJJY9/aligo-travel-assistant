@@ -449,12 +449,14 @@ def test_editor_round2_preferences_and_guards():
 
     finite = data["prefScalarFinite"]
     assert "infinity" not in finite, "非有限数必须判为格式无效，不能序列化成 null"
+    assert "unsafeInt" not in finite, "超 2^53-1 整数必须判为格式无效"
     assert finite["normal"] == 4.5, finite
 
     nested = data["prefNestedNonFinite"]
     assert "objectOverflow" not in nested, "对象内非有限数必须判为格式无效"
     assert "arrayOverflow" not in nested, "对象数组内非有限数必须判为格式无效"
     assert "flatOverflow" not in nested, "对象数组内非有限数必须判为格式无效"
+    assert "objectUnsafeInt" not in nested, "对象内超安全整数必须判为格式无效"
     assert nested["normal"] == {"a": 2}, nested
 
     blur = data["blurPrompt"]

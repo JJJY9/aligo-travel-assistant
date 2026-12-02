@@ -131,6 +131,7 @@ from utils.log_redact import redact_local_paths, redact_paths, redact_secret
 from utils.metrics import REQUEST_METRICS
 from utils.paths import default_data_root
 from utils.preference_values import (
+    JSON_SAFE_INT_MAX,
     canonical_preference_value,
     has_preference_value,
     is_manageable_pref_type,
@@ -1418,6 +1419,12 @@ def _text_write_problem(value: object, depth: int = 0) -> str | None:
         # 非标准文件：与 PUT /api/preferences 的既有护栏保持一致
         if not math.isfinite(value):
             return "包含非有限数（NaN / Infinity）"
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        # 超过 2^53-1 的整数经浏览器 JSON.parse 会舍入（或变成 Infinity）：
+        # 面板行内编辑回传的 expect 与库内精确值恒不相等，永久 409
+        if abs(value) > JSON_SAFE_INT_MAX:
+            return "包含超出安全表示范围的整数（绝对值大于 2^53-1）"
         return None
     if isinstance(value, str):
         if "\x00" in value:
@@ -3478,8 +3485,15 @@ def _last_hop_address(value: str) -> str:
 
 def _valid_port(text: str) -> bool:
     # isascii 先挡住 '²' 等 isdigit() 为真但 int() 抛 ValueError 的字符：
-    # 头值按 latin-1 解码后 obs-text 字节（0x80-0xFF）会变成这类字符
-    return text.isascii() and text.isdigit() and 1 <= int(text) <= 65535
+    # 头值按 latin-1 解码后 obs-text 字节（0x80-0xFF）会变成这类字符。
+    # 端口最多 5 位：更长的数字串会触发 CPython int(str) 的 4300 位转换
+    # 上限（ValueError），把无法解析的头值变成接口 500 且不计限流
+    return (
+        text.isascii()
+        and text.isdigit()
+        and len(text) <= 5
+        and 1 <= int(text) <= 65535
+    )
 
 
 _xff_warn_lock = threading.Lock()
@@ -5491,7 +5505,7 @@ def _usage_zone(tz: str | None) -> ZoneInfo | None:
 
 
 def _display_elapsed(value: Any) -> Any:
-    """会话详情 _meta.elapsed 归一：与 /api/status 平均耗时同口径。
+    """会话详情 _meta 耗时归一（elapsed 与 agents[].duration 共用）。
 
     备份恢复可能带入负数或超出 float 范围的耗时：面板汇总只接受有限且
     >=0 的值，而消息页脚 / 执行路线此前原样渲染（-5s / Infinitys）。
@@ -8279,6 +8293,23 @@ def create_app(model: Any = None) -> FastAPI:
                     meta = {**meta, "usage": _display_usage(meta["usage"])}
                 if "elapsed" in meta:
                     meta = {**meta, "elapsed": _display_elapsed(meta["elapsed"])}
+                # 执行路线里每个子智能体的 duration 与 elapsed 同口径：
+                # 备份恢复可能带入负数，前端 Number(duration).toFixed(1)
+                # 会渲染成「-5.0s」，与汇总（负值不显示）矛盾
+                agents = meta.get("agents")
+                if isinstance(agents, list):
+                    meta = {
+                        **meta,
+                        "agents": [
+                            {
+                                **agent,
+                                "duration": _display_elapsed(agent["duration"]),
+                            }
+                            if isinstance(agent, dict) and "duration" in agent
+                            else agent
+                            for agent in agents
+                        ],
+                    }
             rendered_messages.append(
                 {
                     "role": _json_safe_value(

@@ -3958,6 +3958,36 @@ def test_migrate_repairs_bad_statistics_values():
     print("✓ statistics 计数器为 null / 字符串时自动修复")
 
 
+def test_migrate_clamps_out_of_range_statistics_counters():
+    """负数 / 超 2^53-1 的计数器在迁移时归零并触发破坏性备份。"""
+    storage_dir = tempfile.mkdtemp()
+    path = Path(storage_dir) / "u-stats-range.json"
+    path.write_text(
+        json.dumps(
+            {
+                "chat_history": [],
+                "trip_history": [],
+                "statistics": {
+                    "total_messages": 0,
+                    "total_queries": -5,
+                    "total_trips": 0,
+                    "last_trip_number": 0,
+                    "frequent_destinations": {"上海": -3, "北京": 10**400},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    memory = LongTermMemory("u-stats-range", storage_dir)
+    stats = memory.get_statistics()
+    assert stats["total_queries"] == 0, "负计数归零"
+    assert stats["frequent_destinations"] == {"上海": 0, "北京": 0}, stats
+    assert (Path(storage_dir) / "u-stats-range.json.migrate-backup").exists(), (
+        "非法计数属于破坏性修正，必须保留迁移前副本"
+    )
+    print("✓ 统计计数器负数 / 超大值归零并备份")
+
+
 def test_migrate_drops_non_object_entries():
     """chat_history / trip_history 里的非对象元素在迁移时丢弃。"""
     storage_dir = tempfile.mkdtemp()
@@ -4152,6 +4182,29 @@ def test_migrate_sanitizes_invalid_preferences():
     # 破坏性清洗必须留备份
     assert (Path(storage_dir) / "u-bad-pref.json.migrate-backup").exists()
     print("✓ 非法偏好记录在迁移时清洗并备份")
+
+
+def test_migrate_normalizes_non_finite_preference_values():
+    """存量 Infinity / NaN 偏好值在迁移时归一为 null，全空记录丢弃。"""
+    storage_dir = tempfile.mkdtemp()
+    path = Path(storage_dir) / "u-inf-pref.json"
+    path.write_text(
+        json.dumps(
+            {
+                "preferences": [
+                    {"type": "budget_level", "value": float("inf")},
+                    {"type": "airlines", "value": ["东航", float("nan")]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    memory = LongTermMemory("u-inf-pref", storage_dir)
+    prefs = memory.get_preference()
+    assert "budget_level" not in prefs, "整条非有限值按空值丢弃"
+    assert prefs["airlines"] == ["东航", None], prefs
+    assert (Path(storage_dir) / "u-inf-pref.json.migrate-backup").exists()
+    print("✓ 存量非有限偏好值归一为 null")
 
 
 def test_migrate_backup_truncated_is_rebuilt():

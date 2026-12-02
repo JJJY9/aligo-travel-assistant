@@ -37,6 +37,7 @@ from utils.errors import (
 from utils.identifiers import is_valid_web_session_id
 from utils.json_safe import MAX_JSON_DEPTH
 from utils.preference_values import (
+    JSON_SAFE_INT_MAX,
     PREFERENCE_VALUE_MAX_CHARS,
     has_preference_value,
     is_manageable_pref_type,
@@ -291,6 +292,12 @@ def _bad_text_in_value(value: Any, depth: int = 0) -> str | None:
         # JSON 后端则落盘成非标准写法；PUT /api/preferences 已拒绝同类值
         if not math.isfinite(value):
             return "包含非有限数（NaN / Infinity）"
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        # 与 Web PUT / CLI / 存储层同口径：超过浏览器安全整数的值在面板
+        # JSON.parse 后会被舍入，恢复成「面板无法编辑」的僵尸偏好
+        if abs(value) > JSON_SAFE_INT_MAX:
+            return "整数超出安全表示范围（绝对值大于 2^53-1）"
         return None
     if isinstance(value, str):
         return _text_problem(value)
