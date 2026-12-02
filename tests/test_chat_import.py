@@ -688,6 +688,53 @@ def test_prepare_import_keeps_untimestamped_round_together():
     print("✓ 整轮缺时间戳时问答同锚点、顺序不倒挂")
 
 
+def test_prepare_import_disambiguates_identical_untimestamped_messages():
+    """同会话多条同角色同内容且缺时间戳：不能再借到同一时间戳。
+
+    相同（角色, 内容, 时间戳）的落库指纹完全相同，短期记忆的 seen 去重
+    会静默只保留一条（长期记忆有两条、模型上下文只有一条）。微秒级偏移
+    必须保持备份顺序：先出现的提问排在后出现的之前、且都在自己的回答
+    之前。
+    """
+    from context.short_term_memory import _canonical_timestamp, message_content_id
+
+    rows = [
+        {"role": "user", "content": "继续", "session_id": "s1",
+         "timestamp": ""},
+        {"role": "user", "content": "继续", "session_id": "s1",
+         "timestamp": ""},
+        {"role": "assistant", "content": "好的", "session_id": "s1",
+         "timestamp": "2026-12-01T10:00:00"},
+    ]
+    prepared = prepare_import_messages(rows)
+    keys = [chronological_key(item["timestamp"]) for item in prepared]
+    assert keys[0] < keys[1] <= keys[2], keys
+    ids = {
+        message_content_id(
+            {
+                "role": item["role"],
+                "content": item["content"],
+                "timestamp": _canonical_timestamp(item["timestamp"]) or "",
+            }
+        )
+        for item in prepared[:2]
+    }
+    assert len(ids) == 2, "两条同文提问的指纹必须不同"
+    # 单条消息（不同角色同锚点）保持旧口径：不进重复组时不加偏移
+    single = prepare_import_messages(
+        [
+            {"role": "user", "content": "Q", "session_id": "s2",
+             "timestamp": ""},
+            {"role": "assistant", "content": "A", "session_id": "s2",
+             "timestamp": "2026-12-01T11:00:00"},
+        ]
+    )
+    assert single[0]["timestamp"] == chronological_key(
+        "2026-12-01T11:00:00"
+    ), "单条缺时间戳消息的时间戳口径不能变"
+    print("✓ 同文缺时间戳消息按备份顺序做微秒级消歧")
+
+
 def test_filter_keeps_answer_of_new_question_despite_same_text():
     """跨轮同文回答：新提问的回答不能被目标库另一轮的同文回答吞掉。"""
     existing = Counter(

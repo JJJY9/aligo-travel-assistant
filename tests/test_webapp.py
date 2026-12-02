@@ -1562,6 +1562,113 @@ def test_chat_idempotency_replay_blocked_after_session_delete():
         _cleanup(user_id)
 
 
+def test_delete_last_turn_preserves_other_turns_idempotency_replay():
+    """删除最后一轮只清该轮次的幂等缓存：同会话其它轮次仍能同键回放。"""
+    class _CountingModel:
+        def __init__(self):
+            self.calls = 0
+            self._inner = _FakeModel()
+
+        async def __call__(self, messages, **kwargs):
+            self.calls += 1
+            return await self._inner(messages, **kwargs)
+
+    counting = _CountingModel()
+    client = TestClient(create_app(model=UsageTrackingModel(counting)))
+    user_id = _unique_user("web_test_idem_turn_scope")
+    try:
+        first_payload = {
+            "message": "第一问",
+            "user_id": user_id,
+            "session_id": "sess-keep",
+            "idempotency_key": "req-keep-1",
+            "client_turn_id": "turn-keep-1",
+        }
+        first = client.post("/api/chat", json=first_payload)
+        assert first.status_code == 200, first.text
+        calls_after_first = counting.calls
+        replay = client.post("/api/chat", json=first_payload)
+        assert replay.status_code == 200
+        assert replay.headers.get("x-idempotent-replay") == "1"
+        assert counting.calls == calls_after_first
+
+        second_payload = {
+            "message": "第二问",
+            "user_id": user_id,
+            "session_id": "sess-keep",
+            "idempotency_key": "req-keep-2",
+            "client_turn_id": "turn-keep-2",
+        }
+        second = client.post("/api/chat", json=second_payload)
+        assert second.status_code == 200, second.text
+        calls_after_second = counting.calls
+
+        deleted = client.post(
+            "/api/sessions/sess-keep/last-turn",
+            json={
+                "user_id": user_id,
+                "expect": "第二问",
+                "turn_id": "turn-keep-2",
+            },
+        )
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["removed"] == 2, deleted.text
+
+        # 同会话另一轮的同键重试必须仍回放：删除某一轮不能连带作废
+        # 其它轮的幂等缓存（响应丢失后重试会二次落库）
+        replay_first = client.post("/api/chat", json=first_payload)
+        assert replay_first.status_code == 200, replay_first.text
+        assert replay_first.headers.get("x-idempotent-replay") == "1", (
+            "删除另一轮后第一问的同键重试必须回放"
+        )
+        assert counting.calls == calls_after_second, "回放不能重新执行模型"
+        detail = client.get(
+            "/api/sessions/sess-keep", params={"user_id": user_id}
+        )
+        assert detail.status_code == 200
+        contents = [m["content"] for m in detail.json()["messages"]]
+        assert contents.count("第一问") == 1, contents
+        print("✓ 删除最后一轮按轮次精确清理幂等缓存")
+    finally:
+        _cleanup(user_id)
+
+
+def test_chat_incomplete_marker_exposes_resolved_session_id():
+    """非流式端点的断连 409 要带回已解析会话 id，首条消息客户端才能对账。"""
+    client = TestClient(create_app(model=UsageTrackingModel(_FakeModel())))
+    user_id = _unique_user("web_test_idem_incomplete")
+    try:
+        from utils.idempotency import make_key
+
+        state = client.app.state.aligo
+        state.idempotency.put(
+            make_key(
+                user_id, "", "req-first", endpoint="chat", message="你好"
+            ),
+            {
+                "session_id": "sess-resolved",
+                "__incomplete__": True,
+                "message": "上一请求已处理但响应未送达，请刷新会话历史",
+            },
+        )
+        response = client.post(
+            "/api/chat",
+            json={
+                "message": "你好",
+                "user_id": user_id,
+                "idempotency_key": "req-first",
+            },
+        )
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert body["session_id"] == "sess-resolved"
+        assert body["persisted"] is True
+        assert "刷新会话历史" in body["detail"]
+        print("✓ 断连 409 返回已解析会话 id")
+    finally:
+        _cleanup(user_id)
+
+
 def test_chat_idempotency_key_binds_message_content():
     """同一幂等键换了消息不能被回放：新提问必须真实执行。"""
     class _CountingModel:

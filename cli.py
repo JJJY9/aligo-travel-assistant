@@ -4819,6 +4819,31 @@ def run_user_import_standalone(
     except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
         return _fail(f"打开长期记忆失败：{exc}")
     try:
+        def _rollback_late_deleted(sessions: set[str] | None = None) -> set[str]:
+            """回滚写入期间被其它实例删除的会话，返回实际回滚的会话集合。"""
+            target = (
+                is_sessions_deleted(user_id, active_sessions)
+                if sessions is None
+                else sessions
+            )
+            rolled_back: set[str] = set()
+            for session_id in sorted(target):
+                try:
+                    store.delete_chat_session(str(session_id))
+                except Exception as exc:  # noqa: BLE001 - 尽力回滚
+                    # 回滚失败：被删会话的消息仍在库中（已复活），不能
+                    # 与成功回滚 / 常规跳过混在一起，也不能报成功
+                    rollback_failures.append(
+                        f"会话 {session_id} 在恢复写入期间被删除，"
+                        f"回滚失败：{exc}"
+                    )
+                    continue
+                rolled_back.add(str(session_id))
+                errors.append(
+                    f"会话 {session_id} 在恢复写入期间被删除，已回滚其消息"
+                )
+            return rolled_back
+
         try:
             # 合并体积复核只在预览时做：真正的写入由 import_user_data 在
             # 导入互斥锁内先用更新快照执行同一复核（且在任何写入之前），
@@ -4869,23 +4894,7 @@ def run_user_import_standalone(
                     # 写库期间墓碑通道失效：迟到复查同样是 fail-open，
                     # 输出口径与预检查阶段保持一致
                     tombstone_check_unavailable = True
-                rolled_back_sessions: set[str] = set()
-                for session_id in sorted(late_deleted):
-                    try:
-                        store.delete_chat_session(str(session_id))
-                    except Exception as exc:  # noqa: BLE001 - 尽力回滚
-                        # 回滚失败：被删会话的消息仍在库中（已复活），不能
-                        # 与成功回滚 / 常规跳过混在一起，也不能报成功
-                        rollback_failures.append(
-                            f"会话 {session_id} 在恢复写入期间被删除，"
-                            f"回滚失败：{exc}"
-                        )
-                        continue
-                    rolled_back_sessions.add(str(session_id))
-                    errors.append(
-                        f"会话 {session_id} 在恢复写入期间被删除，"
-                        "已回滚其消息"
-                    )
+                rolled_back_sessions = _rollback_late_deleted(late_deleted)
                 if rolled_back_sessions:
                     # 按本次**实际生效**的集合扣减（与 Web /api/import 同
                     # 口径）：备份段会把从未恢复的会话也扣掉；消息数按实际
@@ -4921,21 +4930,13 @@ def run_user_import_standalone(
             # 写入期间被其它实例 / CLI 删除的会话不能把消息永久写回。
             # applied 不计（异常路径未知），重跑幂等、失败文案口径不变
             if not dry_run:
-                for session_id in sorted(
-                    is_sessions_deleted(user_id, active_sessions)
-                ):
-                    try:
-                        store.delete_chat_session(str(session_id))
-                    except Exception as rollback_exc:  # noqa: BLE001 - 尽力回滚
-                        rollback_failures.append(
-                            f"会话 {session_id} 在恢复写入期间被删除，"
-                            f"回滚失败：{rollback_exc}"
-                        )
-                    else:
-                        errors.append(
-                            f"会话 {session_id} 在恢复写入期间被删除，"
-                            "已回滚其消息"
-                        )
+                _rollback_late_deleted()
+                # 已提交的部分改变了会话 / 用量数据：推进跨进程缓存版本，
+                # 其它 worker 最多 30 分钟的旧聚合缓存立即失效（与成功
+                # 路径同口径；失败只记 warning，未配置 Redis 时 no-op）
+                from context.storage import bump_session_cache_version
+
+                bump_session_cache_version(user_id, force=True)
             # 已提交的部分必须如实报告：只说「失败」会让用户以为整份
             # 没导入而换文件 / 丢弃备份，数据停留在半份状态
             action = "预览" if dry_run else "写入"
@@ -4947,6 +4948,25 @@ def run_user_import_standalone(
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             action = "预览" if dry_run else "写入"
             return _fail(f"{action}失败：{exc}")
+        except BaseException:
+            # Ctrl-C / 进程终止（KeyboardInterrupt、SystemExit 等）：
+            # 消息段可能已提交，写入期间被删的会话仍需回滚，否则已删
+            # 会话的消息被永久写回。尽力而为：回滚失败只写 stderr，
+            # 绝不掩盖原始中断；不汇报具体条数（中断时无法确认实际
+            # 已持久化的部分），提示可安全重跑即可
+            if not dry_run:
+                try:
+                    _rollback_late_deleted()
+                except Exception:  # noqa: BLE001 - 不掩盖原始中断
+                    rollback_failures.append(
+                        "恢复被中断，迟到删除回滚失败"
+                    )
+                for failure in rollback_failures:
+                    print(
+                        f"警告：{_single_line_safe(failure)}",
+                        file=sys.stderr,
+                    )
+            raise
     finally:
         close = getattr(store, "close", None)
         if callable(close):
@@ -6401,11 +6421,14 @@ def run_session_delete_standalone(
         )
 
         tombstone_token = f"cli-{uuid.uuid4().hex}"
-        shared_tombstone = mark_session_deleted(
-            user_id, session_id, source=tombstone_token, force=True
-        )
+        delete_completed = False
+        shared_tombstone = False
         try:
+            shared_tombstone = mark_session_deleted(
+                user_id, session_id, source=tombstone_token, force=True
+            )
             removed = store.delete_chat_session(session_id)
+            delete_completed = True
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             if shared_tombstone:
                 # 删除失败、会话仍在：撤销本进程写的墓碑恢复可写
@@ -6414,6 +6437,20 @@ def run_session_delete_standalone(
                     user_id, session_id, source=tombstone_token, force=True
                 )
             return _fail(f"删除会话失败：{exc}")
+        except BaseException:
+            # Ctrl-C / SystemExit 等：删除未完成，撤销本进程墓碑。否则
+            # 共享墓碑会保留 1 小时，其它实例把仍存在的会话当成已删除，
+            # 用户在 Web 继续对话的整轮都不落库。source 是唯一 token，
+            # CAS 撤销不会误删并发删除方 / 其它实例的墓碑；已成功删除
+            # （delete_completed）时不撤销，删除保护必须保留
+            if not delete_completed:
+                try:
+                    unmark_session_deleted(
+                        user_id, session_id, source=tombstone_token, force=True
+                    )
+                except Exception:  # noqa: BLE001 - 不能掩盖原始中断
+                    pass
+            raise
         if not no_content_to_protect and not shared_tombstone:
             # 并发 CLI 删除时 SET NX 落败、但本进程也删成功了：以本请求
             # token 覆盖共享墓碑（与 Web DELETE 同一语义）。先到者若因

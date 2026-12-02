@@ -1684,6 +1684,7 @@ class PostgresLongTermMemory:
         dedupe: bool = False,
         *,
         added_by_session: dict[str, int] | None = None,
+        matched_out: list[int] | None = None,
     ) -> int:
         """批量追加聊天消息（备份恢复）：单事务 executemany。
 
@@ -1692,8 +1693,10 @@ class PostgresLongTermMemory:
         旧回答一起跳过（见 :mod:`utils.chat_import`），避免恢复出没有对应
         提问的重复回答。读取顺序按 ``created_at`` 排序，恢复的旧消息回到
         会话中的历史位置。``added_by_session`` 传入 dict 时清空并回填本次
-        **实际写入**的按会话计数（重连重放路径沿用首次尝试的计数）。返回
-        实际写入的条数。
+        **实际写入**的按会话计数（重连重放路径沿用首次尝试的计数）。
+        ``matched_out`` 传入列表时写回命中已有库内容的条数（幂等重导
+        新增为 0 时导入端仍可重试上次失败的墓碑解禁）。返回实际写入的
+        条数。
         """
         if added_by_session is not None:
             added_by_session.clear()
@@ -1703,6 +1706,9 @@ class PostgresLongTermMemory:
             if str(message.get("role") or "") in {"user", "assistant"}
         ]
         if not incoming:
+            if matched_out is not None:
+                matched_out.clear()
+                matched_out.append(0)
             return 0
 
         # 首次尝试实际保留的条数：「提交后 COMMIT ack 丢失」时 _run_with_retry
@@ -1741,6 +1747,11 @@ class PostgresLongTermMemory:
                         for session_id, role, content in cursor.fetchall()
                     )
                     kept = filter_import_messages(incoming, existing)
+                if matched_out is not None:
+                    # 重放路径（首次尝试已提交、ack 丢失）以最后一次成功
+                    # 尝试为准：此时 SELECT 已能看到那批行、kept 为空
+                    matched_out.clear()
+                    matched_out.append(len(incoming) - len(kept))
                 if not kept:
                     # 幂等路径（全部已存在）或重放路径（首次尝试已提交、
                     # ack 丢失）：按首次尝试的保留条数报告

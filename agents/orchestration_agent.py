@@ -1530,15 +1530,22 @@ class OrchestrationAgent(AgentBase):
         # 别名先经注册器解析，避免结果落到别名上）
         canonical_name = self._resolved_label(agent_name)
         # 整轮重试缓存的键必须绑定本步骤实际可见的输入（上游批次结果 /
-        # 记忆偏好 / 抽取实体 / 重写后的查询）：同轮回退时上游已由失败
-        # 重跑为成功，下游若只按计划文本命中缓存会复用「基于失败上游」的
-        # 结果；query-info / memory-query / plan-trip 把 rewritten_query
-        # 当作实际查询输入，计划措辞恰好一致时不能沿用旧查询的结果
+        # 记忆偏好 / 抽取实体 / 重写后的查询 / 最近对话 / 本轮用户原话）：
+        # 同轮回退时上游已由失败重跑为成功，下游若只按计划文本命中缓存会
+        # 复用「基于失败上游」的结果；query-info / memory-query / plan-trip
+        # 把 rewritten_query 当作实际查询输入，计划措辞恰好一致时不能沿用
+        # 旧查询的结果。仅绑定计划而不绑定对话上下文时，客户端用同一
+        # client_turn_id 断线重发、而该会话期间又落了新轮次（另一标签页 /
+        # 设备继续聊），子智能体会拿到「旧对话下产出」的缓存结果。
+        # recent_dialogue 由 _prepare_context 剥离了回合元数据（时间戳 /
+        # client_turn_id 不入摘要），同轮正常重试摘要稳定、仍可复用。
         input_extras = {
             "previous_results": previous_results,
             "user_preferences": context.get("user_preferences") or {},
             "key_entities": context.get("key_entities") or {},
             "rewritten_query": context.get("rewritten_query") or "",
+            "recent_dialogue": context.get("recent_dialogue") or [],
+            "user_query": context.get("user_query") or "",
         }
         extras_digest = ""
         effective_key = cache_key

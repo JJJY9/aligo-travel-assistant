@@ -99,6 +99,8 @@ def _checkpoint_digest(plan: bytes, rewritten_query: str = "测试查询") -> st
             "user_preferences": {},
             "key_entities": {},
             "rewritten_query": rewritten_query,
+            "recent_dialogue": [],
+            "user_query": "",
         },
         sort_keys=True,
         ensure_ascii=False,

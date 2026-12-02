@@ -585,6 +585,45 @@ def test_session_delete_failure_revokes_cli_tombstone(monkeypatch):
     print("✓ 删除失败撤销 CLI 墓碑")
 
 
+@pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])
+def test_session_delete_interrupt_revokes_cli_tombstone(monkeypatch, exc_type):
+    """Ctrl-C / 进程终止时删除未完成：撤销本进程墓碑，不能残留 1 小时。"""
+    fake = _sessions_store()
+
+    def boom(session_id):
+        raise exc_type()
+
+    fake.delete_chat_session = boom
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(storage, "clear_short_term_session", lambda sid, uid="": None)
+
+    from utils import tombstones
+
+    calls = []
+    tokens = {}
+
+    def mark(uid, sid, **kwargs):
+        tokens["mark"] = kwargs.get("source")
+        calls.append("mark")
+        return True
+
+    def unmark(uid, sid, **kwargs):
+        tokens["unmark"] = kwargs.get("source")
+        calls.append("unmark")
+        return True
+
+    monkeypatch.setattr(tombstones, "mark_session_deleted", mark)
+    monkeypatch.setattr(tombstones, "unmark_session_deleted", unmark)
+    with pytest.raises(exc_type):
+        _run_delete("u1", "s-active")
+    assert calls == ["mark", "unmark"], calls
+    assert fake.deleted_sessions == [], "会话未被删除"
+    assert tokens["unmark"] == tokens["mark"], (
+        "撤销必须用本进程唯一 token（CAS），不能误删并发删除方的墓碑"
+    )
+    print("✓ 删除被中断撤销 CLI 墓碑（KeyboardInterrupt / SystemExit）")
+
+
 def test_session_delete_missing_session(monkeypatch):
     fake = _sessions_store()
     cleared = []

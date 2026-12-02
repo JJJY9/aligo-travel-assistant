@@ -15,7 +15,8 @@
   按 key / scope 首段（用户）计，只存哈希；无法解析归属的旧文件归入
   共享桶，仍按全局最旧淘汰；
 - 损坏文件按不存在处理并移出（不阻断调用方）；
-- 进程内互斥保证同进程并发写同一键不互相覆盖；跨进程写同一键不在本层
+- 进程内互斥保证同进程并发写同一键不互相覆盖：互斥按根目录在进程内
+  共享（多实例 CheckpointStore 同根也串行），跨进程写同一键不在本层
   承诺（多实例部署应按用户 / 请求分片或换 Redis 实现）。
 """
 
@@ -29,13 +30,38 @@ import re
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
 from utils.atomic_write import fsync_parent_dir, replace_with_retry
+from utils.file_lock import file_lock
 from utils.paths import default_data_root, package_root
 
 logger = logging.getLogger(__name__)
+
+# 同一进程内共享同一根目录的互斥锁：每个会话实例持有自己的
+# CheckpointStore，实例级锁挡不住两个实例对同一哈希文件做「load 整份 →
+# 修改 → save 整份」（超时被放弃的写线程仍在跑、会话被 LRU 淘汰后同键
+# 重试新建实例等），后写者会用旧快照覆盖、丢掉对方刚保存的步骤，重试
+# 因此重跑已成功的子智能体。按解析后的根目录共享一把 RLock 序列化。
+_ROOT_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
+    weakref.WeakValueDictionary()
+)
+_ROOT_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for_root(root: Path) -> threading.RLock:
+    try:
+        key = str(root.resolve())
+    except OSError:
+        key = os.path.normcase(os.path.abspath(str(root)))
+    with _ROOT_LOCKS_GUARD:
+        lock = _ROOT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ROOT_LOCKS[key] = lock
+        return lock
 
 DEFAULT_TTL_SEC = 3600.0
 # mtime 落在未来超过该容差的文件视为不可信时间戳（改用 TTL 视为过期）：
@@ -94,7 +120,7 @@ class CheckpointStore:
         )
         self.ttl_sec = max(0.0, float(ttl_sec))
         self.max_entries = max(1, int(max_entries))
-        self._lock = threading.Lock()
+        self._lock = _lock_for_root(self.root)
         # 文件名 → 归属哈希缓存：裁剪只在超限时读取负载解析归属，缓存后
         # 稳态（容量已满、缓存已热）不再读盘
         self._owner_cache: dict[str, str] = {}
@@ -259,7 +285,21 @@ class CheckpointStore:
             owners.pop(path.name, None)
 
     def _clean_temp_files(self) -> None:
-        """清理崩溃 / 断电遗留的临时文件（调用方已持有 ``self._lock``）。"""
+        """清理崩溃 / 断电遗留的临时文件（调用方已持有 ``self._lock``）。
+
+        清扫与写入用同一把跨进程文件锁：系统时钟回拨超过容差时，在途
+        写入线程刚创建的临时文件 mtime 看起来在未来，没有互斥会被另一
+        实例的清扫当作孤儿 unlink，随后 ``os.replace`` 报 ENOENT、丢步骤。
+        拿不到锁（另一进程正在写 / 清扫）时跳过本次清扫，残留留待下次
+        构造处理（安全方向），绝不在锁外删除。
+        """
+        try:
+            with file_lock(str(self.root / ".checkpoint-io")):
+                self._clean_temp_files_locked()
+        except TimeoutError:
+            return
+
+    def _clean_temp_files_locked(self) -> None:
         now = time.time()
         cutoff = now - max(self.ttl_sec, 60.0)
         for path in self.root.glob(".*.tmp"):
@@ -314,24 +354,27 @@ class CheckpointStore:
         owner_digest = self._digest(bucket) if bucket else ""
         path = self._path(key)
         payload = self._payload(key, state, scope, owner_digest)
-        fd, temp_name = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=self.root
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            # Windows 上检查点文件被其它进程短暂打开时 replace 会
-            # PermissionError（与长期记忆 _save 同口径的有界重试）
-            replace_with_retry(temp_name, path)
-            fsync_parent_dir(path)
-        except Exception:
+        # 临时文件从创建到 replace 全程持跨进程文件锁（清扫端用同一把）：
+        # 时钟回拨时在途临时文件不会被其它实例误当孤儿清理
+        with file_lock(str(self.root / ".checkpoint-io")):
+            fd, temp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".tmp", dir=self.root
+            )
             try:
-                Path(temp_name).unlink()
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                # Windows 上检查点文件被其它进程短暂打开时 replace 会
+                # PermissionError（与长期记忆 _save 同口径的有界重试）
+                replace_with_retry(temp_name, path)
+                fsync_parent_dir(path)
+            except Exception:
+                try:
+                    Path(temp_name).unlink()
+                except OSError:
+                    pass
+                raise
         self._owner_cache[path.name] = owner_digest
         self._prune()
 

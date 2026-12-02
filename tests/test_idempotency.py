@@ -130,6 +130,42 @@ def test_discard_session_clears_all_forms():
     print("✓ 幂等缓存按会话失效（含首条消息的空键）")
 
 
+def test_discard_turn_only_clears_matching_turn():
+    """删除最后一轮只清该轮次写入的条目，不能连带作废同会话其它轮次。"""
+    cache = IdempotencyCache()
+    key_t1 = make_key("u1", "s1", "a")
+    key_t1_empty = make_key("u1", "", "b")  # 首条消息：空 session 键
+    key_t2 = make_key("u1", "s1", "c")
+    key_untagged = make_key("u1", "s1", "rollback")
+    key_other_session = make_key("u1", "s2", "d")
+    key_other_user = make_key("u2", "s1", "e")
+    cache.put(key_t1, {"session_id": "s1", "ok": 1}, turn_id="t1")
+    cache.put(
+        key_t1_empty,
+        {"session_id": "s1", "__incomplete__": True},
+        turn_id="t1",
+    )
+    cache.put(key_t2, {"session_id": "s1", "ok": 2}, turn_id="t2")
+    cache.put(key_untagged, {"session_id": "s1", "removed": 2})
+    cache.put(key_other_session, {"session_id": "s2"}, turn_id="t1")
+    cache.put(key_other_user, {"session_id": "s1"}, turn_id="t1")
+    cache.discard_turn("u1", "s1", "t1")
+    assert cache.get(key_t1) is None
+    assert cache.get(key_t1_empty) is None, "同轮次的断连防重标记也要清掉"
+    assert cache.get(key_t2) == {"session_id": "s1", "ok": 2}, (
+        "同会话其它轮次的成功响应必须保留（断线重发应能回放）"
+    )
+    assert cache.get(key_untagged) == {"session_id": "s1", "removed": 2}, (
+        "无轮次标签的回退记录不能被误删"
+    )
+    assert cache.get(key_other_session) == {"session_id": "s2"}
+    assert cache.get(key_other_user) == {"session_id": "s1"}
+    before = len(cache)
+    cache.discard_turn("u1", "s1", "")
+    assert len(cache) == before, "空轮次 id 直接返回（由调用方回退整会话清理）"
+    print("✓ 幂等缓存按轮次精确失效、保留其它轮次")
+
+
 def test_eviction_purges_expired_before_fair(monkeypatch):
     """超限时先清过期条目：活跃用户仍在 TTL 内的新鲜条目不能被挤出。"""
     cache = IdempotencyCache(max_entries=4, ttl_sec=600)
@@ -253,6 +289,7 @@ if __name__ == "__main__":
     test_key_normalization_and_clear()
     test_key_binds_endpoint_and_message()
     test_discard_session_clears_all_forms()
+    test_discard_turn_only_clears_matching_turn()
     test_eviction_tie_targets_most_entries_owner()
     test_eviction_spares_incomplete_markers()
     test_eviction_falls_back_to_oldest_marker()

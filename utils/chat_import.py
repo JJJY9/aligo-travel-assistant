@@ -22,11 +22,11 @@
 排序语义漂移。
 """
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from utils.json_safe import sanitize_message_content
-from utils.timestamps import chronological_key
+from utils.timestamps import chronological_key, parse_iso_datetime
 
 _MESSAGE_ROLES = frozenset({"user", "assistant"})
 
@@ -89,8 +89,15 @@ def prepare_import_messages(
         if keys[index]:
             last_seen[session_key] = keys[index]
 
+    # 第一遍：按借用规则求出每行生效的锚点，并统计「缺时间戳 + 同锚点 +
+    # 同角色 + 同内容」的重复组。这类消息落库后指纹（角色+内容+时间戳）
+    # 完全相同，短期记忆的 seen 去重会静默只保留一条（长期记忆有 N 条、
+    # 模型上下文只有 1 条），删除最后一轮的墓碑也会一组同时压掉。
+    tentative: list[str] = [""] * len(rows)
+    borrowed_next: list[bool] = [False] * len(rows)
+    group_sizes: dict[tuple[str | None, str, str, str], int] = {}
+    group_next: dict[tuple[str | None, str, str, str], bool] = {}
     previous: dict[str | None, str] = {}
-    prepared: list[dict[str, Any]] = []
     for index, message in enumerate(rows):
         session_key = session_dedupe_key(message.get("session_id"))
         if keys[index]:
@@ -99,12 +106,66 @@ def prepare_import_messages(
             previous_key = previous.get(session_key, "")
             next_key = next_keys[index]
             if previous_key and next_key:
+                if str(message.get("role") or "") == "user":
+                    timestamp = next_key
+                    borrowed_next[index] = True
+                else:
+                    timestamp = previous_key
+            else:
+                timestamp = previous_key or next_key or fallback
+            group = (
+                session_key,
+                str(timestamp or ""),
+                str(message.get("role") or ""),
+                str(message.get("content") or ""),
+            )
+            group_sizes[group] = group_sizes.get(group, 0) + 1
+            group_next[group] = group_next.get(group, False) or borrowed_next[index]
+        anchor = keys[index] or str(timestamp or "")
+        if anchor:
+            previous[session_key] = anchor
+        tentative[index] = str(timestamp or "")
+
+    # 第二遍：只为重复组内的缺时间戳消息加微秒级确定性偏移——借后侧
+    # （自己回答）锚点的重复组按 -(k-1-i) 排在锚点之前，其余按 +i 向后
+    # 排，既保持备份顺序与「提问在前、回答在后」，又让指纹互不相同。
+    # 单条消息（含不同角色的无时间戳回合）的时间戳与旧口径逐字节一致。
+    previous = {}
+    occurrence: dict[tuple[str | None, str, str, str], int] = {}
+    prepared: list[dict[str, Any]] = []
+    for index, message in enumerate(rows):
+        session_key = session_dedupe_key(message.get("session_id"))
+        if keys[index]:
+            timestamp = message.get("timestamp")
+        else:
+            previous_key = previous.get(session_key, "")
+            next_key = next_keys[index]
+            role = str(message.get("role") or "")
+            if previous_key and next_key:
                 # 提问贴着自己的回答，回答贴着自己的提问：备份内顺序
                 # 非时间升序时也不会把回答排到提问之前
-                role = str(message.get("role") or "")
                 timestamp = next_key if role == "user" else previous_key
             else:
                 timestamp = previous_key or next_key or fallback
+            group = (
+                session_key,
+                tentative[index],
+                role,
+                str(message.get("content") or ""),
+            )
+            size = group_sizes.get(group, 1)
+            if size > 1:
+                occurrence_index = occurrence.get(group, 0)
+                occurrence[group] = occurrence_index + 1
+                offset = (
+                    -(size - 1 - occurrence_index)
+                    if group_next.get(group, False)
+                    else occurrence_index
+                )
+                if offset:
+                    shifted = _shift_timestamp(timestamp, offset)
+                    if shifted is not None:
+                        timestamp = shifted
         # 用「生效锚点」推进 previous：无时间戳的回答要继承其提问借到的
         # 同一侧锚点，否则同一轮会被拆到 previous/next 两侧，回答排到
         # 提问之前（违背本模块的提问在前保证）。自带时间戳与借用邻居时
@@ -115,6 +176,17 @@ def prepare_import_messages(
             previous[session_key] = anchor
         prepared.append({**message, "timestamp": timestamp})
     return prepared
+
+
+def _shift_timestamp(timestamp: Any, micros: int) -> str | None:
+    """给可解析时间戳加微秒偏移；不可解析 / 越界返回 None（保持原串）。"""
+    parsed = parse_iso_datetime(timestamp)
+    if parsed is None:
+        return None
+    try:
+        return (parsed + timedelta(microseconds=micros)).isoformat()
+    except (OverflowError, ValueError):
+        return None
 
 
 def filter_import_messages(
