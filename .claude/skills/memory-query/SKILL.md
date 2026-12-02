@@ -5,7 +5,7 @@ description: Use this skill when the user asks about their own history, past tri
 
 # Memory Query (记忆查询)
 
-基于用户**长期记忆**回答「我去过哪」「上次什么时候」「我的偏好」等问题，使用 **MemoryQueryAgent**。需传入 **MemoryManager** 以访问 `data/memory/{user_id}.json` 中的行程、偏好与聊天摘要。
+基于用户**长期记忆**回答「我去过哪」「上次什么时候」「我的偏好」等问题，使用 **MemoryQueryAgent**。需传入 **MemoryManager** 以访问长期记忆（默认 `default_data_root()/memory/{user_id}.json`：源码为 `<仓库>/data/memory`，wheel 为用户数据目录；配置 `DATABASE_URL` 时为 PostgreSQL）中的行程、偏好与聊天摘要。
 
 ## When to Use
 
@@ -20,7 +20,7 @@ description: Use this skill when the user asks about their own history, past tri
 ## 依赖
 
 - **MemoryManager**：`context.memory_manager.MemoryManager(user_id, session_id, storage_path, llm_model)`
-- 长期记忆存储：`data/memory/{user_id}.json`
+- 长期记忆存储：默认 `default_data_root()/memory/{user_id}.json`（源码 `<仓库>/data/memory`，wheel 用户数据目录，`ALIGO_DATA_DIR` 可覆盖；配置 `DATABASE_URL` 时为 PostgreSQL）
 
 ## 初始化与调用
 
@@ -40,8 +40,10 @@ async def memory_query(user_query: str, user_id: str = "default_user", session_i
     # 会被 agentscope 1.0.16 静默忽略，默认 stream=True 在当前依赖组合下
     # 首个流块即崩
     model = create_chat_model()
-    # storage_path 必须与面板 / CLI / 导出同源（default_data_root()/memory）：
-    # 默认 data/memory 锚定包根，wheel 安装后写入的偏好 / 行程在面板不可见
+    # storage_path 默认即 default_data_root()/memory（与面板 / CLI / 导出同源：
+    # 源码 <仓库>/data/memory，wheel 为用户数据目录，ALIGO_DATA_DIR 可覆盖；
+    # 配置 DATABASE_URL 时为 PostgreSQL）——一般无需显式传入，仅在自定义
+    # 数据根时才传 storage_path
     memory_manager = MemoryManager(
         user_id=user_id,
         session_id=session_id,

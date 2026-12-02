@@ -34,42 +34,40 @@ async def ask_question(user_query: str):
     # agentscope 1.0.16 静默忽略，默认 stream=True 在当前依赖组合下会崩
     model = create_chat_model()
     # 嵌入模型路径从 config.RAG_CONFIG 读取，默认 data/models/bge-small-zh-v1.5
-    # 知识库目录默认解析为 .claude/skills/ask-question/data/rag_knowledge
-    # （Web / CLI / doctor 共用 utils.knowledge_paths.default_knowledge_dir，
-    # 只有需要自定义位置时才显式传 knowledge_base_path）
+    # 知识库目录由 utils.knowledge_paths.default_knowledge_dir 解析（Web / CLI /
+    # doctor 共用）：源码 checkout 默认 .claude/skills/ask-question/data/rag_knowledge，
+    # wheel 安装默认 <用户数据目录>/rag_knowledge（Windows 为
+    # %LOCALAPPDATA%\aligo\data\rag_knowledge，ALIGO_DATA_DIR 可覆盖）；
+    # 设置 ALIGO_SKILLS_DIR 时跟随外部技能根。只有需要自定义位置时才显式传
+    # knowledge_base_path
     rag_agent = RAGKnowledgeAgent(
         name="RAGKnowledgeAgent",
         model=model,
         collection_name="business_travel_knowledge",
         top_k=3,
     )
-    if not getattr(rag_agent, "initialized", True):
-        return {
-            "error": (
-                "RAG 未初始化，请先运行 "
-                "python .claude/skills/ask-question/script/init_knowledge_base.py"
-                "（wheel 安装：aligo kb-init --documents <文档目录>）"
-            )
-        }
     user_msg = Msg(name="user", content=user_query, role="user")
     result = await rag_agent.reply(user_msg)
     return json.loads(result.content) if isinstance(result.content, str) else result.content
 
 # 使用
 data = asyncio.run(ask_question("北京的住宿标准是多少？"))
-# data: {"status": "success"|"no_knowledge", "answer": "...", "retrieved_documents": [...], "query": "..."}
+# data: {"status": "success"|"no_knowledge"|"error", "answer": "...", "retrieved_documents": [...], "query": "..."}
+# error 时另带 message（依赖缺失 / 原生库加载失败 / 知识库未初始化，各自给出可执行提示）；
+# 生成答案失败时 status=error 但可能仍带 answer，检索失败时无 retrieved_documents
 ```
 
 ## 返回格式
 
-- `status`: `"success"` 或 `"no_knowledge"`
-- `answer`: 自然语言答案
-- `retrieved_documents`: 列表，每项含 `id`, `content`, `metadata`
+- `status`: `"success"` / `"no_knowledge"` / `"error"`
+- `message`: 仅 `error` 时给出原因（缺依赖 / 原生库加载失败 / 知识库未初始化分型提示，直接来自 `init_error`）
+- `answer`: 自然语言答案（生成答案失败时 status=error 但可能仍带 answer）
+- `retrieved_documents`: 列表，每项含 `id`, `content`, `metadata`（检索失败时无此字段）
 - `query`: 用户问题
 
 ## 知识库
 
-- 路径：默认 `.claude/skills/ask-question/data/rag_knowledge/`（Milvus Lite；旧部署的 `rag_knowledge/` 仍作为回退），由 `utils.knowledge_paths.default_knowledge_dir` 统一解析
+- 路径：由 `utils.knowledge_paths.default_knowledge_dir` 统一解析——源码 checkout 默认 `.claude/skills/ask-question/data/rag_knowledge/`，wheel 安装默认 `<用户数据目录>/rag_knowledge/`（Windows `%LOCALAPPDATA%\aligo\data\rag_knowledge`，`ALIGO_DATA_DIR` 可覆盖；设置 `ALIGO_SKILLS_DIR` 时跟随外部技能根）；旧部署的 `rag_knowledge/` 仍作为回退
 - 源文档：`data/documents/`，共 8 类（差旅标准、报销、预订、FAQ、紧急处理、平台指南、城市指南、环保）
 - 首次使用前需执行：`python .claude/skills/ask-question/script/init_knowledge_base.py`（wheel 安装：`aligo kb-init --documents <文档目录>`）
 

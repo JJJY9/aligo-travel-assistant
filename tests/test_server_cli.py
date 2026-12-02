@@ -60,6 +60,40 @@ def test_public_bind_warns(monkeypatch, caplog):
     print("✓ 非环回监听地址给出安全警告")
 
 
+def test_uds_option_passed_to_uvicorn(monkeypatch):
+    """--uds 走项目入口（保留全部硬化参数），UDS 模式不再提示对外监听。"""
+    fake_uvicorn = types.ModuleType("uvicorn")
+    calls = {}
+
+    def run(app, **kwargs):
+        calls.update(kwargs)
+
+    fake_uvicorn.run = run
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setattr(server, "create_app", lambda: object())
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        server.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(str(message)),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["aligo-web", "--uds", "/run/aligo.sock", "--host", "0.0.0.0"],
+    )
+
+    server.main()
+
+    assert calls["uds"] == "/run/aligo.sock"
+    assert calls["proxy_headers"] is False
+    assert calls["access_log"] is False
+    assert calls["h11_max_incomplete_event_size"] == 64 * 1024
+    # host 被 --uds 忽略：不再误报「服务监听在 0.0.0.0」
+    assert not any("可能对外可访问" in message for message in warnings)
+    print("✓ --uds 传入 uvicorn 且保留硬化参数、不误报对外监听")
+
+
 def test_startup_failure_hint_conditioned_on_api_key(monkeypatch, capsys):
     """启动失败提示只在确实缺密钥时引导配置，否则指向 doctor。"""
 
@@ -180,6 +214,11 @@ if __name__ == "__main__":
     finally:
         _shim.close()
         mp.undo()
+    mp2 = pytest.MonkeyPatch()
+    try:
+        test_uds_option_passed_to_uvicorn(mp2)
+    finally:
+        mp2.undo()
     print("\n全部通过（--version 用例需 pytest 的 capsys）")
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")
