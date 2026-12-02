@@ -1461,6 +1461,55 @@ def test_dependencies_include_web_stack(monkeypatch):
     print("✓ 核心依赖包含 fastapi / uvicorn")
 
 
+def test_data_dir_warns_legacy_wheel_memory(monkeypatch):
+    """wheel 升级后旧安装前缀里的账号记忆要被 doctor 提示，不能静默为空。"""
+    from utils import doctor as doctor_module
+    from utils import paths
+
+    with tempfile.TemporaryDirectory() as tmp:
+        new_root = Path(tmp) / "new"
+        (new_root / "memory").mkdir(parents=True)
+        pkg = Path(tmp) / "pkg"
+        legacy = pkg / "data" / "memory"
+        legacy.mkdir(parents=True)
+        (legacy / "alice.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(paths, "default_data_root", lambda: new_root)
+        monkeypatch.setattr(
+            paths, "is_source_checkout", lambda root=None: False
+        )
+        monkeypatch.setattr(paths, "package_root", lambda: pkg)
+        result = doctor_module.check_data_dir()
+    assert result.status == STATUS_WARN, result.detail
+    assert "旧安装目录" in result.detail, result.detail
+    print("✓ doctor 提示升级后未被识别的旧安装目录记忆")
+
+
+def test_version_check_flags_installed_wheel_mismatch(monkeypatch):
+    """源码树与已安装旧 wheel 并存时，版本漂移不能静默。"""
+    import importlib.metadata
+
+    from utils import doctor as doctor_module
+    from utils.version import APP_VERSION
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "pyproject.toml").write_text(
+            f'[project]\nversion = "{APP_VERSION}"\n', encoding="utf-8"
+        )
+        static = root / "webapp" / "static"
+        static.mkdir(parents=True)
+        (static / "index.html").write_text(
+            f'<script src="/static/app.js?v={APP_VERSION}"></script>',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(doctor_module, "PROJECT_ROOT", root)
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "1.6.0")
+        result = check_version_consistency()
+    assert result.status == STATUS_WARN, result.detail
+    assert "已安装 wheel 元数据为 1.6.0" in result.detail, result.detail
+    print("✓ 版本一致性检查覆盖已安装 wheel 元数据")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_version_check_skips_without_pyproject": "需要 tmp_path 夹具",
     "test_version_check_wheel_mode_checks_static": "需要 tmp_path 夹具",
@@ -1529,6 +1578,8 @@ if __name__ == "__main__":
         test_skills_check_missing_root,
         test_doctor_redacts_base_url_credentials,
         test_doctor_offline_flag,
+        test_data_dir_warns_legacy_wheel_memory,
+        test_version_check_flags_installed_wheel_mismatch,
     ):
         mp = pytest.MonkeyPatch()
         try:

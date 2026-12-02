@@ -1146,6 +1146,71 @@ def knowledge_rows_for_volume_check(
     return list(pieces)
 
 
+def _unrecoverable_user_rows(backup: dict[str, Any]) -> tuple[int, int]:
+    """统计导出中恢复端必然跳过的用户行（行程 / 偏好）。
+
+    导出端此前只检查条数与体积：旧版本落库的无出发日期行程、超 2^53-1
+    的存量偏好整数等行能成功导出（200 OK / 退出码 0），恢复时却被逐条
+    丢弃——若账号只有这类行，整份恢复判「没有可恢复的数据」。这里用与
+    :func:`parse_user_export_data` 同源的轻量谓词计数，供导出自检回填
+    ``warning_out``；不做完整解析（50MB 级备份的 CPU / 峰值内存代价与
+    导出本身同量级）。
+    """
+    trips_skipped = 0
+    raw_trips = backup.get("trip_history")
+    if isinstance(raw_trips, list):
+        for row in raw_trips:
+            if not isinstance(row, dict):
+                trips_skipped += 1
+                continue
+            destination = str(row.get("destination") or "")
+            start_raw = str(row.get("start_date") or "").strip()
+            end_raw = str(row.get("end_date") or "").strip()
+            if (
+                not destination.strip()
+                or _text_problem(start_raw)
+                or _text_problem(end_raw)
+                or not _normalize_trip_date(start_raw)
+                or _text_problem(str(row.get("origin") or ""))
+                or _text_problem(destination)
+                or _text_problem(str(row.get("purpose") or ""))
+            ):
+                trips_skipped += 1
+    preferences_skipped = 0
+    raw_preferences = backup.get("preferences")
+    if isinstance(raw_preferences, dict):
+        for index, (key, value) in enumerate(raw_preferences.items(), start=1):
+            name = str(key)
+            if index > _MAX_PREFERENCES:
+                preferences_skipped += 1
+                continue
+            if name == "preferences":
+                # 旧版包裹层可展开恢复（显式顶层优先），不算跳过
+                continue
+            if (
+                not (0 < len(name) <= 64)
+                or not is_manageable_pref_type(name)
+                or _text_problem(name)
+                or _bad_text_in_value(value)
+                or not has_preference_value(value)
+                or _content_beyond_export_depth(value, _PREFERENCE_EXPORT_DEPTH)
+            ):
+                preferences_skipped += 1
+                continue
+            try:
+                value_size = len(
+                    json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                )
+            except (TypeError, ValueError):
+                value_size = None
+            if (
+                value_size is not None
+                and value_size > PREFERENCE_VALUE_MAX_CHARS
+            ):
+                preferences_skipped += 1
+    return trips_skipped, preferences_skipped
+
+
 def export_backup_limit_problem(
     backup: dict[str, Any],
     *,
@@ -1240,6 +1305,25 @@ def export_backup_limit_problem(
             "（无效内容 / 残缺分片组 / 布局冲突）；"
             "备份中的用户数据仍可恢复"
         )
+    # 用户数据轴：导出成功但恢复端必然跳过的行（旧版本的无出发日期行程、
+    # 存量超大整数偏好等）不能静默——写出一份「恢复时丢数据」的备份比
+    # 明确拒绝更危险。
+    if warning_out is not None:
+        trips_skipped, preferences_skipped = _unrecoverable_user_rows(shaped)
+        if trips_skipped:
+            warning_out["trips_skipped_count"] = trips_skipped
+            warning_out["trips_skipped"] = (
+                f"{trips_skipped} 条行程在恢复时会被跳过"
+                "（缺少出发日期 / 目的地为空 / 字段非法）；"
+                "备份中的其余用户数据仍可恢复"
+            )
+        if preferences_skipped:
+            warning_out["preferences_skipped_count"] = preferences_skipped
+            warning_out["preferences_skipped"] = (
+                f"{preferences_skipped} 个偏好值在恢复时会被跳过"
+                "（空值 / 非有限数 / 超大整数 / 嵌套过深）；"
+                "备份中的其余用户数据仍可恢复"
+            )
     return None
 
 
@@ -1839,6 +1923,29 @@ def parse_user_export_data(
     errors: list[str] = []
     notes = warnings_out if warnings_out is not None else errors
     sections: dict[str, Any] = {}
+    # 备份格式版本与未知顶层段：早期备份没有 version（视为 1）；更新版本 /
+    # 其它分支写出的段本版本不认识，静默忽略会让「导入成功」掩盖丢段。
+    # 只提示不拒绝：已知的可恢复段照常恢复。
+    known_sections = {
+        "user_id",
+        "session_id",
+        "exported_at",
+        "version",
+        "preferences",
+        "trip_history",
+        "chat_history",
+        "session_titles",
+        "pinned_sessions",
+        "archived_sessions",
+        "statistics",
+        "knowledge",
+    }
+    for key in data:
+        if key not in known_sections:
+            notes.append(
+                f"备份含本版本不识别的段 {str(key)[:64]!r}"
+                "（可能来自其它版本），该段不会恢复"
+            )
     raw_knowledge = data.get("knowledge")
     raw_knowledge_count = (
         len(raw_knowledge) if isinstance(raw_knowledge, list) else 0

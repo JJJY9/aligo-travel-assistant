@@ -11,7 +11,6 @@ PostgreSQL 长期记忆后端
 import contextlib
 import functools
 import logging
-import re
 import secrets
 import threading
 import time
@@ -49,8 +48,28 @@ from utils.trip_export import (
     is_calendar_uid,
     normalized_uid_token,
 )
+from utils.trip_dedupe import MAX_TRIP_ID_DIGITS, trip_id_number
 from utils.trip_sort import trip_sort_key
 from utils.turn_meta import extract_turn_meta
+
+
+def _forget_legacy_pref_marks(dsn: str) -> None:
+    """丢弃某 DSN 的旧版偏好包裹行迁移标记。
+
+    表结构失效 / 连接重建可能伴随带外数据回退（pg_restore 旧 dump、
+    故障切到旧备份）：若进程仍记得「该账号已展开包裹行」，精确偏好读
+    会跳过包裹行兜底而在整个进程生命周期内读不到。这里只做快照 + 原子
+    discard/pop（set.discard / dict.pop 在 CPython 下原子），不在调用方
+    已持有实例锁 / 迁移锁时反向获取新锁。
+    """
+    if not dsn:
+        return
+    for mark in _LEGACY_PREF_WRAPPER_READY.copy():
+        if mark[0] == dsn:
+            _LEGACY_PREF_WRAPPER_READY.discard(mark)
+    for mark in list(_LEGACY_PREF_WRAPPER_SKIP_UNTIL):
+        if mark[0] == dsn:
+            _LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(mark, None)
 
 
 def _pg_timestamp(value: str) -> str:
@@ -182,6 +201,24 @@ _SCHEMA_ADVISORY_LOCK = "aligo:schema_ddl"
 # UndefinedColumn；每个 DSN 首次触碰行程接口时补建一次
 _TRIP_UID_COLUMN_READY: set[str] = set()
 _TRIP_UID_COLUMN_LOCK = threading.Lock()
+# 进程内等 schema 锁的上限：整批 DDL（含 CREATE INDEX CONCURRENTLY）可能在
+# 大表上远超构造路径的 5 秒 gate。重连 / 漂移路径持着实例连接锁排队等
+# 这把锁时不能无界阻塞（注释「跳过路径必须 O(1)」的同一前提）。
+_SCHEMA_LOCK_WAIT_SEC = 5.0
+# 行程编号水位上限：合法 trip_<n> 编号 ≤ 18 位（与导入端 / JSON 后端同
+# 口径），大于此值的计数器或被手改的存量编号不参与水位，避免 BIGINT 溢出
+_MAX_TRIP_NUMBER = 10**MAX_TRIP_ID_DIGITS - 1
+
+
+def _trip_counter_number(value: Any) -> int:
+    """读取 aligo_trip_counters 水位：非整数 / 越界按 0（不参与水位）。"""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if 0 <= number <= _MAX_TRIP_NUMBER:
+        return number
+    return 0
 # 旧版 preferences 包裹行的进程内懒迁移标记（键：(dsn, user_id)）。PG 读
 # 路径不经过 JSON 加载期展开，历史包裹行会让真实偏好对面板 / 精确认读
 # 不可见；每个账号首次读偏好时展开一次（写回独立类型行并删除包裹行）
@@ -423,7 +460,13 @@ class PostgresLongTermMemory:
         key = self.dsn
         if key in _SCHEMA_READY:
             return
-        with _SCHEMA_LOCK:
+        if not _SCHEMA_LOCK.acquire(timeout=_SCHEMA_LOCK_WAIT_SEC):
+            # 另一线程正在执行整批 DDL（含 CREATE INDEX CONCURRENTLY）：
+            # 重连 / 漂移路径持着实例连接锁排队，不能无限等这把进程锁。
+            # 与「等锁超时跳过 DDL」同口径写退避窗口，后续调用 O(1) 返回。
+            _SCHEMA_SKIP_UNTIL[key] = time.monotonic() + _SCHEMA_SKIP_SEC
+            return
+        try:
             if key in _SCHEMA_READY:
                 return
             if _SCHEMA_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
@@ -435,6 +478,8 @@ class PostgresLongTermMemory:
                 _SCHEMA_READY.add(key)
             else:
                 _SCHEMA_SKIP_UNTIL[key] = time.monotonic() + _SCHEMA_SKIP_SEC
+        finally:
+            _SCHEMA_LOCK.release()
 
     def _ensure_trip_uid_column(self) -> None:
         """懒迁移：DDL 被跳过时补建行程表的历史兼容列（每 DSN 进程内一次）。
@@ -454,10 +499,50 @@ class PostgresLongTermMemory:
         with _TRIP_UID_COLUMN_LOCK:
             if key in _SCHEMA_READY or key in _TRIP_UID_COLUMN_READY:
                 return
-            self._execute(
-                "ALTER TABLE aligo_trips ADD COLUMN IF NOT EXISTS session_id TEXT; "
-                "ALTER TABLE aligo_trips ADD COLUMN IF NOT EXISTS uid_token TEXT"
-            )
+            # 先只读探测列是否齐全：ADD COLUMN IF NOT EXISTS 即使列已存在
+            # 仍取 aligo_trips 的 ACCESS EXCLUSIVE，升级窗口内被长事务
+            # 拖住会超时并让行程读写持续 503。探测不取表锁，齐全即完成。
+            present: set[str] | None = None
+            try:
+                rows = self._fetchall(
+                    "SELECT column_name FROM information_schema.columns"
+                    " WHERE table_schema = current_schema()"
+                    " AND table_name = 'aligo_trips'"
+                    " AND column_name IN ('session_id', 'uid_token')"
+                )
+                present = {str(row[0]) for row in rows}
+            except Exception as exc:  # noqa: BLE001 - 探测失败按缺列走原路径
+                logger.debug(
+                    "行程表列探测失败，按缺列处理：%s", _safe_log_text(exc)
+                )
+            if present is not None and present >= {"session_id", "uid_token"}:
+                _TRIP_UID_COLUMN_READY.add(key)
+                return
+            if _SCHEMA_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
+                # 整批 DDL 刚因锁等待被跳过：退避窗口内不重复发起同一条
+                # 必然等待锁的 DDL；缺列读取仍走既有漂移路径
+                return
+            try:
+                self._execute(
+                    "ALTER TABLE aligo_trips ADD COLUMN IF NOT EXISTS session_id TEXT; "
+                    "ALTER TABLE aligo_trips ADD COLUMN IF NOT EXISTS uid_token TEXT"
+                )
+            except MemoryPersistenceError as exc:
+                import psycopg
+
+                cause = exc.__cause__
+                if not isinstance(
+                    cause,
+                    (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled),
+                ):
+                    raise
+                # 等锁 / 语句超时：列可能已由其它实例补齐，按未完成返回，
+                # 由既有漂移 / 重连路径在退避窗口后重试，不再逐请求 503
+                logger.warning(
+                    "补建行程表列等待锁超时，稍后重试：%s",
+                    redact_secret(exc),
+                )
+                return
             _TRIP_UID_COLUMN_READY.add(key)
 
     def _create_schema(self) -> bool:
@@ -662,6 +747,9 @@ class PostgresLongTermMemory:
             self._conn.close()
         self._conn = self._connect()
         self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+        # 连接重建可能伴随故障切换 / 库回灌：旧版包裹行可能重新出现，
+        # 清掉本 DSN 的展开标记，精确偏好读会重新做一次幂等迁移
+        _forget_legacy_pref_marks(getattr(self, "dsn", ""))
         self._ensure_schema()
         # 旧连接上的 advisory lock 已被服务端释放：在新的连接上按重入计数
         # 重新获取，否则重试的读改写会在没有互斥保护的情况下执行（trip_N /
@@ -714,6 +802,9 @@ class PostgresLongTermMemory:
         _SCHEMA_READY.discard(key)
         _TRIP_UID_COLUMN_READY.discard(key)
         _SCHEMA_SKIP_UNTIL.pop(key, None)
+        # 表结构 / 数据被外部替换后，包裹行可能重新出现：清掉该 DSN 的
+        # 展开标记，让精确偏好读重新走一次幂等迁移（见 _forget_legacy_pref_marks）
+        _forget_legacy_pref_marks(key)
 
     def _run_with_retry_locked(self, operation, replay_safe: bool) -> Any:
         import psycopg
@@ -732,6 +823,13 @@ class PostgresLongTermMemory:
             # 立即重跑幂等 DDL，让「发现漂移」的这个请求自愈，而不是把
             # 既有实例（Web 常驻会话）钉在持续 503 直到进程重启
             self._invalidate_schema_state()
+            if self._connection_in_explicit_transaction():
+                # PostgreSQL 事务已中止（25P02）：此刻执行任何 DDL（连
+                # SET lock_timeout）都必然失败。交给 export_snapshot 的
+                # 重连路径或下一次构造完成自愈，别在死事务里空等进程锁。
+                raise MemoryPersistenceError(
+                    f"PostgreSQL 操作失败：{redact_secret(exc)}"
+                ) from exc
             try:
                 self._ensure_schema()
             except Exception as ensure_exc:  # noqa: BLE001 - 保留原始漂移错误
@@ -2088,9 +2186,9 @@ class PostgresLongTermMemory:
                 trip_id_text = str(trip_id or "")
                 if trip_id_text:
                     used_trip_ids.add(trip_id_text)
-                match = re.fullmatch(r"trip_(\d+)", trip_id_text)
-                if match:
-                    max_number = max(max_number, int(match.group(1)))
+                number = trip_id_number(trip_id_text)
+                if number is not None:
+                    max_number = max(max_number, number)
                 token_by_id[int(row_id)] = str(uid_token or "")
                 if is_calendar_uid(uid_token):
                     used_calendar_uids.add(str(uid_token))
@@ -2103,7 +2201,7 @@ class PostgresLongTermMemory:
             )
             _abort_if_reconnected()
             if counter is not None:
-                max_number = max(max_number, int(counter[0] or 0))
+                max_number = max(max_number, _trip_counter_number(counter[0]))
 
             from utils.trip_import import MAX_TOTAL_TRIPS
 
@@ -2220,10 +2318,10 @@ class PostgresLongTermMemory:
                     # 后编号与创建时间与备份相同）；冲突 / 非法时按水位重新
                     # 编号、按恢复时间落库
                     requested_id = str(trip.get("trip_id") or "")
-                    match = re.fullmatch(r"trip_(\d+)", requested_id)
-                    if match and requested_id not in used_trip_ids:
+                    requested_number = trip_id_number(requested_id)
+                    if requested_number is not None and requested_id not in used_trip_ids:
                         trip_id = requested_id
-                        max_number = max(max_number, int(match.group(1)))
+                        max_number = max(max_number, requested_number)
                     else:
                         trip_id = f"trip_{max_number}"
                     used_trip_ids.add(trip_id)
@@ -2806,15 +2904,15 @@ class PostgresLongTermMemory:
         )
         max_number = 0
         for (trip_id,) in rows:
-            match = re.fullmatch(r"trip_(\d+)", str(trip_id or ""))
-            if match:
-                max_number = max(max_number, int(match.group(1)))
+            number = trip_id_number(trip_id)
+            if number is not None:
+                max_number = max(max_number, number)
         row = self._fetchone(
             "SELECT last_number FROM aligo_trip_counters WHERE user_id = %s",
             (self.user_id,),
         )
         if row is not None:
-            max_number = max(max_number, int(row[0] or 0))
+            max_number = max(max_number, _trip_counter_number(row[0]))
         number = max_number + 1
         self._execute(
             """

@@ -11,6 +11,7 @@ import time
 import weakref
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from .long_term_memory import LongTermMemory
@@ -111,7 +112,7 @@ class MemoryManager:
         self,
         user_id: str,
         session_id: str,
-        storage_path: str = "data/memory",
+        storage_path: str | Path | None = None,
         llm_model=None,
         deleted_guard: Callable[[], bool] | None = None,
     ):

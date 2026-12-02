@@ -774,20 +774,22 @@ def check_version_consistency() -> CheckResult:
                     problems.append(f"pyproject.toml 为 {match.group(1)}")
             else:
                 problems.append("pyproject.toml 中未找到 version")
-    else:
-        # wheel 安装没有源码 pyproject.toml：改用 dist-info 元数据校验
-        try:
-            from importlib.metadata import PackageNotFoundError, version
+    # 已安装元数据在两种形态下都要检查：wheel 安装没有源码 pyproject.toml；
+    # 更常见的混合形态是 venv 里装过旧 wheel 后又从 main 源码运行——控制台
+    # 脚本（aligo / aligo-web）仍执行 site-packages 中的旧代码与旧数据目录，
+    # 源码与安装产物的版本漂移不能静默。
+    try:
+        from importlib.metadata import PackageNotFoundError, version
 
-            installed = version("aligo-travel-assistant")
-        except PackageNotFoundError:
-            installed = None
-        except Exception:  # noqa: BLE001 - 元数据损坏时按未安装处理
-            installed = None
-        if installed:
-            checked.append("wheel 元数据")
-            if not _versions_equal(installed, APP_VERSION):
-                problems.append(f"wheel 元数据为 {installed}")
+        installed = version("aligo-travel-assistant")
+    except PackageNotFoundError:
+        installed = None
+    except Exception:  # noqa: BLE001 - 元数据损坏时按未安装处理
+        installed = None
+    if installed:
+        checked.append("wheel 元数据")
+        if not _versions_equal(installed, APP_VERSION):
+            problems.append(f"已安装 wheel 元数据为 {installed}")
 
     index_html = PROJECT_ROOT / "webapp" / "static" / "index.html"
     if index_html.is_file():
@@ -1189,12 +1191,45 @@ def check_data_dir() -> CheckResult:
     成功不代表可写（只读挂载 / ACL），用临时文件做一次真实写探测并自动
     删除。
     """
-    from utils.paths import default_data_root
+    from utils.paths import default_data_root, is_source_checkout, package_root
 
     target = default_data_root() / "memory"
     problem = probe_data_dir(target)
     if problem is not None:
         return CheckResult("数据目录", STATUS_FAIL, problem)
+    # v1.6.0 wheel 把长期记忆写在 site-packages/data/memory（安装前缀），
+    # 新版本改用用户数据目录：升级后旧账号不会自动迁移，面板与 CLI 静默
+    # 为空，重建 venv / 重装还会把安装前缀里的旧数据整体删除。只读提示、
+    # 不自动搬移（旧进程可能仍在写旧目录）。
+    if not is_source_checkout():
+        legacy = package_root() / "data" / "memory"
+        try:
+            legacy_accounts = {
+                entry.name
+                for entry in legacy.iterdir()
+                if entry.is_file() and entry.name.endswith(".json")
+            }
+        except OSError:
+            legacy_accounts = set()
+        if legacy_accounts:
+            try:
+                current_accounts = {
+                    entry.name
+                    for entry in target.iterdir()
+                    if entry.is_file() and entry.name.endswith(".json")
+                }
+            except OSError:
+                current_accounts = set()
+            only_legacy = legacy_accounts - current_accounts
+            if only_legacy:
+                return CheckResult(
+                    "数据目录",
+                    STATUS_WARN,
+                    f"检测到旧安装目录 {legacy} 中有 {len(only_legacy)} 个"
+                    f"账号记忆未被当前数据根 {target} 识别；"
+                    "请把这些 JSON 复制到新数据根或设置 ALIGO_DATA_DIR 指向"
+                    "旧目录（重建 venv / 重装会删除安装前缀中的旧数据）",
+                )
     return CheckResult("数据目录", STATUS_OK, str(target))
 
 

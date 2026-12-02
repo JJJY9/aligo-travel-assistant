@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from utils.atomic_write import (
+    cleanup_legacy_export_temp_files,
     cleanup_orphan_temp_files,
     write_bytes_atomic,
     write_text_atomic,
@@ -331,6 +332,8 @@ def write_export_files(
     # 硬崩溃（SIGKILL / 断电）留下的 .tmp-<哈希>.<随机>.tmp（含完整
     # 用户数据），这里按本模块临时名形状清扫过期残留
     cleanup_orphan_temp_files(out)
+    # 升级前旧前缀留下的同类残留（导出目标名一次性，同名前缀清理命不中）
+    cleanup_legacy_export_temp_files(out)
     if stem is None:
         json_path, md_path = _claim_export_paths(out, _export_stem(cleaned))
         try:

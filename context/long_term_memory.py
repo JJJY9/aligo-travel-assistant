@@ -35,6 +35,7 @@ from utils.atomic_write import FUTURE_MTIME_TOLERANCE_SEC, fsync_parent_dir
 from utils.errors import MemoryPersistenceError
 from utils.entity_normalize import normalize_city
 from utils.file_lock import file_lock
+from utils.json_safe import MAX_JSON_DEPTH
 from utils.log_redact import redacted_exc_text
 from utils.trip_sort import trip_sort_key
 from utils.preference_values import (
@@ -152,13 +153,20 @@ def _merged_frequent_destinations(raw: object) -> dict[str, int]:
     return merged
 
 
-def _finite_preference_value(value: Any) -> tuple[Any, bool]:
+def _finite_preference_value(value: Any, _depth: int = 0) -> tuple[Any, bool]:
     """把偏好值里的非有限浮点归一为 None（存量自愈，返回 (值, 是否改动)）。
 
     写入侧已拒绝 NaN / Infinity，但旧版本或单机技能用法可能已把
     ``Infinity`` 写进 JSON 文件（非标准 JSON，严格解析器拒读整份文件）。
     列表内单项归一后保留其余项，由调用方的空值规则决定是否整条丢弃。
+
+    带深度上限：旧版本 / 手写 JSON 可以含有数千层嵌套的偏好值（json.loads
+    能解析，递归却会 RecursionError）；异常逃逸到 ``_load`` 的通用 except
+    会把整份记忆判为损坏并隔离。超深子树与 :func:`utils.json_safe.sanitize_json`
+    同口径截为 None（触发迁移备份），不放宽数据契约。
     """
+    if _depth >= MAX_JSON_DEPTH:
+        return None, True
     if isinstance(value, float):
         if not math.isfinite(value):
             return None, True
@@ -167,7 +175,7 @@ def _finite_preference_value(value: Any) -> tuple[Any, bool]:
         changed = False
         cleaned: list[Any] = []
         for item in value:
-            new_item, item_changed = _finite_preference_value(item)
+            new_item, item_changed = _finite_preference_value(item, _depth + 1)
             cleaned.append(new_item)
             changed = changed or item_changed
         return (cleaned, True) if changed else (value, False)
@@ -175,7 +183,7 @@ def _finite_preference_value(value: Any) -> tuple[Any, bool]:
         changed = False
         cleaned_dict: dict[Any, Any] = {}
         for key, item in value.items():
-            new_item, item_changed = _finite_preference_value(item)
+            new_item, item_changed = _finite_preference_value(item, _depth + 1)
             cleaned_dict[key] = new_item
             changed = changed or item_changed
         return (cleaned_dict, True) if changed else (value, False)
@@ -542,7 +550,7 @@ class LongTermMemory:
     def __init__(
         self,
         user_id: str,
-        storage_path: str = "data/memory",
+        storage_path: str | Path | None = None,
         *,
         allow_quarantined: bool = False,
         pg_fallback: bool = False,
@@ -552,7 +560,9 @@ class LongTermMemory:
 
         Args:
             user_id: 用户ID
-            storage_path: 存储路径
+            storage_path: 存储路径。None 使用运行形态对应的数据根
+                （源码 checkout 为仓库 data/，wheel 为用户数据目录）；
+                相对路径锚定到包根（沿用既有契约），绝对路径原样使用
             allow_quarantined: 允许在「主文件缺失 + 存在隔离备份」时重建
                 主文件（仅恢复入口使用：user-import / /api/import）
             pg_fallback: 本实例是 PostgreSQL 故障期的回退存储（工厂置位）：
@@ -560,10 +570,19 @@ class LongTermMemory:
                 错误文案按「稍后重试」而非「更改 ID」给出
         """
         self.user_id = user_id
-        # 相对路径锚定到项目根目录，避免从其它目录运行时数据写到 CWD（Issue #5）
-        storage = Path(storage_path)
-        if not storage.is_absolute():
-            storage = Path(__file__).resolve().parent.parent / storage
+        if storage_path is None:
+            # wheel 安装的包目录是 site-packages：默认值此前锚到包根，
+            # 用户数据会写进安装前缀（重建 venv 即丢失）。源码 checkout
+            # 下 default_data_root() 仍解析为 <仓库>/data，行为不变。
+            from utils.paths import default_data_root
+
+            storage = default_data_root() / "memory"
+        else:
+            # 相对路径锚定到项目根目录，避免从其它目录运行时数据写到 CWD
+            # （Issue #5）
+            storage = Path(storage_path)
+            if not storage.is_absolute():
+                storage = Path(__file__).resolve().parent.parent / storage
         self.storage_path = str(storage)
         self.db_path = os.path.join(self.storage_path, f"{user_id}.json")
         self._write_lock = _lock_for_path(self.db_path)
@@ -1859,6 +1878,24 @@ class LongTermMemory:
         #    - 缺 "value" 的条目会让嵌套迁移下标取值抛 KeyError，整份文件
         #      被误判为损坏并隔离为空数据，必须丢弃
         if isinstance(data.get("preferences"), list):
+            # 显式顶层条目优先（与 PG 读路径、备份导入端和 README 的
+            # 「同名顶层键优先」口径一致）：旧包裹层里的同类型嵌套值不能
+            # 覆盖显式顶层值。只统计会被保留的显式条目（可寻址、非空、
+            # 非保留类型）；空值显式条目稍后会被丢弃，仍允许嵌套值补位。
+            explicit_types: set[str] = set()
+            for pref in data["preferences"]:
+                if not isinstance(pref, dict):
+                    continue
+                pref_type = pref.get("type")
+                if (
+                    isinstance(pref_type, str)
+                    and pref_type != "preferences"
+                    and is_manageable_pref_type(pref_type)
+                    and 0 < len(pref_type) <= 64
+                    and "value" in pref
+                    and has_preference_value(pref["value"])
+                ):
+                    explicit_types.add(pref_type)
             fixed_prefs = []
             for pref_index, pref in enumerate(data["preferences"], 1):
                 if not isinstance(pref, dict):
@@ -1890,7 +1927,16 @@ class LongTermMemory:
                 # 存量 Infinity / NaN（旧版本或单机技能直写）会让 JSON 文件
                 # 变成非标准写法：读取时归一为 None，列表内其余项保留；
                 # 全空后由下面的空值规则整条丢弃
-                pref_value, non_finite = _finite_preference_value(pref.get("value"))
+                try:
+                    pref_value, non_finite = _finite_preference_value(
+                        pref.get("value")
+                    )
+                except RecursionError:  # 防御性：深度上限之外的极端结构
+                    logger.warning(
+                        "偏好值嵌套过深，已丢弃：%s", pref.get("type")
+                    )
+                    destructive = True
+                    continue
                 if non_finite:
                     pref = {**pref, "value": pref_value}
                     destructive = True
@@ -1917,6 +1963,12 @@ class LongTermMemory:
                             # 面板改不掉也删不掉，只能占上限名额
                             and is_manageable_pref_type(nested_pref["type"])
                             and 0 < len(nested_pref["type"]) <= 64
+                            # 保留类型不能经嵌套提升（与导入端跳过
+                            # preferences 同口径）
+                            and nested_pref["type"] != "preferences"
+                            # 显式顶层同类型优先（与 expand_legacy_preference_wrapper
+                            # 的 setdefault 口径一致）：嵌套值不得影子覆盖
+                            and nested_pref["type"] not in explicit_types
                             # 空值 = 未设置：展开后会影子覆盖同类型的有效
                             # 条目（按 type 去重保留最后一条），并在下次写盘
                             # 被顶层空值清洗整条丢弃——与顶层同口径拒绝
@@ -1930,7 +1982,7 @@ class LongTermMemory:
                             )
                         else:
                             logger.warning(
-                                "丢弃嵌套偏好中的非法条目（第 %d 条）",
+                                "丢弃嵌套偏好中的无效或重复条目（第 %d 条）",
                                 nested_index,
                             )
                             destructive = True
@@ -2009,7 +2061,24 @@ class LongTermMemory:
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
-                    handle.write(payload.encode("utf-8"))
+                    try:
+                        payload_bytes = payload.encode("utf-8")
+                    except UnicodeEncodeError:
+                        # 合法 JSON 里的 \ud800 转义经 json.loads 会还原成
+                        # 真正的孤立代理项（手写 / 外部工具写坏的存量文件），
+                        # 加载与读取正常但整文件重写时 encode 失败会让该账号
+                        # 所有写接口持续 503。回退到 ensure_ascii=True：代理项
+                        # 写成转义文本，文件仍是合法 UTF-8 JSON，回读可逆。
+                        logger.warning(
+                            "长期记忆含无法 UTF-8 编码的字符，改用转义序列落盘"
+                        )
+                        payload = json.dumps(
+                            self.data,
+                            ensure_ascii=True,
+                            separators=(",", ":"),
+                        )
+                        payload_bytes = payload.encode("utf-8")
+                    handle.write(payload_bytes)
                     handle.flush()
                     # 持久化屏障：os.replace 只保证原子替换，不保证临时文件
                     # 数据已落盘（NTFS 的 rename 元数据可能先于数据页写回）。

@@ -106,6 +106,7 @@ def test_user_export_writes_json_and_markdown(monkeypatch):
     md_path = next(path for path in files if path.suffix == ".md")
     data = json.loads(json_path.read_text(encoding="utf-8"))
     assert data["user_id"] == "u-export"
+    assert data["version"] == 1, "备份需带格式版本标识"
     assert data["preferences"]["home_location"] == "北京"
     assert data["trip_history"][0]["destination"] == "上海"
     assert data["session_titles"] == {"s1": "出差规划"}, "导出需包含会话标题"
