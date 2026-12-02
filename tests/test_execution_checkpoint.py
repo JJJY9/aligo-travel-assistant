@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -308,6 +309,54 @@ def test_clear_scope_removes_only_matching_session():
         print("✓ 按会话作用域清理检查点")
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_update_step_serializes_across_store_instances():
+    """同根目录的两个 CheckpointStore 并发读-改-写同一键不丢步骤。
+
+    每个会话实例持有自己的 store；实例级锁挡不住「load 整份 → 修改 →
+    save 整份」被另一实例插入，后写者会用旧快照覆盖。互斥按根目录共享
+    后两个步骤都必须保留。
+    """
+    root = tempfile.mkdtemp(prefix="chailv_ckpt_")
+    try:
+        first = CheckpointStore(root=root)
+        second = CheckpointStore(root=root)
+        real_load_a = first._load_unlocked
+        real_load_b = second._load_unlocked
+
+        def slow_load_a(key):
+            time.sleep(0.15)
+            return real_load_a(key)
+
+        def slow_load_b(key):
+            time.sleep(0.15)
+            return real_load_b(key)
+
+        first._load_unlocked = slow_load_a  # type: ignore[method-assign]
+        second._load_unlocked = slow_load_b  # type: ignore[method-assign]
+        barrier = threading.Barrier(2)
+
+        def worker(store, step):
+            barrier.wait()
+            store.update_step("u1:s1:req", step, {"ok": True})
+
+        threads = [
+            threading.Thread(target=worker, args=(first, "stepA")),
+            threading.Thread(target=worker, args=(second, "stepB")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive(), "检查点写入线程超时"
+        state = CheckpointStore(root=root).load("u1:s1:req")
+        assert set((state or {}).get("steps") or {}) == {"stepA", "stepB"}, (
+            "跨实例并发更新丢步骤：重试会重跑已成功的子智能体"
+        )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("✓ 同根目录多实例的检查点读-改-写互斥不丢步骤")
 
 
 def test_clear_session_checkpoints_uses_default_store():
@@ -865,6 +914,7 @@ if __name__ == "__main__":
     test_clear_scope_removes_only_matching_session()
     test_clear_session_checkpoints_uses_default_store()
     test_clear_session_checkpoints_uses_empty_custom_store()
+    test_update_step_serializes_across_store_instances()
     test_orchestration_checkpoint_store_cleans_legacy()
     test_default_store_cleans_stale_legacy_checkpoints()
     test_explicit_root_does_not_clean_legacy_checkpoints()

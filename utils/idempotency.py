@@ -63,9 +63,11 @@ class IdempotencyCache:
         self.max_entries = max(1, int(max_entries))
         self.ttl_sec = max(0.0, float(ttl_sec))
         self._lock = threading.Lock()
-        self._entries: OrderedDict[IdempotencyKey, tuple[float, dict[str, Any]]] = (
-            OrderedDict()
-        )
+        # (创建时刻, 响应载荷, 轮次标签)：标签记录写缓存时请求的
+        # client_turn_id，供「删除最后一轮」按轮次精确清理（见 discard_turn）
+        self._entries: OrderedDict[
+            IdempotencyKey, tuple[float, dict[str, Any], str]
+        ] = OrderedDict()
 
     def get(self, key: IdempotencyKey) -> dict[str, Any] | None:
         """命中返回深拷贝；过期 / 不存在返回 None。"""
@@ -74,7 +76,7 @@ class IdempotencyCache:
             entry = self._entries.get(key)
             if entry is None:
                 return None
-            created_at, payload = entry
+            created_at, payload, _turn_id = entry
             if self.ttl_sec and (now - created_at) > self.ttl_sec:
                 self._entries.pop(key, None)
                 return None
@@ -94,7 +96,7 @@ class IdempotencyCache:
         """
         if self.ttl_sec:
             now = time.monotonic()
-            for key, (created_at, _) in self._entries.items():
+            for key, (created_at, _payload, _turn_id) in self._entries.items():
                 if now - created_at > self.ttl_sec:
                     self._entries.pop(key)
                     return key, False
@@ -108,23 +110,37 @@ class IdempotencyCache:
 
         # 断连回合的 ``__incomplete__`` 标记被淘汰 = 重试会重复执行并二次
         # 落库；先在同一 victim 用户内淘汰普通完成响应，标记留到最后
-        for key, (_, payload) in self._entries.items():
+        for key, (_, payload, _turn_id) in self._entries.items():
             if key[0] == victim_user and not _is_incomplete(payload):
                 self._entries.pop(key)
                 return key, False
-        for key, (_, payload) in self._entries.items():
+        for key, (_, payload, _turn_id) in self._entries.items():
             if not _is_incomplete(payload):
                 self._entries.pop(key)
                 return key, False
         # 极端情形（缓存里全是标记）才淘汰最旧的标记，保证循环收敛
-        key, (_, payload) = self._entries.popitem(last=False)
+        key, (_, payload, _turn_id) = self._entries.popitem(last=False)
         return key, _is_incomplete(payload)
 
-    def put(self, key: IdempotencyKey, payload: dict[str, Any]) -> None:
-        """写入完成响应；超上限时按用户公平淘汰最久未使用的条目。"""
+    def put(
+        self,
+        key: IdempotencyKey,
+        payload: dict[str, Any],
+        *,
+        turn_id: str | None = None,
+    ) -> None:
+        """写入完成响应；超上限时按用户公平淘汰最久未使用的条目。
+
+        ``turn_id`` 是写缓存请求的 client_turn_id，只用于
+        :meth:`discard_turn` 按轮次精确清理，不进入回放载荷。
+        """
         evicted_marker_user: str | None = None
         with self._lock:
-            self._entries[key] = (time.monotonic(), copy.deepcopy(payload))
+            self._entries[key] = (
+                time.monotonic(),
+                copy.deepcopy(payload),
+                str(turn_id or ""),
+            )
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_entries:
                 evicted = self._evict_fair_locked()
@@ -159,8 +175,37 @@ class IdempotencyCache:
         with self._lock:
             doomed = [
                 key
-                for key, (_, payload) in self._entries.items()
+                for key, (_, payload, _turn_id) in self._entries.items()
                 if key[0] == uid
+                and (
+                    key[1] == sid
+                    or str(payload.get("session_id") or "").strip() == sid
+                )
+            ]
+            for key in doomed:
+                self._entries.pop(key, None)
+
+    def discard_turn(self, user_id: str, session_id: str, turn_id: str) -> None:
+        """只清除某用户某会话中指定轮次写入的条目（删除最后一轮）。
+
+        ``discard_session`` 按会话整清会连带作废同会话其它轮次的成功
+        响应与 ``__incomplete__`` 标记：其它客户端在响应丢失后用原幂等
+        键重试会重新执行并二次落库（README 的幂等契约承诺回放）。条目在
+        写入时记录了 client_turn_id（``put(turn_id=...)``），这里按它
+        精确清理；``turn_id`` 为空时直接返回，由调用方决定回退整会话清理。
+        无轮次标签的条目（如 last-turn 回放记录）不会被误删。
+        """
+        uid = str(user_id or "").strip()
+        sid = str(session_id or "").strip()
+        tid = str(turn_id or "").strip()
+        if not sid or not tid:
+            return
+        with self._lock:
+            doomed = [
+                key
+                for key, (_, payload, entry_turn) in self._entries.items()
+                if key[0] == uid
+                and entry_turn == tid
                 and (
                     key[1] == sid
                     or str(payload.get("session_id") or "").strip() == sid

@@ -1106,12 +1106,92 @@ def test_import_discards_tombstones_for_restored_messages(monkeypatch):
         if str(message.get("session_id")) == session_id
     }
     assert fingerprints == expected and fingerprints
-    # 幂等重导（0 新增）不再清理墓碑
+    # 幂等重导（0 新增但全部命中已有库内容）再次解禁：首次解禁若因
+    # Redis 抖动失败或进程被中断，重跑必须重试，否则墓碑要等 TTL 才失效
     calls.clear()
     again = import_user_data(store, sections)
     assert again["messages_added"] == 0
-    assert calls == []
-    print("✓ 备份恢复解除已恢复消息的删除墓碑")
+    assert len(calls) == 1 and calls[0][2] == expected, calls
+    print("✓ 备份恢复解除已恢复消息的删除墓碑（幂等重导重试解禁）")
+
+
+def test_import_tombstone_fingerprint_matches_prepared_timestamp(monkeypatch):
+    """缺时间戳恢复消息的墓碑指纹必须按落库补齐后的时间戳计算。
+
+    落库前 prepare_import_messages 会给缺失时间戳补锚点；解禁若按备份
+    原始时间戳（None→""）计算，指纹与墓碑里记录的落库指纹不同，无时间
+    戳的恢复轮次永远解不了禁。
+    """
+    from config import STORAGE_CONFIG
+
+    from context import storage as storage_module
+    from context.short_term_memory import _canonical_timestamp, message_content_id
+    from utils.chat_import import prepare_import_messages
+    from utils.user_import import import_user_data
+
+    calls: list[set[str]] = []
+    monkeypatch.setitem(
+        STORAGE_CONFIG, "redis_url", "redis://example.invalid:6379/0"
+    )
+    monkeypatch.setattr(
+        storage_module,
+        "discard_short_term_tombstones",
+        lambda session_id, user_id, content_ids: calls.append(
+            set(content_ids)
+        ),
+    )
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "Q1",
+                "session_id": "s-miss",
+                "timestamp": "2026-11-01T09:00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "A1",
+                "session_id": "s-miss",
+                "timestamp": "2026-11-01T09:00:01",
+            },
+            {
+                "role": "user",
+                "content": "Q2",
+                "session_id": "s-miss",
+                "timestamp": "",
+            },
+            {
+                "role": "assistant",
+                "content": "A2",
+                "session_id": "s-miss",
+                "timestamp": "",
+            },
+        ]
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == []
+    store = _real_store("u-tomb-missing-ts")
+    import_user_data(store, sections)
+    assert len(calls) == 1, calls
+    prepared = prepare_import_messages(sections["messages"])
+    expected = {
+        message_content_id(
+            {
+                "role": message["role"],
+                "content": message["content"],
+                "timestamp": _canonical_timestamp(message["timestamp"]) or "",
+            }
+        )
+        for message in prepared
+    }
+    assert calls[0] == expected, calls[0] ^ expected
+    empty_fingerprint = message_content_id(
+        {"role": "user", "content": "Q2", "timestamp": ""}
+    )
+    assert empty_fingerprint not in calls[0], (
+        "缺时间戳消息不能按原始空时间戳计算指纹"
+    )
+    print("✓ 缺时间戳恢复消息的墓碑指纹与落库口径一致")
 
 
 def test_preview_matches_import_on_global_knowledge_limit(monkeypatch):
@@ -1359,12 +1439,14 @@ def test_partial_import_still_discards_restored_tombstones(monkeypatch):
     assert len(calls) == 1 and calls[0][0] == "s1" and calls[0][2], (
         "消息落库成功即应解除墓碑，不能等整次导入成功"
     )
-    # 修复元数据写入后重跑：消息去重为 0 新增，但墓碑已在首次解禁
+    # 修复元数据写入后重跑：消息去重为 0 新增，但本次全部命中已有库
+    # 内容，仍要重试解禁（首次解禁可能因 Redis 抖动失败）
     monkeypatch.setattr(store, "set_session_titles", original_titles)
     counts = import_user_data(store, sections)
     assert counts["messages_added"] == 0
-    assert len(calls) == 1, "0 新增的幂等重导不再重复解禁"
-    print("✓ 部分成功的导入同样解除恢复消息墓碑")
+    assert len(calls) == 2, "0 新增但命中已有内容的幂等重导要重试解禁"
+    assert calls[1][2] == calls[0][2]
+    print("✓ 部分成功的导入同样解除恢复消息墓碑（重跑重试）")
 
 
 def test_import_duplicate_message_counts():
@@ -2805,6 +2887,44 @@ def test_cli_import_partial_failure_still_rolls_back_late_deleted(monkeypatch):
         "部分成功路径同样要回滚写入期间被删除的会话"
     )
     print("✓ CLI 导入部分失败时仍回滚迟到删除的会话")
+
+
+def test_cli_import_keyboard_interrupt_still_rolls_back_late_deleted(monkeypatch):
+    """CLI 导入被 Ctrl-C 中断时，写入期间被删的会话仍要回滚。"""
+    from utils import tombstones
+    from utils import user_import as user_import_module
+
+    payload = {
+        "chat_history": [
+            {"role": "user", "content": "恢复期间被删", "session_id": "s-late"}
+        ]
+    }
+    path = _write_json(payload)
+    store = _real_store("u-cli-int-late")
+    flags = {"late": False}
+    original_import = user_import_module.import_user_data
+
+    def import_then_interrupt(store_obj, sections, **kwargs):
+        original_import(store_obj, sections, **kwargs)
+        flags["late"] = True
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(
+        user_import_module, "import_user_data", import_then_interrupt
+    )
+    monkeypatch.setattr(
+        tombstones,
+        "is_sessions_deleted",
+        lambda user_id, session_ids: (
+            {"s-late"} if flags["late"] else set()
+        ),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _run_import(monkeypatch, "u-cli-int-late", path, store, as_json=True)
+    assert store.get_chat_history(session_id="s-late") == [], (
+        "中断路径同样要回滚写入期间被删除的会话"
+    )
+    print("✓ CLI 导入被 Ctrl-C 中断时仍回滚迟到删除的会话")
 
 
 def test_cli_import_rollback_counts_only_applied_entries(monkeypatch):

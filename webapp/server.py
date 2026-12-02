@@ -3539,6 +3539,7 @@ def _remember_idempotent(
     endpoint: str,
     message: str,
     payload: dict[str, Any],
+    client_turn_id: str = "",
 ) -> None:
     """写入幂等缓存，并在「解析后的会话 id」下再索引一份。
 
@@ -3546,8 +3547,12 @@ def _remember_idempotent(
     session 帧后才知道服务端生成的会话 id，同键重试会带上它；只写请求
     session 的键会让这类重试永远 miss、重新执行一遍。两处都写入，重试
     无论用哪个 id 都能回放（成功响应或未完成标记）。
+
+    ``client_turn_id`` 作为轮次标签随条目保存：删除最后一轮时按轮次精确
+    清理（``IdempotencyCache.discard_turn``），不会连带作废同会话其它
+    轮次的回放与防重标记。
     """
-    idempotency.put(idem_key, payload)
+    idempotency.put(idem_key, payload, turn_id=client_turn_id or "")
     request_session = request_session_id or ""
     if resolved_session_id and resolved_session_id != request_session:
         idempotency.put(
@@ -3559,6 +3564,7 @@ def _remember_idempotent(
                 message=message,
             ),
             payload,
+            turn_id=client_turn_id or "",
         )
 
 
@@ -9120,16 +9126,27 @@ def create_app(model: Any = None) -> FastAPI:
                 return {"session_id": session_id, "removed": 0, "mismatch": True}
 
             if removed > 0:
-                # 删除最后一轮不落会话墓碑：只有清掉幂等缓存才能阻止旧答案
-                # 在「编辑后重发」时被同键回放
-                await asyncio.to_thread(
-                    state.idempotency.discard_session, user_id, session_id
-                )
+                # 删除最后一轮不落会话墓碑：只有清掉该轮次的幂等缓存才能
+                # 阻止旧答案在「编辑后重发」时被同键回放。按轮次精确清理：
+                # 整会话清空会连带作废同会话其它轮次的回放与 __incomplete__
+                # 防重标记（其它客户端响应丢失后同键重试会二次落库）。
+                # 老客户端 / 只带 expect 的请求没有 turn_id，回退整会话清理。
+                if turn_id:
+                    await asyncio.to_thread(
+                        state.idempotency.discard_turn,
+                        user_id,
+                        session_id,
+                        turn_id,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        state.idempotency.discard_session, user_id, session_id
+                    )
                 # 被删除轮次仍可能留在摘要缓存里（冷却期不校验窗口）：
                 # 长期总结对全用户失效，滚动摘要只清本会话
                 _invalidate_summary_caches(user_id, session_id)
                 if replay_key is not None:
-                    # 必须在 discard_session 之后写入：它按会话清空全部
+                    # 必须在轮次清理之后写入：整会话回退按会话清空全部
                     # 条目，会把刚写好的回退记录一并抹掉
                     await asyncio.to_thread(
                         state.idempotency.put,
@@ -9359,14 +9376,21 @@ def create_app(model: Any = None) -> FastAPI:
                     )
                 if cached.get("__incomplete__"):
                     # 上一请求已落库但客户端断连没收到响应：不能重放
-                    # 空答案，也不能重新执行（会在历史里追加第二份问答）
-                    raise HTTPException(
-                        status_code=409,
-                        detail=str(
+                    # 空答案，也不能重新执行（会在历史里追加第二份问答）。
+                    # 响应体带上已解析的会话 id，与流式端点的 session 帧
+                    # 同口径——首条消息不带 session_id 的客户端从未收到
+                    # 首次响应，只能靠这里拿到落库会话去对账，否则只能
+                    # 去会话列表里猜或等标记过期后重发（再开一个新会话）。
+                    content: dict[str, Any] = {
+                        "detail": str(
                             cached.get("message")
                             or "上一请求已处理但响应未送达，请刷新会话历史"
                         ),
-                    )
+                        "persisted": True,
+                    }
+                    if cached_session_id:
+                        content["session_id"] = cached_session_id
+                    return JSONResponse(status_code=409, content=content)
                 response.headers.update(rate_headers)
                 response.headers["X-Idempotent-Replay"] = "1"
                 return cached
@@ -9523,6 +9547,7 @@ def create_app(model: Any = None) -> FastAPI:
                             "__incomplete__": True,
                             "message": "上一请求已处理但响应未送达，请刷新会话历史",
                         },
+                        client_turn_id=payload.client_turn_id or "",
                     )
         response.headers.update(rate_headers)
         # reply / agents 来自模型输出：孤立代理项（截断 emoji 的转义）会让
@@ -9549,6 +9574,7 @@ def create_app(model: Any = None) -> FastAPI:
                 endpoint="chat",
                 message=payload.message,
                 payload=response_payload,
+                client_turn_id=payload.client_turn_id or "",
             )
         return response_payload
 
@@ -9858,6 +9884,7 @@ def create_app(model: Any = None) -> FastAPI:
                             "__incomplete__": True,
                             "message": "上一请求已处理但响应未送达，请刷新会话历史",
                         },
+                        client_turn_id=payload.client_turn_id or "",
                     )
 
                 lease.set_after_stop(_mark_stream_incomplete)
@@ -9916,6 +9943,7 @@ def create_app(model: Any = None) -> FastAPI:
                                 endpoint="chat_stream",
                                 message=payload.message,
                                 payload=_json_safe_value(done_event),
+                                client_turn_id=payload.client_turn_id or "",
                             )
                         _emit_terminal(done_event)
                     except asyncio.CancelledError:

@@ -2536,6 +2536,7 @@ class LongTermMemory:
         dedupe: bool = False,
         *,
         added_by_session: dict[str, int] | None = None,
+        matched_out: list[int] | None = None,
     ) -> int:
         """批量追加聊天消息（备份恢复）：一次重载 + 一次原子写回。
 
@@ -2546,13 +2547,17 @@ class LongTermMemory:
         见 :mod:`utils.chat_import`），并按时间戳把恢复消息并入全局历史。
         ``added_by_session`` 传入 dict 时清空并回填本次**实际写入**的按会话
         计数：导入端「写入期间会话被删除」的迟到回滚据此只扣真正新增的
-        消息（按备份段扣分会高估）。返回实际写入的条数。
+        消息（按备份段扣分会高估）。``matched_out`` 传入列表时写回本次
+        命中已有库内容（含被跳过提问连带跳过的回答）的条数：幂等重导
+        新增为 0 时导入端仍可据此重试上次失败 / 中断的墓碑解禁。返回实际
+        写入的条数。
         """
         now = datetime.now().isoformat()
         if added_by_session is not None:
             added_by_session.clear()
         prepared = prepare_import_messages(messages)
         had_incoming = bool(prepared)
+        matched = 0
         if dedupe:
             history = self.data["chat_history"]
             existing = Counter(
@@ -2565,7 +2570,16 @@ class LongTermMemory:
                 )
                 for item in history
             )
+            valid_count = sum(
+                1
+                for message in prepared
+                if str(message.get("role") or "") in {"user", "assistant"}
+            )
             prepared = filter_import_messages(prepared, existing)
+            matched = max(0, valid_count - len(prepared))
+        if matched_out is not None:
+            matched_out.clear()
+            matched_out.append(matched)
         to_add: list[dict[str, Any]] = []
         for message in prepared:
             role = str(message.get("role") or "")

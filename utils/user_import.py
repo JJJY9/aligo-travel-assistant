@@ -3059,10 +3059,17 @@ def _discard_restored_message_tombstones(
     except Exception:  # noqa: BLE001 - 依赖缺失时跳过解禁
         return
     user_id = str(getattr(store, "user_id", "") or "")
+    # 落库前 add_chat_messages 会经 prepare_import_messages 给缺失 / 非法
+    # 时间戳的消息补锚点时间；指纹若按备份原始时间戳（None→""）计算，
+    # 与墓碑里记录的落库指纹不一致——无时间戳的恢复轮次永远解不了禁，
+    # 模型上下文会一直缺这一轮直到墓碑 TTL。先按同一口径补齐再算指纹
+    # （合法时间戳原样保留，正常路径指纹逐字节不变）
+    dict_rows = [message for message in messages if isinstance(message, dict)]
+    if not dict_rows:
+        return
+    prepared = prepare_import_messages(dict_rows)
     by_session: dict[str, list[str]] = {}
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
+    for message in prepared:
         session_id = message.get("session_id")
         role = message.get("role")
         content = message.get("content")
@@ -3258,22 +3265,34 @@ def _import_user_data_locked(
             # 批量写入 + 存储层写锁内去重：JSON 后端一次重载一次原子写回
             # （逐条写是 O(n²)，大备份会跑几分钟到数小时）；去重放在写锁内
             # 使并发导入也不会因锁外快照过期而重复插入
+            matched_out: list[int] = []
             if applied_out is not None:
                 added = store.add_chat_messages(
-                    messages, dedupe=True, added_by_session=msg_by_session
+                    messages,
+                    dedupe=True,
+                    added_by_session=msg_by_session,
+                    matched_out=matched_out,
                 )
             else:
-                added = store.add_chat_messages(messages, dedupe=True)
+                added = store.add_chat_messages(
+                    messages, dedupe=True, matched_out=matched_out
+                )
             added = int(added if added is not None else len(messages))
             result["messages_added"] = added
             result["messages_skipped"] = len(messages) - added
-            if added > 0:
+            matched = int(matched_out[0]) if matched_out else 0
+            if added > 0 or matched > 0:
                 # 墓碑解禁紧跟消息段真正落库之后：后续元数据段失败会抛
                 # PartialImportError（用户按提示重跑时消息已去重、新增为 0），
                 # 放在整次导入成功之后会让本次恢复的消息一直命中 :tomb，
                 # 面板 / 长期记忆有、模型上下文永远缺这一轮。只在消息段
                 # 确实写入后解禁——偏好 / 行程段失败时不能按全量 sections
-                # 清墓碑（会放开从未恢复内容的删除）
+                # 清墓碑（会放开从未恢复内容的删除）。
+                # matched > 0（本次消息全部/部分已存在于库中）同样解禁：
+                # 首次解禁因 Redis 抖动失败或导入中途被中断时，重跑新增
+                # 为 0 也必须重试解禁，否则墓碑要等 TTL 才失效。matched=0
+                # 且 added=0 说明一条合法消息都没进库，不能按全量 sections
+                # 清墓碑
                 _discard_restored_message_tombstones(store, sections)
 
         titles = sections.get("titles", {})
