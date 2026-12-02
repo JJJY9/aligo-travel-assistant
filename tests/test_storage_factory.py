@@ -10144,13 +10144,11 @@ def test_json_save_surrogate_escape_falls_back_to_ascii():
 def test_deep_legacy_preference_value_does_not_quarantine_store():
     """深嵌套旧偏好值按 sanitize_json 口径截断，整份存档不被隔离。"""
     with tempfile.TemporaryDirectory() as tmp:
-        deep = "[" * 1000 + "]" * 1000
-        try:
-            json.loads(deep)
-        except RecursionError:
-            # Python 3.10 的 json 扫描器受解释器递归上限约束，连解析都
-            # 完成不了（隔离发生在解析阶段，深度截断来不及执行）
-            pytest.skip("当前解释器的 json.loads 无法解析 1000 层测试数据")
+        # 深度取 200：高于 MAX_JSON_DEPTH（50）、低于各支持版本 json.loads
+        # 的递归上限（3.10 的 C 解码器在 ~1000 层抛 RecursionError，那属于
+        # 解析层限制、不在本修复范围）；构造期栈深随运行形态变化，1000 层
+        # 的预检在 pytest 内不可靠，故取与栈深无关的安全值
+        deep = "[" * 200 + "]" * 200
         raw = (
             '{"user_id":"u","chat_history":[{"role":"user","content":"hello",'
             '"session_id":"s1","timestamp":"2026-12-01T10:00:00"}],'
