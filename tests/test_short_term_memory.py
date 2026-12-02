@@ -2286,6 +2286,30 @@ def test_poison_warning_redacts_message_content(monkeypatch, caplog):
     print("✓ 毒操作告警不泄露消息内容")
 
 
+def test_redis_failure_warning_redacts_connection_uri(monkeypatch, caplog):
+    """Redis 连接异常可能带完整 URI（含密码）：降级告警必须先脱敏。"""
+    import logging
+
+    from context import short_term_memory as module
+
+    class _LeakyRedis(_FlakyRedis):
+        def _check(self):
+            raise ConnectionError(
+                "Error connecting to redis://alice:S3cr3tPw@cache.internal:6379/0"
+            )
+
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    memory = module.RedisShortTermMemory(
+        _LeakyRedis(), "s-leak", max_turns=5, user_id="u1"
+    )
+    with caplog.at_level(logging.WARNING, logger="context.short_term_memory"):
+        memory.get_recent_context()
+    assert "S3cr3tPw" not in caplog.text, caplog.text
+    assert "redis://***@" in caplog.text, caplog.text
+    assert "Redis 短期记忆不可用" in caplog.text, caplog.text
+    print("✓ Redis 降级告警脱敏连接 URI")
+
+
 def test_replay_discards_queue_when_session_deleted(monkeypatch):
     """另一进程删除会话后：排队的故障期新增不能再重放回 Redis。"""
     from context import short_term_memory as module

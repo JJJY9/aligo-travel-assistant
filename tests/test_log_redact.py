@@ -342,6 +342,44 @@ def test_redacted_exc_text_masks_cause_chain():
     print("✓ redacted_exc_text 遮蔽异常链中的凭据")
 
 
+def test_redacted_exc_text_is_single_line_and_strips_controls():
+    """上游错误体里的换行 / ANSI / C1 控制符不得拆行或伪造日志行。"""
+    import io
+    import logging
+
+    from utils.log_redact import redacted_exc_text
+
+    message = (
+        "body:" + chr(10)
+        + "2026-12-02 10:00:00,000 ERROR forged.logger - 伪造行"
+        + chr(13) + chr(0x1b) + "[31m" + chr(0x85) + chr(0x2028)
+        + " postgresql://alice:S3cr3tPw@db.internal/x"
+    )
+    try:
+        raise RuntimeError(message)
+    except RuntimeError as exc:
+        text = redacted_exc_text(exc)
+    assert chr(10) not in text and chr(13) not in text, text
+    assert chr(0x1b) not in text and chr(0x85) not in text, text
+    assert chr(0x2028) not in text, text
+    assert "S3cr3tPw" not in text and "postgresql://***@" in text, text
+    assert "Traceback" in text and "RuntimeError" in text
+
+    # 与生产 text 格式一致：一条 ERROR 记录只占一个物理行
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    probe = logging.getLogger("test.redacted.exc.singleline")
+    probe.handlers = [handler]
+    probe.propagate = False
+    probe.setLevel(logging.ERROR)
+    probe.error("失败: %s", text)
+    assert len(buf.getvalue().splitlines()) == 1, buf.getvalue()
+    print("✓ redacted_exc_text 单行化并剥离控制符")
+
+
 def test_redact_paths_covers_unicode_whitespace_in_paths():
     """U+3000 / NBSP 等横向空白后的路径段同样整体遮蔽（不跨行）。"""
     from utils.log_redact import redact_local_paths, redact_paths
@@ -402,6 +440,7 @@ if __name__ == "__main__":
     test_redact_secret_masks_libpq_quoted_tokens()
     test_redact_secret_url_scheme_is_bounded_for_linear_time()
     test_redacted_exc_text_masks_cause_chain()
+    test_redacted_exc_text_is_single_line_and_strips_controls()
     test_redact_paths_hides_internal_paths_and_urls()
     test_redact_paths_covers_macos_and_nix_roots()
     test_redact_local_paths_keeps_urls_intact()

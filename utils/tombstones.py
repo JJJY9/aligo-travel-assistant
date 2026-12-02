@@ -11,6 +11,9 @@ import logging
 import time
 from typing import Any
 
+from utils.access_log import _safe_log_text
+from utils.log_redact import redact_secret
+
 logger = logging.getLogger(__name__)
 
 DELETED_KEY_PREFIX = "aligo:deleted"
@@ -67,7 +70,7 @@ def _shared_client(force: bool = False) -> "Any | None":
         return get_shared_redis_client(force=force)
     except Exception as exc:  # noqa: BLE001 - 墓碑失败不影响删除本身
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("读取共享 Redis 失败，跳过删除墓碑操作：%s", exc)
+        logger.warning("读取共享 Redis 失败，跳过删除墓碑操作：%s", _safe_log_text(redact_secret(exc)))
         return None
 
 
@@ -137,7 +140,7 @@ def bump_session_epoch(
         return True
     except Exception as exc:  # noqa: BLE001 - 纪元失败由墓碑兜底
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("写入会话纪元失败：%s", exc)
+        logger.warning("写入会话纪元失败：%s", _safe_log_text(redact_secret(exc)))
     retry_client = _shared_client(force=True)
     if retry_client is None:
         return False
@@ -146,7 +149,7 @@ def bump_session_epoch(
         return True
     except Exception as exc:  # noqa: BLE001 - 重试仍失败由墓碑兜底
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("重试写入会话纪元失败：%s", exc)
+        logger.warning("重试写入会话纪元失败：%s", _safe_log_text(redact_secret(exc)))
         return False
 
 
@@ -169,7 +172,7 @@ def get_session_epoch_state(
         value = client.get(epoch_key(user_id, session_id))
     except Exception as exc:  # noqa: BLE001 - 读取失败按「读不到」处理
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("读取会话纪元失败：%s", exc)
+        logger.warning("读取会话纪元失败：%s", _safe_log_text(redact_secret(exc)))
         return False, None
     if value is None:
         return True, None
@@ -209,7 +212,7 @@ def mark_session_deleted(
         )
     except Exception as exc:  # noqa: BLE001 - 墓碑失败不影响删除本身
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("写入共享删除墓碑失败：%s", exc)
+        logger.warning("写入共享删除墓碑失败：%s", _safe_log_text(redact_secret(exc)))
         # SET 失败（陈旧连接等）不应跳过「删除一定推进纪元」的承诺：
         # redis-py 会丢弃坏连接，紧随其后的 INCR 可经新连接成功；这条
         # 保护正是无墓碑删除（trip_only / metadata_only）的唯一手段。
@@ -257,7 +260,7 @@ def is_session_deleted(
         return bool(client.exists(deleted_key(user_id, session_id)))
     except Exception as exc:  # noqa: BLE001 - 墓碑读取失败按未删除处理
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("读取共享删除墓碑失败：%s", exc)
+        logger.warning("读取共享删除墓碑失败：%s", _safe_log_text(redact_secret(exc)))
         return False
 
 
@@ -306,7 +309,7 @@ def is_sessions_deleted(
                     deleted.add(session_id)
     except Exception as exc:  # noqa: BLE001 - 墓碑读取失败按未删除处理
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("读取共享删除墓碑失败：%s", exc)
+        logger.warning("读取共享删除墓碑失败：%s", _safe_log_text(redact_secret(exc)))
     return deleted
 
 
@@ -337,7 +340,7 @@ def reassert_session_deleted(
         return True
     except Exception as exc:  # noqa: BLE001 - 墓碑失败不影响删除本身
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("重写共享删除墓碑失败：%s", exc)
+        logger.warning("重写共享删除墓碑失败：%s", _safe_log_text(redact_secret(exc)))
         return False
 
 
@@ -367,6 +370,6 @@ def unmark_session_deleted(
         return bool(client.eval(_UNMARK_TOMBSTONE_LUA, 1, key, source))
     except Exception as exc:  # noqa: BLE001 - 撤销失败只影响可写性一会儿
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
-        logger.warning("撤销共享删除墓碑失败：%s", exc)
+        logger.warning("撤销共享删除墓碑失败：%s", _safe_log_text(redact_secret(exc)))
         return False
 

@@ -19,6 +19,9 @@ import time
 import uuid
 from typing import Any, Callable
 
+from utils.access_log import _safe_log_text
+from utils.log_redact import redact_secret
+
 logger = logging.getLogger(__name__)
 
 _RELEASE_SCRIPT = """
@@ -83,7 +86,10 @@ class DistributedLock:
             try:
                 self._client = self._client_factory()
             except Exception as exc:  # noqa: BLE001 - 工厂自身也可能失败
-                logger.warning("获取 Redis 互斥锁客户端失败：%s", exc)
+                logger.warning(
+                    "获取 Redis 互斥锁客户端失败：%s",
+                    _safe_log_text(redact_secret(exc)),
+                )
                 self._client = None
         return self._client
 
@@ -106,7 +112,10 @@ class DistributedLock:
         except Exception as exc:  # noqa: BLE001 - 锁后端故障不能影响请求
             # SET 可能已在服务端生效（响应超时），保留 token 让 release 尽力清理；
             # 保留客户端，下次 acquire 会再次尝试 Redis
-            logger.warning("Redis 互斥锁不可用（%s），回退进程内锁", exc)
+            logger.warning(
+                "Redis 互斥锁不可用（%s），回退进程内锁",
+                _safe_log_text(redact_secret(exc)),
+            )
             # SET 可能已在服务端生效：启动心跳（续期脚本按 token 校验归属，
             # 未真正持有键时不会续期别人的锁），否则长任务超过 TTL 后共享
             # 锁静默过期且 lost 永远为 False
@@ -118,7 +127,10 @@ class DistributedLock:
             try:
                 cleaned = client.eval(_RELEASE_SCRIPT, 1, self._key, stale)
             except Exception as exc:  # noqa: BLE001 - 清理失败等 TTL 自愈
-                logger.warning("清理残留 Redis 互斥锁失败：%s", exc)
+                logger.warning(
+                    "清理残留 Redis 互斥锁失败：%s",
+                    _safe_log_text(redact_secret(exc)),
+                )
                 cleaned = None
             if cleaned is not None:
                 # 0 表示键已不存在或已被其它实例持有：都不再需要本实例清理
@@ -130,7 +142,8 @@ class DistributedLock:
                         )
                     except Exception as exc:  # noqa: BLE001 - 同 SET 超时口径
                         logger.warning(
-                            "清理残留锁后重新加锁失败（%s），按降级处理", exc
+                            "清理残留锁后重新加锁失败（%s），按降级处理",
+                            _safe_log_text(redact_secret(exc)),
                         )
                         return self._degraded_hold(token)
         if not acquired:
@@ -210,7 +223,10 @@ class DistributedLock:
         try:
             owned = client.eval(_VERIFY_SCRIPT, 1, self._key, token)
         except Exception as exc:  # noqa: BLE001 - 复核失败不改变既有标记
-            logger.warning("校验 Redis 互斥锁归属失败：%s", exc)
+            logger.warning(
+                "校验 Redis 互斥锁归属失败：%s",
+                _safe_log_text(redact_secret(exc)),
+            )
             return None
         if owned:
             return True
@@ -259,7 +275,10 @@ class DistributedLock:
                         _RENEW_SCRIPT, 1, self._key, token, self._ttl_sec
                     )
                 except Exception as exc:  # noqa: BLE001 - 续期失败下次再试
-                    logger.warning("续期 Redis 互斥锁失败：%s", exc)
+                    logger.warning(
+                        "续期 Redis 互斥锁失败：%s",
+                        _safe_log_text(redact_secret(exc)),
+                    )
                     if _mark_lost_if_expired():
                         return
                     continue

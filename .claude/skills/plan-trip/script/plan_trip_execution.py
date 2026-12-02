@@ -281,9 +281,15 @@ async def main() -> int:
         return 0 if ok else 1
 
     except Exception as e:
-        print(f"\n❌ 规划失败: {e}")
+        # 异常文本可能含上游回显的 API Key / base_url 凭据与本机路径：
+        # 直跑脚本的输出常进 CI / cron 日志，按仓库统一口径先脱敏
+        from utils.log_redact import redact_paths
+
+        print(f"\n❌ 规划失败: {redact_paths(e)}")
         import traceback
-        traceback.print_exc()
+
+        tb_text = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+        print(redact_paths(tb_text), file=sys.stderr)
         return 1
 
 

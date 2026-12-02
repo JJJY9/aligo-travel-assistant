@@ -1252,9 +1252,11 @@ def _run_check(name: str, func) -> CheckResult:
     try:
         return func()
     except Exception as exc:  # noqa: BLE001 - 单检查失败本身就是检查结果
-        logger.warning(
-            "doctor 检查「%s」失败：%s", name, type(exc).__name__, exc_info=True
-        )
+        # 异常文本可能携带 DSN / API Key（详情已按 _redact_secret 处理）：
+        # 日志侧同样脱敏，且不传 exc_info 避免 Formatter 重排原始 traceback
+        from utils.log_redact import redacted_exc_text
+
+        logger.warning("doctor 检查「%s」失败：%s", name, redacted_exc_text(exc))
         return _failed_check(name, exc)
 
 
@@ -1272,7 +1274,9 @@ def run_doctor_offline() -> list[CheckResult]:
     try:
         results.extend(check_dependencies())
     except Exception as exc:  # noqa: BLE001 - 单检查失败本身就是检查结果
-        logger.warning("doctor 检查「核心依赖」失败：%s", type(exc).__name__, exc_info=True)
+        from utils.log_redact import redacted_exc_text
+
+        logger.warning("doctor 检查「核心依赖」失败：%s", redacted_exc_text(exc))
         results.append(_failed_check("核心依赖", exc))
     results.append(_run_check("大模型配置", check_config))
     results.append(_run_check("版本一致性", check_version_consistency))

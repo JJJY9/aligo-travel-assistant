@@ -312,6 +312,22 @@ def test_parse_failure_log_is_single_line_and_short(caplog):
     print("✓ 解析失败日志单行且截断")
 
 
+def test_parse_failure_log_redacts_credentials(caplog):
+    """模型 / 网关错误体里的 API Key、DSN 凭据不得原样写入日志。"""
+    model_output = (
+        '{"a": "Incorrect API key provided: sk-proj-ABCDEFGH12345678 '
+        'postgresql://alice:S3cr3tPw@db.internal/x", "b": }'
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValueError):
+            robust_json_parse(model_output)
+    text = caplog.text
+    assert "sk-proj-ABCDEFGH12345678" not in text, text
+    assert "S3cr3tPw" not in text, text
+    assert "***" in text, text
+    print("✓ 解析失败日志里的凭据已脱敏")
+
+
 def test_unclosed_json_array_detection():
     """未闭合数组判定：截断数组 / 字符串内方括号 / 对象内数组字段。"""
     from utils.json_parser import has_unclosed_json_array
@@ -568,6 +584,7 @@ if __name__ == "__main__":
     _shim = _caplog_shim.CaplogShim()
     try:
         test_parse_failure_log_is_single_line_and_short(_shim)
+        test_parse_failure_log_redacts_credentials(_shim)
     finally:
         _shim.close()
     print("\n全部通过")

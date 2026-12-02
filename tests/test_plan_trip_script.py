@@ -252,6 +252,34 @@ def test_main_returns_exit_code_by_result(monkeypatch):
     print("✓ 直跑脚本按结果返回退出码")
 
 
+def test_main_redacts_exception_output(monkeypatch):
+    """直跑脚本的异常输出会进 CI / cron 日志：密钥、DSN 与路径必须脱敏。"""
+    import asyncio
+    import contextlib
+    import io
+
+    module = _load_module()
+
+    async def _leak(_query):
+        raise RuntimeError(
+            "Incorrect API key provided: sk-LEAKCANARY0123456789 "
+            "postgresql://alice:S3cr3tPw@db.internal/x "
+            "C:\\Users\\secret-user\\keys.txt"
+        )
+
+    monkeypatch.setattr(module, "plan_trip", _leak)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = asyncio.run(module.main())
+    combined = out.getvalue() + err.getvalue()
+    assert code == 1
+    assert "sk-LEAKCANARY0123456789" not in combined, combined
+    assert "S3cr3tPw" not in combined, combined
+    assert "secret-user" not in combined, combined
+    assert "Traceback" in combined, "栈仍应保留以便排查"
+    print("✓ 直跑脚本异常输出已脱敏")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -272,4 +300,9 @@ if __name__ == "__main__":
         test_main_returns_exit_code_by_result(_mp)
     finally:
         _mp.undo()
+    _mp2 = __import__("pytest").MonkeyPatch()
+    try:
+        test_main_redacts_exception_output(_mp2)
+    finally:
+        _mp2.undo()
     print("\n全部通过")

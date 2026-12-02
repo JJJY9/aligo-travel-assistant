@@ -19,6 +19,9 @@ import uuid
 from collections import deque
 from typing import Any
 
+from utils.access_log import _safe_log_text
+from utils.log_redact import redact_secret
+
 logger = logging.getLogger(__name__)
 
 # key 数量上限：超过后清理过期 key；仍满时拒绝新 key（fail-closed）。
@@ -428,7 +431,10 @@ class RedisRateLimiter:
                 try:
                     self._client = factory()
                 except Exception as exc:  # noqa: BLE001 - 工厂失败按不可用处理
-                    logger.warning("获取 Redis 限流客户端失败：%s", exc)
+                    logger.warning(
+                        "获取 Redis 限流客户端失败：%s",
+                        _safe_log_text(redact_secret(exc)),
+                    )
                     self._client = None
         return self._client
 
@@ -551,14 +557,14 @@ class RedisRateLimiter:
                     "Redis 限流只读查询失败（%s），%s 秒内沿用本地计数：%s",
                     self._key(key),
                     REDIS_READ_FAILURE_COOLDOWN_SEC,
-                    exc,
+                    _safe_log_text(redact_secret(exc)),
                 )
                 return None
             self._degraded_until = time.monotonic() + REDIS_FAILURE_COOLDOWN_SEC
             self._degraded = True
             logger.warning(
                 "Redis 限流不可用（%s），%d 秒内回退为进程内限流",
-                exc,
+                _safe_log_text(redact_secret(exc)),
                 REDIS_FAILURE_COOLDOWN_SEC,
             )
             return None
@@ -712,7 +718,10 @@ class RedisRateLimiter:
             if keys:
                 client.delete(*keys)
         except Exception as exc:  # noqa: BLE001 - 清理失败不影响服务
-            logger.warning("清理 Redis 限流键失败：%s", exc)
+            logger.warning(
+                "清理 Redis 限流键失败：%s",
+                _safe_log_text(redact_secret(exc)),
+            )
 
 
 def create_rate_limiter(

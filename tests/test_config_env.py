@@ -3,6 +3,7 @@
 运行：python tests/test_config_env.py
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -358,6 +359,65 @@ def test_storage_urls_strip_whitespace_and_bom():
     print("✓ 存储 URL 去空白 / BOM，非法额度告警并钳制")
 
 
+def test_early_config_warnings_deferred_until_logging_configured():
+    """导入期配置告警不能在 handler 安装前裸写：重放后带时间 / 级别 / logger。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config;"
+        "import logging;"
+        "logging.basicConfig(level=logging.WARNING, "
+        "format='%(asctime)s %(levelname)s %(name)s %(message)s');"
+        "config.flush_early_warnings()"
+    )
+    env = dict(os.environ)
+    env["CHAT_RATE_LIMIT"] = "2,000"
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    warning_lines = [
+        line for line in result.stderr.splitlines() if "不是整数" in line
+    ]
+    assert warning_lines, result.stderr
+    assert re.match(
+        r"^\d{4}-\d{2}-\d{2} [\d:,]+ WARNING config 环境变量", warning_lines[0]
+    ), warning_lines[0]
+    # 裸 import 的脚本由 atexit 兜底：退出时同样带时间 / 级别 / logger
+    bare = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", bare],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    warning_lines = [
+        line for line in result.stderr.splitlines() if "不是整数" in line
+    ]
+    assert warning_lines, result.stderr
+    assert re.match(
+        r"^\d{4}-\d{2}-\d{2} [\d:,]+ WARNING config ", warning_lines[0]
+    ), warning_lines[0]
+    print("✓ 导入期配置告警延后到日志配置完成（含 atexit 兜底）")
+
+
 def test_llm_request_timeout_env():
     """模型 read 超时默认 120s，可用 LLM_REQUEST_TIMEOUT_SEC 覆盖。"""
     script = (
@@ -506,6 +566,30 @@ def test_init_agentscope_survives_gbk_print_failure(monkeypatch):
     assert init_calls["n"] == 1
     assert printed and printed[-1].startswith("[OK] AgentScope"), printed
     monkeypatch.undo()
+
+
+def test_init_agentscope_json_mode_logs_instead_of_print(monkeypatch, caplog, capsys):
+    """JSON 模式 stdout 保持结构化：初始化状态行走 logger 而不是 print。"""
+    import logging
+
+    import config_agentscope as module
+
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    monkeypatch.setattr(module.agentscope, "init", lambda **kwargs: None)
+    as_logger = logging.getLogger("as")
+    saved_handlers = list(as_logger.handlers)
+    saved_propagate = as_logger.propagate
+    try:
+        with caplog.at_level(logging.INFO, logger="config_agentscope"):
+            module.init_agentscope()
+    finally:
+        as_logger.handlers[:] = saved_handlers
+        as_logger.propagate = saved_propagate
+    assert any(
+        "AgentScope initialized" in record.getMessage()
+        for record in caplog.records
+    ), caplog.text
+    assert capsys.readouterr().out == "", "JSON 模式不能往 stdout 打纯文本"
     print("✓ GBK 打印失败时初始化降级为 ASCII")
 
 
@@ -542,6 +626,7 @@ def test_config_local_loaded_without_cwd_on_sys_path():
 
 
 _DIRECT_RUN_SKIP: dict[str, str] = {
+    "test_init_agentscope_json_mode_logs_instead_of_print": "需要 capsys / caplog 夹具",
 }
 
 def test_rag_config_env_overrides():
@@ -1065,4 +1150,5 @@ if __name__ == "__main__":
     test_trust_all_cidr_and_unix_socket_switch_warn()
     test_broken_config_local_syntax_error_does_not_echo_source()
     test_system_config_only_has_consumed_keys()
+    test_early_config_warnings_deferred_until_logging_configured()
     print("\n全部通过")

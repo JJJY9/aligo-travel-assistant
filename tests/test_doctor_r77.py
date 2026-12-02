@@ -363,6 +363,44 @@ def test_run_doctor_offline_isolates_failing_check(monkeypatch):
     assert by_name["记忆存储"].status == STATUS_OK
 
 
+def test_failing_check_log_is_redacted_without_exc_info(monkeypatch, caplog):
+    """_run_check 告警脱敏且不传 exc_info（Formatter 重排原始栈会绕过脱敏）。"""
+    import logging
+
+    def leaky():
+        raise RuntimeError(
+            "connect postgresql://alice:S3cretPass@db.internal:5432/aligo"
+        )
+
+    ok = lambda name: (lambda: CheckResult(name, STATUS_OK, "x"))  # noqa: E731
+    monkeypatch.setattr(doctor_module, "check_python", ok("Python 版本"))
+    monkeypatch.setattr(doctor_module, "check_dependencies", lambda: [])
+    monkeypatch.setattr(doctor_module, "check_config", ok("大模型配置"))
+    monkeypatch.setattr(doctor_module, "check_version_consistency", ok("版本一致性"))
+    monkeypatch.setattr(doctor_module, "check_skills", leaky)
+    monkeypatch.setattr(doctor_module, "check_data_dir", ok("数据目录"))
+    monkeypatch.setattr(doctor_module, "check_storage", ok("记忆存储"))
+    monkeypatch.setattr(doctor_module, "check_model_files", ok("嵌入模型文件"))
+    monkeypatch.setattr(
+        doctor_module,
+        "check_knowledge_base",
+        lambda *args, **kwargs: CheckResult("RAG 知识库", STATUS_OK, "x"),
+    )
+    with caplog.at_level(logging.WARNING, logger="utils.doctor"):
+        results = run_doctor_offline()
+    by_name = {item.name: item for item in results}
+    assert by_name["技能目录"].status == STATUS_FAIL
+    records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "技能目录" in record.getMessage()
+    ]
+    assert records, caplog.text
+    assert records[0].exc_info is None, "不能传 exc_info：Formatter 会重排未脱敏栈"
+    assert "S3cretPass" not in caplog.text, caplog.text
+    assert "postgresql://***@" in caplog.text, caplog.text
+
+
 def test_skills_check_reports_missing_skill_loader(monkeypatch):
     """缺 PyYAML 等核心依赖时 check_skills 返回 FAIL 而不是抛异常。"""
     from utils import skill_paths

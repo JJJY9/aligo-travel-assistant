@@ -799,7 +799,9 @@ class LongTermMemory:
                 except MemoryPersistenceError:
                     raise
                 except Exception as e:
-                    logger.error(f"Failed to load long-term memory: {e}")
+                    logger.error(
+                        "Failed to load long-term memory: %s", redacted_exc_text(e)
+                    )
                     # 复核与备份都必须持有跨进程文件锁：其它进程的写操作在
                     # 同一把锁内用原子替换提交，不持锁的 os.replace 可能把
                     # 对方刚写入的有效文件当作损坏文件移走
@@ -1059,7 +1061,7 @@ class LongTermMemory:
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
         except OSError as exc:
-            logger.error("写入隔离标记失败: %s", exc)
+            logger.error("写入隔离标记失败: %s", redacted_exc_text(exc))
             return False
 
     def _clear_quarantine_marker(self) -> None:
@@ -2131,7 +2133,11 @@ class LongTermMemory:
             # 落盘失败：内存里的修改没有磁盘对应物，下一次重载必须丢弃它
             self._dirty = True
             self._loaded_stat = None
-            logger.error(f"Failed to save long-term memory: {e}")
+            # 上游 _persist 只能抛出无 cause 的 MemoryPersistenceError：
+            # 这里保留脱敏 traceback，是 _save 失败唯一的诊断来源
+            logger.error(
+                "Failed to save long-term memory: %s", redacted_exc_text(e)
+            )
             return False
 
     def _persist(self) -> None:

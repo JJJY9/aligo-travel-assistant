@@ -86,6 +86,47 @@ def test_startup_failure_hint_conditioned_on_api_key(monkeypatch, capsys):
     print("✓ 启动失败提示按是否配置密钥分支")
 
 
+def test_startup_failure_logs_redacted_traceback(monkeypatch, caplog, capsys):
+    """启动失败要进日志（脱敏 traceback），stdout 提示同样不含凭据/路径。"""
+    canary = "sk-abcdefghijklmnopqrstuvwxyz"
+
+    def boom():
+        raise RuntimeError(
+            f"boom {canary} postgresql://alice:S3cr3tPw@db.internal/x "
+            "C:\\Users\\secret-user\\keys.txt"
+        )
+
+    monkeypatch.setattr(server, "create_app", boom)
+    monkeypatch.setattr(sys, "argv", ["aligo-web"])
+    monkeypatch.setitem(server.LLM_CONFIG, "api_key", "sk-test")
+
+    with caplog.at_level(logging.ERROR, logger=server.logger.name):
+        with pytest.raises(SystemExit) as exc:
+            server.main()
+    assert exc.value.code == 1
+    text = caplog.text
+    assert "Traceback" in text and "RuntimeError" in text, text
+    assert canary not in text and "S3cr3tPw" not in text, text
+    out = capsys.readouterr().out
+    assert "启动失败：boom" in out, out
+    assert canary not in out and "S3cr3tPw" not in out, out
+    print("✓ 启动失败日志保留脱敏栈，终端提示不泄露凭据")
+
+
+def test_app_text_log_format_includes_thread_name(monkeypatch):
+    """文本日志格式带 threadName：导入 / 天气 / 自检等命名线程可归属。"""
+    captured = {}
+
+    def fake_basic_config(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(logging, "basicConfig", fake_basic_config)
+    monkeypatch.setattr(server, "access_log_format", lambda **kwargs: "text")
+    server._configure_app_logging()
+    assert "[%(threadName)s]" in captured.get("format", ""), captured
+    print("✓ 文本日志格式包含 threadName")
+
+
 def test_help_output_survives_non_utf8_code_page():
     """--help 必须早于 argparse 之前切 UTF-8：非 CJK 代码页下中文帮助曾崩溃。
 
@@ -113,6 +154,7 @@ def test_help_output_survives_non_utf8_code_page():
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_version_flag": "需要 capsys 夹具",
     "test_startup_failure_hint_conditioned_on_api_key": "需要 capsys 夹具",
+    "test_startup_failure_logs_redacted_traceback": "需要 capsys / caplog 夹具",
 }
 
 if __name__ == "__main__":
@@ -122,6 +164,11 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     _tmp_registry.install()
     test_loopback_host_detection()
+    _mp_fmt = pytest.MonkeyPatch()
+    try:
+        test_app_text_log_format_includes_thread_name(_mp_fmt)
+    finally:
+        _mp_fmt.undo()
     test_help_output_survives_non_utf8_code_page()
     # caplog 用例用共享替身真实执行（监听告警断言不能跳过，假绿）
     import _caplog_shim

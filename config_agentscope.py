@@ -38,12 +38,17 @@ def init_agentscope():
         as_logger.handlers.clear()
         as_logger.propagate = True
 
+    status = f"AgentScope initialized (version: {agentscope.__version__})"
+    if access_log_format() == "json":
+        # JSON 模式 stdout 只应承载结构化日志：状态行走根 logger
+        logger.info("%s", status)
+        return
     try:
-        print(f"✓ AgentScope initialized (version: {agentscope.__version__})")
+        print(f"✓ {status}")
     except UnicodeEncodeError:
         # Windows GBK 控制台不支持勾号：降级为 ASCII，不能因一行
         # 状态日志让整个初始化崩溃
-        print(f"[OK] AgentScope initialized (version: {agentscope.__version__})")
+        print(f"[OK] {status}")
 
 
 class UsageTracker:

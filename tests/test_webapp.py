@@ -2024,6 +2024,79 @@ def test_leased_streaming_abort_flags_and_closes_generator():
     print("✓ 流式断连关闭生成器并打标（终态送达不误报）")
 
 
+def test_streaming_aclose_failure_logs_redacted_warning(caplog):
+    """生成器清理阶段抛错：WARNING 可见、栈已脱敏、租约仍释放。"""
+    import logging
+
+    from webapp.server import _LeasedStreamingResponse
+
+    canary = "sk-CANARY1234567890abcdef"
+    events: list[str] = []
+
+    class _Lease:
+        async def stop_turn(self):
+            events.append("stop")
+
+        def after_stop(self):
+            events.append("after")
+
+        def release(self):
+            events.append("release")
+
+    async def body():
+        try:
+            yield b"data: {}\n\n"
+            yield b"data: {}\n\n"
+        finally:
+            events.append("closed")
+            raise RuntimeError(
+                f"cleanup failed: Incorrect API key provided: {canary}"
+            )
+
+    async def _run():
+        state = {"terminal_delivered": False}
+        response = _LeasedStreamingResponse(body(), _Lease(), stream_state=state)
+        sent: list[dict] = []
+
+        async def send(message):
+            if message.get("type") == "http.response.body" and message.get("body"):
+                if sent:
+                    raise OSError("broken pipe")
+            sent.append(message)
+
+        async def receive():
+            await asyncio.sleep(0)
+            return {"type": "http.request"}
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/chat/stream",
+            "headers": [(b"host", b"127.0.0.1")],
+            "asgi": {"spec_version": "2.4"},
+            "state": {},
+        }
+        try:
+            await response(scope, receive, send)
+        except Exception:  # noqa: BLE001 - 断连异常向上传播给服务器
+            pass
+        return scope
+
+    with caplog.at_level(logging.WARNING, logger="webapp.server"):
+        asyncio.run(_run())
+    assert "closed" in events, events
+    assert events[-1] == "release", events
+    records = [
+        record
+        for record in caplog.records
+        if "关闭流式响应生成器失败" in record.getMessage()
+    ]
+    assert records, caplog.text
+    assert canary not in caplog.text, caplog.text
+    assert records[0].exc_info is None, "exc_info 会绕过脱敏"
+    print("✓ 流式生成器关闭失败记脱敏 WARNING")
+
+
 def test_idempotent_replay_survives_open_breaker(monkeypatch):
     """熔断打开时已缓存结果仍可回放（零 LLM 开销）；未缓存的新请求仍 503。"""
     from utils.idempotency import make_key
@@ -3680,6 +3753,66 @@ def test_chat_stream_error_log_is_redacted(monkeypatch, caplog):
     assert canary not in caplog.text, caplog.text
     assert "***" in caplog.text
     print("✓ 流式兜底日志脱敏上游密钥")
+
+
+def test_chat_unexpected_errors_logged_at_error_level(monkeypatch, caplog):
+    """未预期异常是核心链路故障：非流式 500 与流式 error 帧都记 ERROR；
+    已知可重试错误（熔断 / 存储）保持 WARNING，避免告警噪声。"""
+    import logging
+
+    from utils.circuit_breaker import CircuitOpenError
+    from utils.errors import MemoryPersistenceError
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_chat_error_level")
+
+    async def broken_ask(self, message, on_event=None, turn_id="", **_kwargs):
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr(server_module.ConversationRuntime, "ask", broken_ask)
+    with caplog.at_level(logging.WARNING, logger="webapp.server"):
+        response = client.post(
+            "/api/chat", json={"message": "你好", "user_id": user_id}
+        )
+    assert response.status_code == 500
+    non_stream = [
+        record
+        for record in caplog.records
+        if "对话处理失败" in record.getMessage()
+    ]
+    assert non_stream and non_stream[0].levelno == logging.ERROR, (
+        [(r.levelname, r.getMessage()) for r in caplog.records]
+    )
+
+    for exc, expected_level in (
+        (RuntimeError("unexpected boom"), logging.ERROR),
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="webapp.server"):
+            _stream_error_message(monkeypatch, exc)
+        stream = [
+            record
+            for record in caplog.records
+            if "流式对话失败" in record.getMessage()
+        ]
+        assert stream and stream[0].levelno == expected_level, (
+            type(exc).__name__,
+            [(r.levelname, r.getMessage()) for r in caplog.records],
+        )
+
+    # 已知可重试错误只按 WARNING 记录（熔断分支文案不同，按级别断言）
+    for exc in (CircuitOpenError(), MemoryPersistenceError("disk full")):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="webapp.server"):
+            _stream_error_message(monkeypatch, exc)
+        errors = [
+            record for record in caplog.records if record.levelno >= logging.ERROR
+        ]
+        assert not errors, (type(exc).__name__, [
+            (r.levelname, r.getMessage()) for r in errors
+        ])
+    print("✓ 未预期异常记 ERROR，已知可重试错误保持 WARNING")
 
 
 def test_chat_stream_user_facing_error_keeps_curated_message(monkeypatch):
@@ -8558,8 +8691,11 @@ def test_storage_failure_does_not_double_log(caplog):
     assert caplog.text == "", caplog.text
 
 
-def test_preference_storage_failure_maps_503(monkeypatch):
-    """偏好写盘失败应返回 503（与其它存储接口一致），而不是通用 500。"""
+def test_preference_storage_failure_maps_503(monkeypatch, caplog):
+    """偏好写盘失败应返回 503（与其它存储接口一致），而不是通用 500；
+    告警行带 user_id 与请求 ID，多用户并发时能归因。"""
+    import logging
+
     from utils.errors import MemoryPersistenceError
     from webapp import server as server_module
 
@@ -8577,17 +8713,23 @@ def test_preference_storage_failure_maps_503(monkeypatch):
         server_module, "_open_long_term", lambda user_id, strict=False, **kwargs: _BrokenStore()
     )
     client = _client()
-    saved = client.put(
-        "/api/preferences/home_location", json={"user_id": "pref-fail", "value": "北京"}
-    )
+    with caplog.at_level(logging.WARNING, logger="webapp.server"):
+        saved = client.put(
+            "/api/preferences/home_location",
+            json={"user_id": "pref-fail", "value": "北京"},
+            headers={"X-Request-ID": "rid-pref-fail"},
+        )
     assert saved.status_code == 503
     assert "保存失败" in saved.json()["detail"]
+    assert "pref-fail" in caplog.text and "rid-pref-fail" in caplog.text, (
+        caplog.text
+    )
     deleted = client.delete(
         "/api/preferences/home_location", params={"user_id": "pref-fail"}
     )
     assert deleted.status_code == 503
     assert "删除失败" in deleted.json()["detail"]
-    print("✓ 偏好写入 / 删除失败映射 503")
+    print("✓ 偏好写入 / 删除失败映射 503（日志带 user_id / 请求 ID）")
 
 
 def test_preference_put_readback_failure_returns_success(monkeypatch):

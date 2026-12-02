@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Iterator, Sequence
 
+from utils.access_log import _safe_log_text
+from utils.log_redact import redact_secret
 from utils.timestamps import parse_iso_datetime
 from utils.tombstones import DEFAULT_TOMBSTONE_TTL_SEC
 from utils.turn_meta import extract_turn_meta
@@ -1763,7 +1765,7 @@ class RedisShortTermMemory:
                     self.client = None
                 logger.warning(
                     "Redis 短期记忆不可用（%s），本进程回退内存缓存 %ss",
-                    exc,
+                    _safe_log_text(redact_secret(exc)),
                     int(_REDIS_RETRY_COOLDOWN_SEC),
                 )
             else:
@@ -1774,7 +1776,7 @@ class RedisShortTermMemory:
                     "短期记忆操作确定性失败（%s，会话 %s），仅本次回退：%s",
                     type(exc).__name__,
                     self.key,
-                    exc,
+                    _safe_log_text(redact_secret(exc)),
                 )
             if not fallback_done:
                 fallback_result = fallback()
@@ -1952,7 +1954,9 @@ class RedisShortTermMemory:
             self._write_tombstones(ids, list(deleted))
             return True
         except Exception as exc:  # noqa: BLE001 - 在线路径登记补写，重放路径抛出
-            logger.warning("记录删除墓碑失败：%s", exc)
+            logger.warning(
+                "记录删除墓碑失败：%s", _safe_log_text(redact_secret(exc))
+            )
             if not defer:
                 raise
             with _pending_journal(self.key) as journal:
@@ -2083,7 +2087,10 @@ class RedisShortTermMemory:
         try:
             raw = self.client.lrange(self.key, 0, -1)
         except Exception as exc:  # noqa: BLE001 - 退回 truncate 的故障降级
-            logger.warning("读取短期窗口以精确删除回合失败：%s", exc)
+            logger.warning(
+                "读取短期窗口以精确删除回合失败：%s",
+                _safe_log_text(redact_secret(exc)),
+            )
             return 0
 
         def _decode(item: Any) -> dict[str, Any] | None:

@@ -61,12 +61,16 @@ def _escape_text_delimiters(value: str) -> str:
     )
 
 
-def access_log_format() -> str:
+def access_log_format(*, warn: bool = True) -> str:
     """当前访问日志格式：``text``（默认）或 ``json``。
 
     与 config.py 的字符串型环境变量同一清洗口径（去 BOM / 成对引号 /
     空白）：docker --env-file、K8s ConfigMap、Windows ``set VAR="json"``
     会把引号连值一起注入，不清洗时 JSON 结构化日志静默失效且无告警。
+
+    ``warn=False`` 供日志初始化在安装 handler 之前探测格式：非法值告警
+    若此时发出，会落到 lastResort（无时间 / 级别 / 来源，JSON 模式下也
+    不是合法 JSON），由调用方在 handler 装好后再调用一次本函数触发告警。
     """
     value = os.environ.get("LOG_FORMAT", "").replace("\ufeff", "").strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -74,7 +78,7 @@ def access_log_format() -> str:
     mode = value.lower() or "text"
     if mode in {"text", "json"}:
         return mode
-    if mode not in _warned_formats:
+    if warn and mode not in _warned_formats:
         _warned_formats.add(mode)
         logging.getLogger(__name__).warning(
             "LOG_FORMAT=%r 不是 text/json，按 text 输出", mode[:40]
@@ -122,6 +126,9 @@ class JsonLogFormatter(logging.Formatter):
             "time": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
+            # 后台任务（导入 / 天气 / 自检）线程都有可读名称：多线程混流时
+            # 靠它区分日志来源（文本格式同样输出 threadName）
+            "thread": record.threadName,
         }
         message = record.getMessage()
         try:
