@@ -28,6 +28,7 @@ def test_health_json_ok(monkeypatch):
     async def fake_health(**kwargs):
         return True, "deepseek-chat 可用"
 
+    monkeypatch.setitem(cli.LLM_CONFIG, "api_key", "sk-test")
     monkeypatch.setattr(cli, "init_agentscope", lambda: print("✓ init noise"))
     monkeypatch.setattr(cli, "check_llm_health", fake_health)
     code, out = _capture(cli.run_health_check_standalone, True)
@@ -42,6 +43,7 @@ def test_health_json_failure(monkeypatch):
     async def fake_health(**kwargs):
         return False, "timeout"
 
+    monkeypatch.setitem(cli.LLM_CONFIG, "api_key", "sk-test")
     monkeypatch.setattr(cli, "init_agentscope", lambda: None)
     monkeypatch.setattr(cli, "check_llm_health", fake_health)
     code, out = _capture(cli.run_health_check_standalone, True)
@@ -52,12 +54,32 @@ def test_health_json_failure(monkeypatch):
     print("✓ health --json 失败退出码 1")
 
 
+def test_health_missing_api_key_friendly(monkeypatch):
+    """未配置 API Key 的空状态：中文配置指引，不回显 SDK 英文原文、不发起探测。"""
+    monkeypatch.setitem(cli.LLM_CONFIG, "api_key", "")
+    monkeypatch.setattr(cli, "init_agentscope", lambda: None)
+
+    async def should_not_probe(**kwargs):
+        raise AssertionError("未配置 API Key 时不应发起探测")
+
+    monkeypatch.setattr(cli, "check_llm_health", should_not_probe)
+    code, out = _capture(cli.run_health_check_standalone, True)
+    payload = json.loads(out)
+    assert code == 1 and payload["ok"] is False
+    assert "LLM_API_KEY" in payload["message"]
+    assert "Missing credentials" not in out
+    code, out = _capture(cli.run_health_check_standalone, False)
+    assert code == 1 and "FAIL" in out and "LLM_API_KEY" in out
+    print("✓ health 未配置 API Key 给出中文指引")
+
+
 def test_health_text_failure_strips_terminal_controls(monkeypatch):
     """纯文本 health 的上游错误体可能含 ESC / OSC：不能原样打到终端。"""
 
     async def fake_health(**kwargs):
         return False, "gateway: \x1b]52;c;SGVsbG8=\x07\x1b[2J bad \x1b[31m"
 
+    monkeypatch.setitem(cli.LLM_CONFIG, "api_key", "sk-test")
     monkeypatch.setattr(cli, "init_agentscope", lambda: None)
     monkeypatch.setattr(cli, "check_llm_health", fake_health)
     code, out = _capture(cli.run_health_check_standalone, False)
@@ -380,6 +402,7 @@ if __name__ == "__main__":
     for case in (
         test_health_json_ok,
         test_health_json_failure,
+        test_health_missing_api_key_friendly,
         test_health_text_failure_strips_terminal_controls,
         test_kb_status_json,
         test_kb_status_flags_configured_dimension_mismatch,

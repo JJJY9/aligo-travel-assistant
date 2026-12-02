@@ -1106,6 +1106,19 @@ def test_history_heading_and_list_summary():
     print("✓ 侧栏标题层级与列表摘要")
 
 
+def test_history_empty_state_when_all_archived():
+    """全部会话已归档：空态文案与「已归档（N）」一致，可见与播报同口径。"""
+    data = _run_harness("historyEmptyArchived")
+    all_archived = data["all_archived"]
+    assert "未归档" in all_archived["text"], all_archived
+    assert "3" in all_archived["text"], all_archived
+    assert all_archived["status"] == all_archived["text"], all_archived
+    assert data["no_archived"]["text"] == "还没有历史对话", data
+    assert data["search"]["text"] == "没有匹配的对话", data
+    assert data["archived_view"]["text"] == "还没有归档的会话", data
+    print("✓ 全部归档时空态文案与播报一致")
+
+
 def test_sse_eof_tail_frame_is_dispatched():
     """EOF 落在帧尾空行前：完整 data: 帧仍要派发，半帧解析失败被忽略。"""
     results = _run_harness("sseEof")
@@ -2566,6 +2579,7 @@ if __name__ == "__main__":
     test_busy_send_shows_feedback()
     test_form_hidden_and_composer_focus_restore()
     test_history_heading_and_list_summary()
+    test_history_empty_state_when_all_archived()
     test_startup_does_not_override_user_session_click()
     test_knowledge_eval_panel_states()
     test_knowledge_eval_result_marked_stale_after_kb_write()

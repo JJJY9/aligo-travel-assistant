@@ -859,6 +859,91 @@ def test_health_degraded_when_skills_missing(monkeypatch):
     print("✓ 技能缺失时 health 标记 degraded")
 
 
+def test_knowledge_export_empty_collection_503(monkeypatch):
+    """空集合导出不再返回 200 的 documents:[] 备份（导入端会拒绝）。"""
+    from webapp import server as server_module
+
+    monkeypatch.setattr(server_module, "export_documents", lambda: [])
+    response = _client().get("/api/knowledge/export")
+    assert response.status_code == 503, response.text[:200]
+    assert "知识集合为空" in response.json()["detail"]
+    print("✓ /api/knowledge/export 空集合返回 503")
+
+
+def test_health_degrades_when_data_dir_unwritable(monkeypatch):
+    """JSON 后端下数据目录不可写：health 不能再报 ok（此前监控全绿而数据接口 503）。"""
+    from webapp import server as server_module
+
+    monkeypatch.setattr(
+        server_module, "probe_data_dir", lambda target=None: "不可写：Z:/x"
+    )
+    monkeypatch.setattr(server_module, "_data_dir_probe_cache", None)
+    data = _client().get("/api/health").json()
+    assert data["status"] == "degraded"
+    assert data["data_dir_ok"] is False
+    assert "ALIGO_DATA_DIR" in data["data_dir_error"]
+    assert "Z:/x" not in data["data_dir_error"], "health 不回显本机路径"
+    print("✓ 数据目录不可写时 health 标记 degraded")
+
+
+def test_health_data_dir_state_does_not_degrade_postgres(monkeypatch):
+    """PostgreSQL 长期后端不依赖本地数据目录：只暴露 data_dir_ok，不降级。"""
+    from webapp import server as server_module
+
+    monkeypatch.setattr(
+        server_module,
+        "describe_backends",
+        lambda wait_for_create=False: {
+            "short_term": "memory",
+            "long_term": "postgres",
+        },
+    )
+    monkeypatch.setattr(
+        server_module, "probe_data_dir", lambda target=None: "不可写：Z:/x"
+    )
+    monkeypatch.setattr(server_module, "_data_dir_probe_cache", None)
+    data = _client().get("/api/health").json()
+    assert data["status"] == "ok"
+    assert data["data_dir_ok"] is False
+    print("✓ PostgreSQL 后端下数据目录探测只暴露不降级")
+
+
+def test_health_data_dir_probe_cached(monkeypatch):
+    """health 被高频轮询：数据目录写探测按 TTL 复用，不能每请求写盘。"""
+    from webapp import server as server_module
+
+    calls = []
+
+    def probe(target=None):
+        calls.append(target)
+        return None
+
+    monkeypatch.setattr(server_module, "probe_data_dir", probe)
+    monkeypatch.setattr(server_module, "_data_dir_probe_cache", None)
+    client = _client()
+    assert client.get("/api/health").json()["data_dir_ok"] is True
+    assert client.get("/api/health").json()["data_dir_ok"] is True
+    assert len(calls) == 1, calls
+    print("✓ 数据目录探测按 TTL 缓存")
+
+
+def test_lifespan_warns_when_data_dir_unwritable(monkeypatch, caplog):
+    """启动期探测数据目录：不可写时只记一条告警，不阻断启动。"""
+    from webapp import server as server_module
+
+    monkeypatch.setattr(
+        server_module, "probe_data_dir", lambda target=None: "不可写：Z:/x"
+    )
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    with caplog.at_level("WARNING"):
+        with TestClient(app):
+            pass
+    assert any(
+        "数据目录不可写" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+    print("✓ 数据目录不可写时启动日志告警（不阻断）")
+
+
 def test_health_degraded_when_all_skills_broken(monkeypatch, tmp_path):
     """技能脚本全部损坏（doctor 判 FAIL）时 health / metrics 不能报绿。"""
     from webapp import server as server_module
@@ -20593,6 +20678,47 @@ def test_chat_session_open_failures_refund_rate_limit(monkeypatch):
     finally:
         _cleanup(user_id)
     print("✓ 会话容量拒绝归还对话限流额度")
+
+
+def test_chat_data_dir_unwritable_returns_503_and_refunds(monkeypatch):
+    """会话构造期 OSError（数据根不可建）：503 + 可执行提示，并归还限流额度。
+
+    此前原始 OSError 落到中间件兜底变成通用 500，用户没有任何可排查线索，
+    反复重试还会把入口已扣的额度耗尽成 429。
+    """
+    from utils.rate_limit import RateLimiter
+
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+    state.rate_limiter = RateLimiter(limit=5, window_sec=60)
+    state.ip_limiter = RateLimiter(limit=5, window_sec=60)
+    client = TestClient(app)
+    user_id = _unique_user("web_test_data_dir")
+    user_key = f"testclient:{user_id}"
+
+    def bad_dir(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "Z:/aligo")
+
+    monkeypatch.setattr(state, "get_session", bad_dir)
+    try:
+        response = client.post(
+            "/api/chat", json={"message": "你好", "user_id": user_id}
+        )
+        assert response.status_code == 503, response.text[:300]
+        detail = response.json()["detail"]
+        assert "ALIGO_DATA_DIR" in detail and "doctor" in detail, detail
+        assert "Z:/aligo" not in detail, "响应不能回显本机路径"
+        assert state.rate_limiter.status(user_key)[0] == 5
+        assert state.ip_limiter.status("testclient")[0] == 5
+
+        stream = client.post(
+            "/api/chat/stream", json={"message": "你好", "user_id": user_id}
+        )
+        assert stream.status_code == 503, stream.text[:300]
+        assert state.rate_limiter.status(user_key)[0] == 5
+    finally:
+        _cleanup(user_id)
+    print("✓ 数据目录不可建时聊天返回 503 并归还限流额度")
 
 
 def test_delete_endpoints_lock_timeout_refund_write_bucket(monkeypatch):

@@ -372,6 +372,30 @@ def test_preferences_table_keeps_zero_and_lists():
     print("✓ preferences 命令保留 0/False 并拼接列表")
 
 
+def test_preferences_empty_account_shows_hint():
+    """空账号只打印零数据表格会让用户分不清「没有偏好」与「命令失败」。"""
+
+    class _LongTerm:
+        def get_preference(self):
+            return {}
+
+    class _Memory:
+        long_term = _LongTerm()
+
+        def reload_long_term(self):
+            pass
+
+    instance = _new_cli()
+    instance.memory_manager = _Memory()
+    asyncio.run(instance.show_preferences())
+    output = instance._buffer.getvalue()
+    assert "还没有偏好记录" in output, output
+    assert "用户偏好" not in output and "类型" not in output, (
+        "空账号不再打印零数据表格"
+    )
+    print("✓ preferences 空账号给出空态提示")
+
+
 def test_print_stdout_swallows_pipe_errors_only(monkeypatch):
     real_print = print
     errors = []
@@ -829,6 +853,7 @@ if __name__ == "__main__":
     test_status_renders_assistant_plaintext()
     test_status_table_single_lines_multiline_message()
     test_preferences_table_keeps_zero_and_lists()
+    test_preferences_empty_account_shows_hint()
     test_result_formatter_generic_output_field()
     test_cli_realtime_renders_itinerary_validation_warning()
     test_cli_realtime_renders_itinerary_missing_info()

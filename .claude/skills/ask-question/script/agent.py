@@ -277,6 +277,29 @@ class RAGKnowledgeAgent(AgentBase):
                 )
                 logger.error(self.init_error)
                 return
+            # 集合存在但 0 片段（初始化中断 / 片段被删光）：/api/knowledge、
+            # cli kb、/api/knowledge/eval 与 doctor 都把空集合按不可用处理
+            # （README「健康徽标 + 问答全空」口径），聊天检索也不能继续按
+            # 「没有找到相关信息」作答，并避免为一次注定空结果的检索加载 /
+            # 联网下载嵌入模型。统计不可读时放行（fail-open），不把统计
+            # 故障升级成知识库不可用
+            try:
+                row_count = int(
+                    self.milvus_client.get_collection_stats(collection_name)
+                    .get("row_count", 0)
+                    or 0
+                )
+            except Exception as exc:  # noqa: BLE001 - 统计失败按未知放行
+                logger.debug("读取知识集合片段数失败，跳过空集合检查: %s", exc)
+            else:
+                if row_count <= 0:
+                    self.initialized = False
+                    self.init_error = (
+                        "知识集合为空，请运行初始化脚本写入内置知识："
+                        f"{knowledge_init_command()}"
+                    )
+                    logger.error(self.init_error)
+                    return
 
         # 若配置的是本地路径且存在，则从本地加载，否则按模型 ID 使用（会联网）
         default_local_model = "data/models/bge-small-zh-v1.5"
@@ -1627,6 +1650,25 @@ class RAGKnowledgeAgent(AgentBase):
         retrieved_docs = self._assemble_grouped_documents(retrieved_docs)
 
         if not retrieved_docs:
+            # 暖进程兜底：集合可能在实例初始化后被删空（懒加载注册表仍
+            # 缓存 initialized=True 的实例），此时给出与初始化路径、面板 /
+            # cli kb / doctor 一致的可执行提示，而不是「没有找到相关信息」
+            try:
+                stats = self.milvus_client.get_collection_stats(
+                    self.collection_name
+                )
+                collection_empty = int(stats.get("row_count", -1)) == 0
+            except Exception:  # noqa: BLE001 - 统计失败按未知处理
+                collection_empty = False
+            if collection_empty:
+                result = {
+                    "status": "error",
+                    "message": (
+                        "知识集合为空，请运行初始化脚本写入内置知识："
+                        f"{knowledge_init_command()}"
+                    ),
+                }
+                return Msg(name=self.name, content=json.dumps(result, ensure_ascii=False), role="assistant")
             result = {
                 "status": "no_knowledge",
                 "query": user_query,

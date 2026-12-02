@@ -55,6 +55,19 @@ def test_export_writes_json(monkeypatch):
     print("✓ kb-export 写入 JSON（自动创建目录）")
 
 
+def test_export_empty_collection_fails(monkeypatch):
+    """空集合写出的 documents:[] 备份会被导入端拒绝：导出端直接拒绝。"""
+    monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
+    monkeypatch.setattr(knowledge_admin, "export_documents", lambda: [])
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "kb.json"
+        code, out = _capture(cli.run_knowledge_export_standalone, str(target))
+        assert code == 1
+        assert "知识集合为空" in out
+        assert not target.exists(), "空集合不能写出「成功」备份"
+    print("✓ kb-export 空集合拒绝导出（与 cli kb 同口径）")
+
+
 def test_export_writes_lf_newlines(monkeypatch):
     """kb-export 固定 LF：与 Web / 其它 CLI 导出的字节口径一致。"""
     monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
@@ -107,7 +120,12 @@ def test_export_write_failure_reports(monkeypatch):
     from pathlib import Path
 
     monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
-    monkeypatch.setattr(knowledge_admin, "export_documents", lambda: [])
+    # 非空片段：空集合已由导出端守卫拒绝（见 test_export_empty_collection_fails）
+    monkeypatch.setattr(
+        knowledge_admin,
+        "export_documents",
+        lambda: [{"content": "住宿标准", "metadata": {}}],
+    )
     blocker = Path(tempfile.mkdtemp(prefix="chailv_kb_")) / "blocker"
     blocker.write_text("x", encoding="utf-8")
     target = blocker / "out.json"
@@ -735,6 +753,7 @@ if __name__ == "__main__":
     _tmp_registry.install()
     for case in (
         test_export_writes_json,
+        test_export_empty_collection_fails,
         test_export_writes_lf_newlines,
         test_export_strips_nul_for_round_trip,
         test_export_sanitizes_non_finite,

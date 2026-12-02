@@ -2614,6 +2614,7 @@ class _RagFakeClient:
     def __init__(self):
         self.exists = False
         self.created = []
+        self.row_count = 1
 
     def has_collection(self, name):
         return self.exists
@@ -2624,6 +2625,9 @@ class _RagFakeClient:
 
     def describe_collection(self, name):
         return {"fields": [{"name": "vector", "params": {"dim": 512}}]}
+
+    def get_collection_stats(self, name):
+        return {"row_count": self.row_count}
 
 
 def test_rag_requires_initialized_knowledge_base(monkeypatch, tmp_path):
@@ -2648,6 +2652,106 @@ def test_rag_requires_initialized_knowledge_base(monkeypatch, tmp_path):
     assert payload["status"] == "error"
     assert "尚未初始化" in payload["message"]
     print("✓ 未初始化的知识库明确报错")
+
+
+def test_rag_empty_collection_not_available(monkeypatch, tmp_path):
+    """集合存在但 0 片段：与面板 / cli kb / doctor 同口径按不可用，
+    不再按「没有找到相关信息」作答，也不为注定空结果的检索加载模型。"""
+    module = _load_skill_module("ask-question")
+    monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
+    loaded = []
+
+    def _should_not_load(name):
+        loaded.append(name)
+        raise AssertionError("空集合不能加载（或联网下载）嵌入模型")
+
+    monkeypatch.setattr(module, "get_embedding_model", _should_not_load)
+    client = _RagFakeClient()
+    client.exists = True
+    client.row_count = 0
+    monkeypatch.setattr(module, "get_milvus_client", lambda path: client)
+    (tmp_path / "milvus_lite.db").write_bytes(b"")
+    agent = module.RAGKnowledgeAgent(name="x", knowledge_base_path=str(tmp_path))
+    assert agent.initialized is False
+    assert "知识集合为空" in agent.init_error
+    assert loaded == []
+    out = asyncio.run(
+        agent.reply(Msg(name="x", content="住宿标准", role="user"))
+    )
+    payload = json.loads(out.content)
+    assert payload["status"] == "error", payload
+    assert "知识集合为空" in payload["message"]
+    print("✓ 空知识集合按不可用处理且不加载模型")
+
+
+def test_rag_stats_failure_fails_open(monkeypatch, tmp_path):
+    """片段数统计失败不能把知识库判成不可用（fail-open）。"""
+    module = _load_skill_module("ask-question")
+    monkeypatch.setattr(module, "DEPENDENCIES_AVAILABLE", True)
+    monkeypatch.setattr(
+        module, "get_embedding_model", lambda name: _RagFakeEmbedding()
+    )
+    client = _RagFakeClient()
+    client.exists = True
+
+    def _boom(name):
+        raise RuntimeError("stats down")
+
+    client.get_collection_stats = _boom
+    monkeypatch.setattr(module, "get_milvus_client", lambda path: client)
+    (tmp_path / "milvus_lite.db").write_bytes(b"")
+    agent = module.RAGKnowledgeAgent(name="x", knowledge_base_path=str(tmp_path))
+    assert agent.initialized is True, agent.init_error
+    print("✓ 片段数统计失败按未知放行")
+
+
+def test_rag_warm_empty_collection_reply_error(monkeypatch):
+    """暖进程：集合被删空后（实例已缓存）回复给出可执行提示。"""
+    agent_class = _load_skill("ask-question", "RAGKnowledgeAgent")
+
+    class _StatsClient:
+        def __init__(self, row_count):
+            self.row_count = row_count
+
+        def get_collection_stats(self, name):
+            return {"row_count": self.row_count}
+
+    class _Agent(agent_class):
+        def __init__(self, row_count):
+            from agentscope.agent import AgentBase
+
+            AgentBase.__init__(self)
+            self.name = "RAGKnowledgeAgent"
+            self.initialized = True
+            self.model = None
+            self.collection_name = "business_travel_knowledge"
+            self._stats = _StatsClient(row_count)
+
+        @property
+        def milvus_client(self):
+            return self._stats
+
+    empty_agent = _Agent(0)
+    empty_agent.search_knowledge = (
+        lambda q, k=None, s=False, hybrid=False, min_distance=None: []
+    )
+    out = asyncio.run(
+        empty_agent.reply(Msg(name="x", content="住宿标准", role="user"))
+    )
+    payload = json.loads(out.content)
+    assert payload["status"] == "error", payload
+    assert "知识集合为空" in payload["message"]
+
+    warm_agent = _Agent(5)
+    warm_agent.search_knowledge = (
+        lambda q, k=None, s=False, hybrid=False, min_distance=None: []
+    )
+    out = asyncio.run(
+        warm_agent.reply(Msg(name="x", content="住宿标准", role="user"))
+    )
+    payload = json.loads(out.content)
+    assert payload["status"] == "no_knowledge", payload
+    print("✓ 暖进程空集合与真实未命中区分")
 
 
 def test_rag_explicit_embedding_model_id_not_replaced(monkeypatch, tmp_path):
