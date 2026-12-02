@@ -491,6 +491,31 @@ def test_table_row_escapes_html_without_cross_cell_code_span():
     assert "&lt;img" in text, text
     print("✓ 表格行不跨单元格配对反引号")
 
+def test_tab_indented_tilde_fence_cannot_open_fence():
+    """无围栏状态下制表符缩进的 ~~~ 形行按歧义转义。
+
+    CommonMark 按 tab stop 展开制表符（引用块内容相对 '> ' 起点），
+    ``\\t~~~`` 在渲染器一侧可能是合法开围栏；本模块只认字面空格，
+    状态错位后紧随其后的原始 HTML 会被渲染器原样输出。
+    """
+    from utils.session_markdown import sanitize_body
+
+    payload = "hello\n\t~~~\n~~~\n<img src=x onerror=alert(1)>\n~~~"
+    text = sanitize_body(payload)
+    assert "<img" not in text, text
+    assert "&lt;img" in text, text
+    assert "\t\\~~~" in text, "制表符缩进的围栏串必须被反斜杠失效"
+    # 大消息走 fast mode（整行转义），同样不能放过该形态
+    big = "x" * 50_001 + "\n" + payload
+    text_big = sanitize_body(big)
+    assert "<img" not in text_big, text_big
+    assert "&lt;img" in text_big, text_big
+    # 普通空格缩进的合法围栏不受影响（回归：不能把 0-3 空格开围栏降级）
+    normal = sanitize_body("```\ncode\n```\n<img src=x onerror=alert(1)>")
+    assert "&lt;img" in normal, normal
+    print("✓ 制表符缩进 ~~~ 围栏形行降级转义")
+
+
 def test_latest_timestamp_keeps_first_on_ties_and_invalid():
     """最大时间戳的取串口径：严格 > 保留先出现者；全非法取首条原文。"""
     from utils.session_markdown import _latest_timestamp
@@ -853,6 +878,7 @@ if __name__ == "__main__":
     test_container_fence_close_reparse_does_not_leak_html()
     test_fence_ambiguity_degrades_to_escaping()
     test_table_row_escapes_html_without_cross_cell_code_span()
+    test_tab_indented_tilde_fence_cannot_open_fence()
     test_latest_timestamp_keeps_first_on_ties_and_invalid()
     test_collection_export_parses_each_timestamp_once()
     test_render_all_sessions_matches_with_precomputed_grouping()

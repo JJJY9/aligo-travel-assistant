@@ -224,6 +224,53 @@ def test_frontend_render_helpers():
     print("✓ 前端渲染 / 高亮 / 截断 / 偏好格式化基线")
 
 
+def test_markdown_table_code_spans_and_bidi_display():
+    """表格反引号配对 / 行尾转义竖线 / 显示层双向控制符剥离的回归。"""
+    results = _run_harness("render")
+    # 孤立反引号不能把整行吞成单格：表头 2 列、表体也必须 2 列
+    body = results["table_unpaired_tick_body"]
+    assert "<th>项目</th><th>金额</th>" in body, body
+    assert "<td>酒店`</td><td>300</td>" in body, (
+        "未配对反引号按字面量保留，其后的 | 仍按列分隔符拆列"
+    )
+    header = results["table_unpaired_tick_header"]
+    assert "<th>a`</th><th>b</th>" in header, header
+    assert header.count("<th>") == header.count("<td>"), header
+    # 行尾 \| 是单元格内容：不能丢失字面竖线或残留悬空反斜杠
+    escaped_pipe = results["table_trailing_escaped_pipe"]
+    assert "<th>金额 |</th>" in escaped_pipe, escaped_pipe
+    escaped_tick = results["table_escaped_tick_pipe"]
+    assert "<th>a `</th><th>b</th>" in escaped_tick, (
+        "反斜杠转义的字面反引号不参与配对，其后的 | 仍是列分隔符"
+    )
+    # 双向 / 零宽控制符在渲染出口剥离（RLO 可让显示顺序与真实字符不一致）
+    for key in ("bidi_escape", "bidi_markdown", "bidi_preview", "bidi_title"):
+        value = results[key]
+        for code in (0x202E, 0x202D, 0x200B):
+            assert chr(code) not in value, (key, value)
+    assert results["bidi_zwj_kept"] == "a" + chr(0x200D) + "b", (
+        "ZWJ 是 emoji 组合序列的一部分，必须保留"
+    )
+    # 前端剥离集合与 utils/invisible_text.DISPLAY_FORMAT_CLASS 的口径契约：
+    # 各区间端点前后端同口径剥离，ZWNJ / ZWJ 前后端都保留
+    from utils.invisible_text import strip_display_format
+
+    sample_points = [
+        0x061C, 0x00AD, 0x180E, 0x200B, 0x200E, 0x200F,
+        0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+        0x2060, 0x2061, 0x2062, 0x2063, 0x2064,
+        0x2066, 0x2067, 0x2068, 0x2069, 0x2028, 0x2029,
+        0xFEFF, 0xFFF9, 0xFFFA, 0xFFFB,
+        0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000, 0xE007F,
+    ]
+    sample = "x" + "".join(chr(cp) for cp in sample_points) + "y"
+    assert results["bidi_ranges"] == strip_display_format(sample) == "xy", (
+        "前端与 Python 显示层剥离集合必须同口径"
+    )
+    assert results["bidi_joiners_kept"] == "a" + chr(0x200C) + chr(0x200D) + "b"
+    print("✓ 表格反引号配对 / 行尾转义竖线 / 显示层双向控制符剥离")
+
+
 def test_silent_reload_preserves_scroll():
     """静默重载（停止对账）不抢占阅读位置，普通切换仍滚到底。"""
     data = _run_harness("scrollPreserve")
@@ -2681,6 +2728,7 @@ if __name__ == "__main__":
     test_retired_thread_reset_on_open_session()
     test_knowledge_preview_locates_hits_in_original_text()
     test_frontend_render_helpers()
+    test_markdown_table_code_spans_and_bidi_display()
     test_frontend_detail_fixes()
     test_user_switch_trip_preference_drafts()
     test_user_switch_chat_composer_draft()

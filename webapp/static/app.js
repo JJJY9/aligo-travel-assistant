@@ -610,8 +610,21 @@ function icon(name, className = "icon") {
   return `<svg class="${className}"><use href="#i-${name}"></use></svg>`;
 }
 
+// 显示层不可见格式符：与 utils/invisible_text.DISPLAY_FORMAT_CLASS 同口径
+// （双向嵌入/覆盖/隔离、方向标记、零宽空格、词连接符、BOM、软连字符、
+// 行/段分隔符、简写/乐谱/Tag 格式符）。模型输出、备份恢复与共享知识库可
+// 携带 RLO 等控制符，浏览器按双向算法重排后显示顺序与真实字符不同（复制
+// 得到另一串文本），属于伪造 UI；存储保持原值，只在渲染出口剥离。保留
+// ZWNJ/ZWJ（emoji 组合与文字整形依赖它们）。
+const DISPLAY_FORMAT_RE =
+  /[\u061C\u00AD\u180E\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}]/gu;
+
+function stripDisplayFormat(text) {
+  return String(text ?? "").replace(DISPLAY_FORMAT_RE, "");
+}
+
 function escapeHtml(text) {
-  return String(text ?? "")
+  return stripDisplayFormat(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -997,12 +1010,65 @@ function renderInline(raw) {
 function splitTableRow(line) {
   // GFM 表格：\| 是字面竖线，行内代码里的 | 不拆列；此前直接 split("|")
   // 会让 `a|b` 被拆成两个残片、\| 错位整张表
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  let trimmed = line.trim().replace(/^\|/, "");
+  // 行尾管道被反斜杠转义（奇数个连续反斜杠）时是单元格内容而不是分隔符：
+  // 无条件剥掉会让「金额 \|」丢失字面竖线、残留悬空反斜杠
+  let trailingBackslashes = 0;
+  for (let i = trimmed.length - 2; i >= 0 && trimmed[i] === "\\"; i -= 1) {
+    trailingBackslashes += 1;
+  }
+  if (trimmed.endsWith("|") && trailingBackslashes % 2 === 0) {
+    trimmed = trimmed.slice(0, -1);
+  }
   const cells = [];
   let current = "";
   let escaped = false;
-  let inCode = false;
-  for (const ch of trimmed) {
+  // 反引号按 CommonMark 规则在同一行内配对（同长度串闭合），只有成对代码
+  // 段里的 | 不拆列。此前用布尔量逐字符翻转：一个孤立反引号会让行内其后
+  // 所有 | 都被吞进当前格，表头/表体列数错位、内容归到错误表头下
+  const inCodeSpan = new Uint8Array(trimmed.length);
+  // GFM：反斜杠转义的 ASCII 标点不参与结构解析（\` 是字面反引号），
+  // 配对扫描与下方逐字符解析保持同一转义口径
+  const escapable = /[!-/:-@[-`{-~]/;
+  for (let i = 0; i < trimmed.length; ) {
+    if (trimmed[i] === "\\") {
+      i += escapable.test(trimmed[i + 1] || "") ? 2 : 1;
+      continue;
+    }
+    if (trimmed[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < trimmed.length && trimmed[runEnd] === "`") runEnd += 1;
+    const run = runEnd - i;
+    let close = -1;
+    for (let j = runEnd; j < trimmed.length; ) {
+      if (trimmed[j] === "\\") {
+        j += escapable.test(trimmed[j + 1] || "") ? 2 : 1;
+        continue;
+      }
+      if (trimmed[j] !== "`") {
+        j += 1;
+        continue;
+      }
+      let k = j;
+      while (k < trimmed.length && trimmed[k] === "`") k += 1;
+      if (k - j === run) {
+        close = j;
+        break;
+      }
+      j = k;
+    }
+    if (close !== -1) {
+      inCodeSpan.fill(1, i, close + run);
+      i = close + run;
+    } else {
+      i = runEnd;
+    }
+  }
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const ch = trimmed[index];
     if (escaped) {
       // GFM 反斜杠转义：下一个字符是 ASCII 标点（含 | * _ 等）时按字面
       // 输出该字符；普通字符（如 C:\temp 的 t）不构成转义，反斜杠本身
@@ -1018,12 +1084,7 @@ function splitTableRow(line) {
       escaped = true;
       continue;
     }
-    if (ch === "`") {
-      inCode = !inCode;
-      current += ch;
-      continue;
-    }
-    if (ch === "|" && !inCode) {
+    if (ch === "|" && !inCodeSpan[index]) {
       cells.push(current.trim());
       current = "";
       continue;
@@ -3281,8 +3342,11 @@ function showWelcome() {
 }
 
 function setConversationTitle(title) {
-  els.convTitle.textContent = title || "新对话";
-  els.convTitle.title = title || "";
+  // 标题可来自模型生成的会话名：textContent 不经过 escapeHtml，需要单独
+  // 剥离双向 / 零宽控制符，避免显示顺序被伪装（与气泡渲染同口径）
+  const clean = stripDisplayFormat(title);
+  els.convTitle.textContent = clean || "新对话";
+  els.convTitle.title = clean || "";
 }
 
 function shareUrl() {
@@ -3379,7 +3443,7 @@ function renderHistoryItem(session) {
   // nested-interactive；行与操作按钮的 click 统一由 els.history 上的
   // 委托处理器按 data-action 分派——此前每行动态注册 5 个监听器，
   // 大列表（500-1000 行）每次整表重建都要重新注册数千个
-  const name = session.title || "新对话";
+  const name = stripDisplayFormat(session.title || "新对话");
   const title = document.createElement("button");
   title.type = "button";
   title.className = "hi-title";
@@ -7778,7 +7842,9 @@ function updateKnowledgeMore() {
 }
 
 function knowledgePreview(content, query) {
-  const text = String(content || "");
+  // 知识库跨账号共享：预览按显示层口径剥离不可见格式符（与 escapeHtml
+  // 同源），避免 RLO 等控制符在列表与读屏里伪装显示顺序
+  const text = stripDisplayFormat(content);
   const chars = Array.from(text);
   const needle = String(query || "").trim();
   if (!needle) {
