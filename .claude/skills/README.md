@@ -60,7 +60,7 @@
 - 「我之前说过什么偏好？」
 - 「我的旅行记录有哪些？」
 
-**会干啥：** 从长期记忆（`data/memory/{user_id}.json`）里查你的行程、偏好、对话摘要，用自然语言回答。  
+**会干啥：** 从长期记忆（默认 `default_data_root()/memory/{user_id}.json`：源码为 `<仓库>/data/memory`，wheel 为用户数据目录，`ALIGO_DATA_DIR` 可覆盖；配置 `DATABASE_URL` 时为 PostgreSQL）里查你的行程、偏好、对话摘要，用自然语言回答。  
 **前置条件：** 需要有 MemoryManager（user_id/session_id），且之前有用过 CLI 或其它方式写入过记忆。
 
 ---

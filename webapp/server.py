@@ -12005,6 +12005,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
     parser.add_argument(
+        "--uds",
+        default=None,
+        help="监听 Unix socket 路径（仅 POSIX，如 /run/aligo.sock；设置后忽略 --host / --port）",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"Aligo Web {APP_VERSION}",
@@ -12021,7 +12026,7 @@ def main() -> None:
     # uvicorn 只配置自己的日志：为应用日志（访问日志 / 智能体等）补一个根
     # handler，同时关闭 httpx 的请求行日志（见 _configure_app_logging）
     _configure_app_logging()
-    if not _is_loopback_host(args.host):
+    if not args.uds and not _is_loopback_host(args.host):
         logger.warning(
             "服务监听在 %s，可能对外可访问；请通过反向代理提供认证与 HTTPS，"
             "并按 SECURITY.md 配置 REDIS_URL / TRUST_PROXY_HEADERS",
@@ -12066,6 +12071,8 @@ def main() -> None:
         application,
         host=args.host,
         port=args.port,
+        # --uds 时 uvicorn 忽略 host/port 走 Unix socket；保留同一套硬化参数
+        uds=args.uds,
         log_level="info",
         # uvicorn 默认会用客户端可伪造的 X-Forwarded-For 覆盖 scope["client"]
         # （对 loopback 对端无条件下信任）：本机进程即可轮换「客户端 IP」

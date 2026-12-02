@@ -407,8 +407,8 @@ class RateLimitConfig(TypedDict):
     # 可信代理层数：XFF 取倒数第 N 跳（默认 1；CDN→nginx→应用这类多层部署
     # 设为实际代理层数，否则所有客户端共用 CDN 出口地址的限流桶）
     trust_proxy_hops: int
-    # uvicorn --uds 部署时 scope["client"] 为 None，对端无法用 CIDR 表达；
-    # 显式开启后才信任 Unix socket 对端写入的 XFF（socket 文件权限负责访问控制）
+    # python -m webapp.server --uds 部署时 scope["client"] 为 None，对端无法用
+    # CIDR 表达；显式开启后才信任 Unix socket 对端写入的 XFF（socket 文件权限负责访问控制）
     trust_proxy_unix_socket: bool
     # IPv6 身份聚合前缀长度（默认 /64；按接入网络可收紧到 /56、/48）
     ipv6_prefix_len: int
@@ -603,7 +603,7 @@ AGENT_EXEC_TIMEOUT_SEC = 300.0
 #   TRUST_PROXY_HOPS     XFF 取倒数第几跳（默认 1 = 直接对端代理追加的真实客户端；
 #                        CDN→nginx→应用这类多层部署设为实际代理层数）
 #   TRUST_PROXY_UNIX_SOCKET
-#                        uvicorn --uds 部署时信任 Unix socket 对端写入的 XFF
+#                        python -m webapp.server --uds 部署时信任 Unix socket 对端写入的 XFF
 #                        （需同时开启 TRUST_PROXY_HEADERS；socket 文件权限须
 #                        限制为仅反向代理可连接）
 #   RATE_IPV6_PREFIX_LEN IPv6 客户端身份的聚合前缀（默认 64；按接入网络委派粒度
