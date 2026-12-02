@@ -6790,8 +6790,13 @@ function preferenceBlurNeedsConfirm(currentValue, nextValue) {
 function jsonHasNonFiniteNumber(value) {
   // 1e999 等超出范围的字面量经 JSON.parse 变成 Infinity，JSON.stringify
   // 会把它写成 null：对象 / 对象数组行内编辑必须与数字标量分支同口径
-  // 判为格式无效，否则保存后原值被静默改写为 null（服务端只拦顶层空值）
-  if (typeof value === "number") return !Number.isFinite(value);
+  // 判为格式无效，否则保存后原值被静默改写为 null（服务端只拦顶层空值）。
+  // 超过 2^53-1 的整数经 JSON.parse 会被舍入（expect 与库内精确值恒不
+  // 相等，行内编辑永久 409），同样按格式无效处理。
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return true;
+    return Number.isInteger(value) && !Number.isSafeInteger(value);
+  }
   if (Array.isArray(value)) return value.some(jsonHasNonFiniteNumber);
   if (value !== null && typeof value === "object") {
     return Object.values(value).some(jsonHasNonFiniteNumber);
@@ -6824,7 +6829,14 @@ function preferenceOutputValue(original, text) {
     // 数值 / 布尔列表按原元素类型回写：直接 split 会把 [1,2,3] 变成
     // ["1","2","3"]（服务端契约支持数值列表原样往返，类型被静默改写）
     if (original.length && original.every((item) => typeof item === "number")) {
-      if (!parts.every((part) => Number.isFinite(Number(part)))) {
+      if (
+        !parts.every(
+          (part) =>
+            Number.isFinite(Number(part)) &&
+            (!Number.isInteger(Number(part)) ||
+              Number.isSafeInteger(Number(part))),
+        )
+      ) {
         return undefined;
       }
       return parts.map((part) => Number(part));
@@ -6852,7 +6864,13 @@ function preferenceOutputValue(original, text) {
   const trimmed = text.trim();
   if (typeof original === "number" && trimmed !== "") {
     const number = Number(trimmed);
-    if (Number.isFinite(number)) return number;
+    if (Number.isFinite(number)) {
+      // 超过 2^53-1 的整数会被 JSON.parse 舍入，回存等于静默改值
+      if (Number.isInteger(number) && !Number.isSafeInteger(number)) {
+        return undefined;
+      }
+      return number;
+    }
     // 1e999 / Infinity 会被 JSON 序列化成 null，服务端按空值拒绝：
     // 明确判为格式无效；非数字文本仍按文本保存（既有行为）
     if (Number.isNaN(number)) return trimmed;

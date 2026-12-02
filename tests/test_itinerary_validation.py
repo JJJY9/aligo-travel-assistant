@@ -246,8 +246,16 @@ def test_fee_number_supports_wan_and_thousands():
     assert _number("约1.5万元") == 15000
     assert _number("10,000元") == 10000
     assert _number("1.2万") == 12000
+    # k / w 单位与用户输入侧同口径：不能被静默缩小 1000~10000 倍
+    assert _number("5k元") == 5000
+    assert _number("约1.5k元") == 1500
+    assert _number("2w元") == 20000
+    assert _number("1.2w") == 12000
+    # 科学计数法整体识别：5e3 不能被拆成 5 与 3
+    assert _number("5e3元") == 5000
+    assert _number("1E4元") == 10000
     assert _number(None) is None
-    print("✓ 费用数值支持万 / 千分位")
+    print("✓ 费用数值支持万 / k / w / 科学计数法")
 
 
 def test_activities_accepts_mapping_and_schedule_key():
@@ -338,6 +346,10 @@ def test_budget_prefers_total_and_handles_units():
     assert extract_requirements("预算一万")["budget"] == 10000
     assert extract_requirements("预算三千元")["budget"] == 3000
     assert extract_requirements("预算5000-8000元")["budget"] == 8000
+    # 区间第二段与第一段同一单位口径：k / w 单位不能丢上限
+    assert extract_requirements("预算5k-8k")["budget"] == 8000
+    assert extract_requirements("预算1w-2w")["budget"] == 20000
+    assert extract_requirements("预算5-8k")["budget"] == 8000
     assert extract_requirements("预算3人分摊5000元")["budget"] == 5000
     assert "budget" not in extract_requirements("花费2小时")
     assert "budget" not in extract_requirements("费用：交通500，住宿600")
@@ -1092,6 +1104,23 @@ def test_render_activity_keys_shared_with_validation():
     print("✓ 渲染活动键与校验归一")
 
 
+def test_scientific_notation_and_huge_int_costs():
+    """科学计数法金额按整体解析；超大整数费用不能让整份行程崩溃。"""
+    from utils.itinerary_validation import _number, validate_itinerary
+
+    assert extract_requirements("预算1e4")["budget"] == 10000
+    assert extract_requirements("预算5e3元")["budget"] == 5000
+    assert _number(10**400) is None
+    assert _number({"x": 1}) is None
+    plan = {
+        "daily_plans": [
+            {"activities": [{"title": "x", "cost": 10**400}]},
+        ]
+    }
+    assert validate_itinerary(plan) == []
+    print("✓ 科学计数法与超大整数金额")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -1129,6 +1158,7 @@ if __name__ == "__main__":
     test_activity_phrases_are_not_must_see()
     test_long_must_see_enumeration_beyond_200_chars()
     test_extract_requirements_handles_numeric_overflow()
+    test_scientific_notation_and_huge_int_costs()
     test_out_of_range_time_reported_invalid()
     test_cross_midnight_spill_compared_with_next_day()
     test_relative_offsets_are_not_duration()

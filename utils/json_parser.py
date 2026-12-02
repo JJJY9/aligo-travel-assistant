@@ -4,6 +4,7 @@ JSON 解析辅助工具
 """
 import json
 import logging
+import math
 import re
 
 from utils.access_log import MAX_LOG_TEXT, _safe_log_text
@@ -14,6 +15,19 @@ logger = logging.getLogger(__name__)
 def reject_json_constant(value: str):
     """拒绝 NaN / Infinity（Python 默认允许，会让持久化的 JSON 无法再被标准解析）。"""
     raise ValueError(f"非法 JSON 数值: {value}")
+
+
+def reject_non_finite_float(value: str) -> float:
+    """拒绝溢出为非有限数的数值字面量（``1e999`` / ``5e400``）。
+
+    ``parse_constant`` 只对字面量 NaN / Infinity 触发；合法 number token
+    走默认 ``float()`` 会静默溢出为 ±inf，绕过「拒绝非有限数」的护栏，
+    下游默认 ``allow_nan=True`` 的持久化会写出非标准 JSON。
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"非法 JSON 数值: {value}")
+    return number
 
 
 def _strip_trailing_commas(text: str) -> str:
@@ -127,7 +141,7 @@ def extract_first_json_object(text: str) -> dict:
     """
     if not text:
         raise ValueError("Empty text provided")
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     for index in _top_level_object_starts(text):
         try:
             value, _ = decoder.raw_decode(text, index)
@@ -149,7 +163,7 @@ def iter_json_objects(text: str):
     """
     if not text:
         return
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     index = 0
     while True:
         index = text.find("{", index)
@@ -210,7 +224,7 @@ def _repair_single_quotes(fragment: str) -> str:
 
 def _repair_object_fragment(fragment: str) -> "dict | None":
     """按机械小瑕疵修复候选对象：尾逗号 / 字符串内裸控制字符 / 单引号。"""
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     no_commas = _strip_trailing_commas(fragment)
     escaped = _escape_control_chars_in_strings(fragment)
     combined = _escape_control_chars_in_strings(no_commas)
@@ -306,7 +320,7 @@ def _iter_object_spans(text: str):
     修复的脏字符」（looks_like=True，不能让更早的示例对象顶替）。
     """
     index = 0
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     while True:
         index = text.find("{", index)
         if index < 0:
@@ -468,7 +482,7 @@ def decode_json_array_at(text: str, index: int):
     技能脚本里的裸数组输出（尾逗号 / 单引号）共用这一实现，避免各写一份
     「全局 replace」把字符串内容改掉。
     """
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     try:
         value, end = decoder.raw_decode(text, index)
         return value, end
@@ -501,7 +515,7 @@ def decode_json_array_at(text: str, index: int):
         return None, None
     repaired = _repair_array_fragment(text[index:end])
     try:
-        return json.loads(repaired, parse_constant=reject_json_constant), end
+        return json.loads(repaired, parse_constant=reject_json_constant, parse_float=reject_non_finite_float), end
     except (json.JSONDecodeError, ValueError, RecursionError):
         return None, None
 
@@ -515,7 +529,7 @@ def json_array_start(text: str) -> "int | None":
     :func:`decode_json_array_at`：尾逗号 / 单引号定界这类小瑕疵也会被修复，
     避免「带尾逗号的合法顶层数组」被漏判、绕过 plan-trip 的数组守卫。
     """
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     first_object = text.find("{")
     index = text.find("[")
     while index != -1:
@@ -559,7 +573,7 @@ def first_json_array_with_keys(
     :func:`starts_with_json_array` 会因前言小数组返回 False，对象扫描也
     找不到 ``preferences`` 键，合法载荷会被整段丢弃。
     """
-    decoder = json.JSONDecoder(parse_constant=reject_json_constant)
+    decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     index = 0
     while True:
         index = text.find("[", index)
@@ -793,7 +807,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
 
     # 尝试1: 直接解析
     try:
-        return json.loads(json_str, parse_constant=reject_json_constant)
+        return json.loads(json_str, parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
         # ValueError：NaN / Infinity 被 reject_json_constant 拒绝。不能逃出
         # 函数——否则后面的修复策略与 fallback 全部不可达
@@ -813,7 +827,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
     try:
         json_str_cleaned = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', json_str)
         result = json.loads(
-            json_str_cleaned, parse_constant=reject_json_constant
+            json_str_cleaned, parse_constant=reject_json_constant, parse_float=reject_non_finite_float
         )
         logger.info("JSON parsed successfully after removing control characters")
         return result
@@ -828,7 +842,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         json_str_fixed = re.sub(r"'([^']*)'(\s*:\s*)", r'"\1"\2', json_str)  # 键名
         json_str_fixed = re.sub(r':\s*\'([^\']*)\'', r': "\1"', json_str_fixed)  # 字符串值
         result = json.loads(
-            json_str_fixed, parse_constant=reject_json_constant
+            json_str_fixed, parse_constant=reject_json_constant, parse_float=reject_non_finite_float
         )
         logger.info("JSON parsed successfully after fixing quotes")
         return result
@@ -841,7 +855,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         # 移除对象和数组中的尾部逗号（字符串值内的 ",}"/",]" 原样保留）
         json_str_fixed = _strip_trailing_commas(json_str)
         result = json.loads(
-            json_str_fixed, parse_constant=reject_json_constant
+            json_str_fixed, parse_constant=reject_json_constant, parse_float=reject_non_finite_float
         )
         logger.info("JSON parsed successfully after removing trailing commas")
         return result
@@ -889,7 +903,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
 
         json_str_fixed = escape_newlines_in_strings(json_str)
         result = json.loads(
-            json_str_fixed, parse_constant=reject_json_constant
+            json_str_fixed, parse_constant=reject_json_constant, parse_float=reject_non_finite_float
         )
         logger.info("JSON parsed successfully after smart escaping")
         return result
@@ -902,7 +916,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
         import json5
         # json5 默认把 NaN/Infinity 解析成 float('nan')/inf：与其它策略
         # 同口径拒绝，避免非法数值流进持久化（标准 JSON 解析器会永久失败）
-        result = json5.loads(json_str, parse_constant=reject_json_constant)
+        result = json5.loads(json_str, parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
         logger.info("JSON parsed successfully using json5")
         return result
     except ImportError as e:

@@ -1,5 +1,6 @@
 """偏好值合并（列表语义，JSON / PostgreSQL / 编排器共用）。"""
 import json
+import math
 import re
 from typing import Any
 
@@ -14,6 +15,12 @@ PREFERENCE_VALUE_MAX_CHARS = 10000
 # 整条跳过、面板 / CLI 也无法编辑」的僵尸值（导出 sanitize_json 上限 50 层
 # 会原样保留，恢复端却按 16 层拒绝）。
 PREFERENCE_MAX_DEPTH = 16
+
+# 浏览器可精确表示的整数上限（Number.MAX_SAFE_INTEGER）。超过它的整数
+# 经 /api/status → 浏览器 JSON.parse 会被舍入：面板行内编辑回传的 expect
+# 与库内精确值恒不相等（永久 409），超大值还会变成 Infinity。写入侧必须
+# 与「面板 / CLI 可编辑」契约同口径拒绝（导入端同样跳过）。
+JSON_SAFE_INT_MAX = 2**53 - 1
 
 # 旧版字典格式偏好里的说明性键：模型附带 note/message 等时不能被当成
 # 偏好类型落库 / 回显 / 进入后续批次上下文（三处消费口径必须一致）
@@ -278,37 +285,59 @@ def preference_prompt_lines(
     return lines
 
 
-def _preference_depth_problem(value: Any, depth: int = 0) -> str | None:
-    """偏好值嵌套超深时返回问题描述（与面板 / CLI / 导入同口径的 16 层）。"""
+def _preference_shape_problem(value: Any, depth: int = 0) -> str | None:
+    """偏好值的形状 / 数值域问题（深度与 Web / CLI / 导入同口径的 16 层）。
+
+    数值域与深度同一次遍历：非有限浮点会让 JSON 后端写出非法
+    ``Infinity`` 字面量（严格解析器拒绝、PostgreSQL jsonb 拒收），超过
+    ``JSON_SAFE_INT_MAX`` 的整数经浏览器 JSON.parse 会被舍入成僵尸值。
+    两类问题此前只在「非有限浮点」的部分入口拦截，超大整数四道门禁全部
+    放行。
+    """
     if depth > PREFERENCE_MAX_DEPTH:
         return f"偏好值嵌套过深（超过 {PREFERENCE_MAX_DEPTH} 层）"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return "偏好值包含非有限数（NaN / Infinity）"
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        if abs(value) > JSON_SAFE_INT_MAX:
+            return "偏好值整数超出安全表示范围（绝对值大于 2^53-1）"
+        return None
     if isinstance(value, list):
         for item in value:
-            problem = _preference_depth_problem(item, depth + 1)
+            problem = _preference_shape_problem(item, depth + 1)
             if problem is not None:
                 return problem
     elif isinstance(value, dict):
         for item in value.values():
-            problem = _preference_depth_problem(item, depth + 1)
+            problem = _preference_shape_problem(item, depth + 1)
             if problem is not None:
                 return problem
     return None
 
 
 def preference_value_problem(value: Any) -> str | None:
-    """偏好值能否落库：必须可 JSON 序列化、不超深度上限且序列化后不超长度。
+    """偏好值能否落库：形状 / 数值域合法、可 JSON 序列化且不超长度。
 
     返回问题描述（给日志 / 错误用），可落库时返回 None。上限与 Web PUT、
     CLI 偏好编辑、备份恢复同一口径——模型写入绕过上限后，该偏好会变成
     面板 / CLI 永远无法编辑的「僵尸值」，还会持续撑大每轮意图 prompt。
     """
-    depth_problem = _preference_depth_problem(value)
-    if depth_problem is not None:
-        return depth_problem
+    shape_problem = _preference_shape_problem(value)
+    if shape_problem is not None:
+        return shape_problem
     try:
         # 与前端 JSON.stringify 同一紧凑分隔符口径：默认的 ", " / ": "
-        # 会让前端按 10000 放行的边界值在服务端被多算空格而 422
-        serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        # 会让前端按 10000 放行的边界值在服务端被多算空格而 422。
+        # allow_nan=False 是形状检查之后的兜底：任何绕过 _preference_shape_problem
+        # 的路径都写不出非标准 JSON。
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
     except (TypeError, ValueError):
         return "偏好值不是可序列化的 JSON"
     if len(serialized) > PREFERENCE_VALUE_MAX_CHARS:

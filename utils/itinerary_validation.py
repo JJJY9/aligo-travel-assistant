@@ -31,8 +31,8 @@ _BUDGET_RE = re.compile(
     r"(?:[：:]\s*"
     r"|\d+\s*(?:人|位)(?:共|均|分摊|平摊|左右)?[^\d。！？；;，,、：:\n]{0,4}"
     r"|[^\d。！？；;，,、：:\n]{0,8}?)"
-    # 金额支持千分位与小数、中文数字（一万 / 三千 / 五千元）
-    r"(?P<amount>\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)"
+    # 金额支持千分位与小数、科学计数法（1e4）与中文数字（一万 / 三千 / 五千元）
+    r"(?P<amount>(?:\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:[eE][+-]?\d+)?|[一二两三四五六七八九十百千万零]+)"
     r"\s*(?P<unit>万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
     # 「1万5 / 2万3 / 1万5千」的尾数：只认紧邻万/千/k/w 的单个数字，
     # 其后不能再接数字（「1万2000」保持原值），与 _cn_number 的
@@ -40,8 +40,8 @@ _BUDGET_RE = re.compile(
     r"(?:(?<=[万千kKwW])(?P<tail>[0-9])(?P<tail_unit>千|百)?(?![0-9]))?"
     # 区间「5000-8000 元」按上限理解（用户可接受到更高一档）
     r"(?:\s*[-~—–至到]\s*"
-    r"(?P<amount2>\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)"
-    r"\s*(?P<unit2>万元|万|千元|千|元|块)?"
+    r"(?P<amount2>(?:\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:[eE][+-]?\d+)?|[一二两三四五六七八九十百千万零]+)"
+    r"\s*(?P<unit2>万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
     r"(?:(?<=[万千kKwW])(?P<tail2>[0-9])(?P<tail_unit2>千|百)?(?![0-9]))?"
     r")?"
     # 「花费2小时」「预算3天」不是金额
@@ -108,10 +108,11 @@ _MUST_SEE_NEGATION_RE = re.compile(
     r"|(?<![特分个告级类性别派区识])别(?!人|的|处))"
     r"[^，。！？；\n]{0,2}$"
 )
-# 费用字段的数值：千分位组（逗号后恰好三位）整体匹配，支持万 / 千单位
+# 费用字段的数值：千分位组（逗号后恰好三位）整体匹配，支持万 / 千 / k / w
+# 单位与科学计数法（5e3 元）
 _NUMBER_RE = re.compile(
-    r"((?<![\d.])-?(?:\d{1,3}(?:[,， ]\d{3})+|\d+)(?:\.\d+)?)"
-    r"\s*(万元|万|千元|千|[kK](?![A-Za-z])|元|块)?"
+    r"((?<![\d.])-?(?:\d{1,3}(?:[,， ]\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"\s*(万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
 )
 # 城市名的行政后缀：目的地「杭州市」与必去项「杭州市西湖」按「杭州」比较
 _ADMIN_SUFFIXES = ("特别行政区", "自治区", "自治州", "地区", "市", "省", "区", "县")
@@ -656,7 +657,13 @@ def extract_requirements(
         amounts = [
             _budget_amount(budget_match.group("amount"), budget_match.group("unit"))
         ]
-        if budget_match.group("tail") and amounts[0] is not None:
+        # 科学计数法（1e4）的尾数无法按「万/千后一位」解释：跳过尾数累加，
+        # 避免把指数形式金额再加几千
+        if (
+            budget_match.group("tail")
+            and amounts[0] is not None
+            and not re.search(r"[eE]", budget_match.group("amount") or "")
+        ):
             amounts[0] += _budget_tail_value(
                 budget_match.group("amount"),
                 budget_match.group("unit"),
@@ -669,7 +676,11 @@ def extract_requirements(
                     budget_match.group("amount2"), budget_match.group("unit2")
                 )
             )
-            if budget_match.group("tail2") and amounts[-1] is not None:
+            if (
+                budget_match.group("tail2")
+                and amounts[-1] is not None
+                and not re.search(r"[eE]", budget_match.group("amount2") or "")
+            ):
                 amounts[-1] += _budget_tail_value(
                     budget_match.group("amount2"),
                     budget_match.group("unit2"),
@@ -881,7 +892,12 @@ def _number(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
+        # JSON 里 309~4300 位的整数是合法 int，float() 会抛 OverflowError：
+        # 模型输出的超大费用不能让整份行程被当成规划失败丢弃
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
     elif isinstance(value, str):
         # 费用字段可能是「约1.5万元」「10,000元」「2人共500元」：支持
         # 千分位与万 / 千单位；数量词（2 人 / 2 张）不是金额，优先取
@@ -892,7 +908,9 @@ def _number(value: object) -> float | None:
         chosen = None
         total_hit = None
         for match in matches:
-            if match.group(2) not in ("元", "块", "万元", "万", "千元", "千"):
+            if match.group(2) not in (
+                "元", "块", "万元", "万", "千元", "千", "k", "K", "w", "W"
+            ):
                 continue
             prefix = value[max(0, match.start() - 4) : match.start()]
             if re.search(r"(?:共|合计|总计|共计|总价)", prefix):
@@ -906,9 +924,9 @@ def _number(value: object) -> float | None:
             number = float(raw)
         except ValueError:
             return None
-        if match.group(2) in ("万元", "万"):
+        if match.group(2) in ("万元", "万", "w", "W"):
             number *= 10000
-        elif match.group(2) in ("千元", "千"):
+        elif match.group(2) in ("千元", "千", "k", "K"):
             number *= 1000
     else:
         return None

@@ -6821,11 +6821,12 @@ def test_status_usage_totals():
 
 
 def test_preference_rejects_non_finite():
-    """NaN / Infinity 不能写入偏好，否则会让 /api/status JSON 永久失败。"""
+    """NaN / Infinity / 超 2^53-1 整数不能写入偏好（面板 JSON.parse 会失真）。"""
     client = _client()
     for raw in (
         '{"user_id": "web_test_nan", "value": NaN}',
         '{"user_id": "web_test_nan", "value": Infinity}',
+        '{"user_id": "web_test_nan", "value": 1e999}',
     ):
         response = client.put(
             "/api/preferences/home_location",
@@ -6833,7 +6834,19 @@ def test_preference_rejects_non_finite():
             headers={"Content-Type": "application/json"},
         )
         assert response.status_code == 422, raw
-    print("✓ 偏好拒绝 NaN / Infinity")
+    # 超过浏览器安全整数的值经 JSON.parse 会被舍入（行内编辑永久 409）
+    for value in (10**400, 2**53):
+        response = client.put(
+            "/api/preferences/home_location",
+            json={"user_id": "web_test_nan", "value": value},
+        )
+        assert response.status_code == 422, response.text
+    boundary = client.put(
+        "/api/preferences/home_location",
+        json={"user_id": "web_test_nan", "value": 2**53 - 1},
+    )
+    assert boundary.status_code == 200, boundary.text
+    print("✓ 偏好拒绝 NaN / Infinity / 超安全整数")
 
 
 def test_preferences_api():
@@ -20802,7 +20815,18 @@ def test_session_detail_normalizes_elapsed():
             store.add_chat_message("user", "hi", "s-elapsed")
             store.add_chat_message(
                 "assistant",
-                json.dumps({"_meta": {"elapsed": -5.0}}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "_meta": {
+                            "elapsed": -5.0,
+                            "agents": [
+                                {"name": "a", "duration": -5.0},
+                                {"name": "b", "duration": 3},
+                            ],
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
                 "s-elapsed",
             )
             store.add_chat_message(
@@ -20822,9 +20846,15 @@ def test_session_detail_normalizes_elapsed():
             if message.get("meta")
         ]
         assert elapsed == [None, None], elapsed
+        durations = [
+            agent.get("duration")
+            for message in response.json()["messages"]
+            for agent in (message.get("meta") or {}).get("agents") or []
+        ]
+        assert durations == [None, 3], durations
     finally:
         _cleanup(user)
-    print("✓ 会话详情 elapsed 与汇总同口径")
+    print("✓ 会话详情 elapsed 与 agents[].duration 同口径")
 
 
 def test_lru_eviction_skips_pending_writes():
@@ -22108,6 +22138,11 @@ def test_trusted_proxy_unix_socket_and_mapped_cidrs(monkeypatch):
     # obs-text 数字字符不能让限流路径抛未捕获 ValueError
     assert server_module._valid_port("²") is False
     assert server_module._valid_port("443") is True
+    # 超长数字串触发 CPython 4300 位 int() 上限：必须按非法端口返回 False
+    assert server_module._valid_port("9" * 4301) is False
+    assert (
+        server_module._last_hop_address("1.2.3.4:" + "9" * 4301) == ""
+    )
     print("✓ UDS 信任开关 / 映射 CIDR / 端口解析")
 
 

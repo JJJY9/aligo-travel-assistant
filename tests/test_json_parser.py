@@ -489,6 +489,19 @@ def test_array_decode_rejects_nan_like_object_path():
     print("✓ 数组解码拒绝 NaN/Infinity，与对象扫描同口径")
 
 
+def test_overflowing_number_literals_rejected():
+    """1e999 / 5e400 溢出为 ±inf：与字面量 NaN/Infinity 同口径拒绝。"""
+    from utils.json_parser import decode_json_array_at, robust_json_parse
+
+    for text in ('{"a":1e999}', '{"a":-1e999}', '{"a":5e400}'):
+        with pytest.raises(ValueError):
+            robust_json_parse(text)
+    assert decode_json_array_at("[1e999]", 0) == (None, None)
+    # 有限数值与整数的解析行为不变
+    assert robust_json_parse('{"a":1.5,"b":2}') == {"a": 1.5, "b": 2}
+    print("✓ 溢出数值字面量按非有限数拒绝")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
 }
 
@@ -528,6 +541,7 @@ if __name__ == "__main__":
         test_json_array_start_repairs_trailing_comma()
         test_deep_nesting_does_not_escape_as_recursion_error()
         test_array_decode_rejects_nan_like_object_path()
+        test_overflowing_number_literals_rejected()
     finally:
         mp.undo()
     # json5 相关用例单独用各自的补丁实例：without_json5 会把

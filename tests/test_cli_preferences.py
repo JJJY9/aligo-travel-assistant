@@ -787,6 +787,16 @@ def test_pref_set_json_value_rejects_non_finite(monkeypatch):
     assert code == 1 and data["ok"] is False, data
     assert "非有限数" in data["error"], data
     assert store.saved == []
+    # 超过 2^53-1 的整数同理：面板 JSON.parse 会舍入成僵尸值
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_preference_set_standalone(
+            "u1", "budget", "9007199254740993", json_value=True, as_json=True
+        )
+    data = json.loads(out.getvalue())
+    assert code == 1 and data["ok"] is False, data
+    assert "安全表示范围" in data["error"], data
+    assert store.saved == []
     print("✓ --json-value 拒绝 Infinity（1e999）")
 
 

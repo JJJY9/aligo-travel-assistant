@@ -380,6 +380,25 @@ def test_preference_value_depth_guard():
     print("✓ 偏好值嵌套深度守卫（>16 层拒绝）")
 
 
+def test_preference_value_numeric_domain():
+    """偏好值数值域：非有限数与超 2^53-1 整数拒绝，边界值放行。"""
+    from utils.preference_values import preference_value_problem
+
+    assert preference_value_problem(float("inf")) is not None
+    assert preference_value_problem(float("nan")) is not None
+    assert preference_value_problem([float("inf")]) is not None
+    assert preference_value_problem({"a": float("-inf")}) is not None
+    assert preference_value_problem(10**400) is not None
+    assert preference_value_problem(2**53) is not None
+    assert preference_value_problem(-(2**53)) is not None
+    assert preference_value_problem([{"id": 2**53 + 1}]) is not None
+    assert preference_value_problem(2**53 - 1) is None
+    assert preference_value_problem(-(2**53 - 1)) is None
+    assert preference_value_problem(True) is None and preference_value_problem(False) is None
+    assert preference_value_problem(1.5) is None
+    print("✓ 偏好值数值域守卫（NaN / Infinity / 超安全整数）")
+
+
 def test_append_preference_empty_list_not_persisted_as_nested():
     d = tempfile.mkdtemp(prefix="chailv_pref_empty_")
     memory = LongTermMemory(f"pref-empty-{uuid.uuid4().hex[:8]}", d)
@@ -518,6 +537,7 @@ if __name__ == "__main__":
     test_merge_preference_value_empty_list()
     test_preference_blank_items_filtered()
     test_preference_value_depth_guard()
+    test_preference_value_numeric_domain()
     test_append_preference_empty_list_not_persisted_as_nested()
     test_extract_user_query_handles_structured_inputs()
     test_increment_query_count_fresh_data()

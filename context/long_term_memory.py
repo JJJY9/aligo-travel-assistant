@@ -8,6 +8,7 @@ import errno
 import functools
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -37,6 +38,7 @@ from utils.file_lock import file_lock
 from utils.log_redact import redacted_exc_text
 from utils.trip_sort import trip_sort_key
 from utils.preference_values import (
+    JSON_SAFE_INT_MAX,
     canonical_preference_value,
     merge_preference_value,
     preference_value_problem,
@@ -142,9 +144,42 @@ def _merged_frequent_destinations(raw: object) -> dict[str, int]:
             continue
         value = 0
         if isinstance(count, int) and not isinstance(count, bool):
-            value = count
-        merged[name] = merged.get(name, 0) + value
+            # 负数 / 超大计数会让面板显示「×-3」「×Infinity」（浏览器
+            # JSON.parse 对超过 1.797e308 的整数返回 Infinity）：展示层
+            # 至少归零并钳到 JS 安全整数上限
+            value = max(0, min(count, JSON_SAFE_INT_MAX))
+        merged[name] = min(merged.get(name, 0) + value, JSON_SAFE_INT_MAX)
     return merged
+
+
+def _finite_preference_value(value: Any) -> tuple[Any, bool]:
+    """把偏好值里的非有限浮点归一为 None（存量自愈，返回 (值, 是否改动)）。
+
+    写入侧已拒绝 NaN / Infinity，但旧版本或单机技能用法可能已把
+    ``Infinity`` 写进 JSON 文件（非标准 JSON，严格解析器拒读整份文件）。
+    列表内单项归一后保留其余项，由调用方的空值规则决定是否整条丢弃。
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None, True
+        return value, False
+    if isinstance(value, list):
+        changed = False
+        cleaned: list[Any] = []
+        for item in value:
+            new_item, item_changed = _finite_preference_value(item)
+            cleaned.append(new_item)
+            changed = changed or item_changed
+        return (cleaned, True) if changed else (value, False)
+    if isinstance(value, dict):
+        changed = False
+        cleaned_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            new_item, item_changed = _finite_preference_value(item)
+            cleaned_dict[key] = new_item
+            changed = changed or item_changed
+        return (cleaned_dict, True) if changed else (value, False)
+    return value, False
 
 
 def _trip_date_is_valid(value: object) -> bool:
@@ -1661,7 +1696,16 @@ class LongTermMemory:
                 missing_counters.add(counter)
                 continue
             value = stats.get(counter)
-            if not isinstance(value, int) or isinstance(value, bool):
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                # 负数 / 超过 2^53-1 的计数是手写或外部工具写坏的合法
+                # JSON：原样返回会让面板显示负数、浏览器把超大整数解析
+                # 成 Infinity；归零并触发迁移备份（与类型错误的既有口径
+                # 一致）
+                or value < 0
+                or value > JSON_SAFE_INT_MAX
+            ):
                 stats[counter] = 0
                 destructive = True
                 missing_counters.add(counter)
@@ -1673,7 +1717,11 @@ class LongTermMemory:
             frequent_changed = False
             for city, count in frequent.items():
                 key = str(city)
-                if isinstance(count, int) and not isinstance(count, bool):
+                if (
+                    isinstance(count, int)
+                    and not isinstance(count, bool)
+                    and 0 <= count <= JSON_SAFE_INT_MAX
+                ):
                     cleaned_frequent[key] = count
                 else:
                     cleaned_frequent[key] = 0
@@ -1839,6 +1887,16 @@ class LongTermMemory:
                     logger.warning("丢弃缺少 value 的偏好记录：%s", pref.get("type"))
                     destructive = True
                     continue
+                # 存量 Infinity / NaN（旧版本或单机技能直写）会让 JSON 文件
+                # 变成非标准写法：读取时归一为 None，列表内其余项保留；
+                # 全空后由下面的空值规则整条丢弃
+                pref_value, non_finite = _finite_preference_value(pref.get("value"))
+                if non_finite:
+                    pref = {**pref, "value": pref_value}
+                    destructive = True
+                    logger.warning(
+                        "偏好值含非有限数，已归一为 null：%s", pref.get("type")
+                    )
                 if not has_preference_value(pref.get("value")):
                     # 空值 = 未设置：面板 / 导出口径都不可见，却会占用类型
                     # 上限名额（面板无行可删）。与 Web PUT / CLI 拒绝空值
