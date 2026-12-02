@@ -72,6 +72,11 @@ _MAX_TRIP_ID_DIGITS = 18
 _MAX_KNOWLEDGE_PARTS = 100000
 # 单个备份文件的体积上限：整份读入内存之前先拒绝明显异常的输入
 MAX_BACKUP_BYTES = 50 * 1024 * 1024
+# CLI 预检的原始字节读取上限：与 Web /api/import 的 64 MB 请求体同量级。
+# ensure_ascii=True 的 UTF-8 备份把中文转义成 \uXXXX（每字 6 字节），逻辑
+# 体积 50 MB 的备份可能膨胀到 100 MB；按原始字节直接套 50 MB 会误拒。
+# 逻辑上限仍由解析后的 sections_limit_problem 按导出形状复核。
+MAX_BACKUP_RAW_BYTES = 64 * 1024 * 1024
 # 恢复载荷的结构预算：/api/import 允许 64MB 请求体，但 JSON 解析成
 # Python 对象会放大约 24 倍（每个 {} 约 64 字节对象 + 列表指针）——
 # 由数百万个极小对象组成的 64MB 载荷单请求即可吃掉 1.5GB 以上内存。

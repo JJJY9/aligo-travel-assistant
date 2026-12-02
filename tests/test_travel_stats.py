@@ -110,6 +110,19 @@ def test_summarize_reuses_precomputed_intervals():
     print("✓ 统计复用单请求内的预计算区间")
 
 
+def test_summarize_merges_city_suffix_variants():
+    """「杭州」与「杭州市」按身份口径合并，到访城市数不重复。"""
+    trips = [
+        {"destination": "杭州", "start_date": "2026-01-05"},
+        {"destination": "杭州市", "start_date": "2026-02-05"},
+        {"destination": " 上海 ", "start_date": "2026-03-05"},
+        {"destination": "上海", "start_date": "2026-04-05"},
+    ]
+    summary = summarize_travel(trips, today=date(2026, 1, 1))
+    assert summary["cities"] == 2, summary
+    print("✓ 到访城市按身份口径合并后缀变体")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -122,4 +135,5 @@ if __name__ == "__main__":
     test_summarize_empty_and_invalid()
     test_summarize_tolerates_date_max_end()
     test_summarize_reuses_precomputed_intervals()
+    test_summarize_merges_city_suffix_variants()
     print("\n全部通过")

@@ -11,6 +11,8 @@ trip_interval 的身份口径（斜杠 / 未补零 / 全角数字可识别），
 from datetime import datetime
 from typing import Any
 
+from utils.entity_normalize import normalize_city
+
 
 def summarize_travel(
     trips: list[dict[str, Any]],
@@ -43,7 +45,10 @@ def summarize_travel(
             # 严格 ISO 日期的行程（见 long_term_memory._trip_date_is_valid），
             # 但到访城市按 trip_interval 的身份口径，两者并非完全同集合
             continue
-        destination = str(trip.get("destination") or "").strip()
+        # 城市按身份口径归一（「杭州市」→「杭州」）：常去目的地计数在
+        # 写入侧也按 normalize_city 维护，读取侧只 strip 会把同一城市
+        # 算成两个 chip，与概览城市数矛盾
+        destination = normalize_city(trip.get("destination"))
         if destination:
             cities.add(destination)
         start_dt, end_dt = interval

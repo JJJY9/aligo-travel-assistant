@@ -32,6 +32,7 @@ from utils.chat_import import (
 )
 from utils.atomic_write import FUTURE_MTIME_TOLERANCE_SEC, fsync_parent_dir
 from utils.errors import MemoryPersistenceError
+from utils.entity_normalize import normalize_city
 from utils.file_lock import file_lock
 from utils.log_redact import redacted_exc_text
 from utils.trip_sort import trip_sort_key
@@ -125,17 +126,18 @@ def _read_text_with_retry(path: str) -> tuple[os.stat_result, str]:
 
 
 def _merged_frequent_destinations(raw: object) -> dict[str, int]:
-    """常去目的地的展示口径：按 strip 后的城市名合并计数。
+    """常去目的地的展示口径：按城市身份口径合并计数。
 
     写入 / 迁移重建保留目的地原文（备份恢复按保真保留 " 上海" 这类前导
-    空白，见 utils/user_import），而到访城市按 strip 去重——读侧不合并会
-    让面板出现两条同名 chip，且与概览城市数矛盾。只合并展示，不改盘上键。
+    空白，见 utils/user_import），而身份层会把「杭州市」折叠成「杭州」——
+    读侧只 strip 会让面板出现「杭州」「杭州市」两条同名 chip，且与概览
+    城市数矛盾。只合并展示，不改盘上键。
     """
     if not isinstance(raw, dict):
         return {}
     merged: dict[str, int] = {}
     for city, count in raw.items():
-        name = str(city).strip()
+        name = normalize_city(city)
         if not name:
             continue
         value = 0

@@ -4594,6 +4594,7 @@ def run_user_import_standalone(
 
     from utils.user_import import (
         MAX_BACKUP_BYTES,
+        MAX_BACKUP_RAW_BYTES,
         import_user_data,
         merged_backup_limit_problem,
         parse_user_export,
@@ -4621,8 +4622,10 @@ def run_user_import_standalone(
     try:
         # 原始字节预检按编码折算：UTF-16 / UTF-32 的 JSON 合法且可恢复，
         # 但同样的内容体积是 UTF-8 的 2 / 4 倍，按原始字节套 50MB 会误拒
-        # 解码后远小于上限的备份（面板 /api/import 本身不限编码）
-        budget = MAX_BACKUP_BYTES
+        # 解码后远小于上限的备份（面板 /api/import 本身不限编码）。UTF-8
+        # 分支给 ensure_ascii 转义留出膨胀空间（与 Web 64MB 请求体同口径），
+        # 逻辑 50MB 上限在解析后按导出形状复核。
+        budget = MAX_BACKUP_RAW_BYTES
         with io.open(json_path, "rb") as probe:
             head = probe.read(4)
         if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
@@ -4630,7 +4633,10 @@ def run_user_import_standalone(
         elif head.startswith((b"\xff\xfe", b"\xfe\xff")):
             budget = 2 * MAX_BACKUP_BYTES + 2
         if os.path.getsize(json_path) > budget:
-            return _fail("备份文件超过 50 MB，请拆分后恢复")
+            return _fail(
+                "备份文件原始体积超过读取上限，请拆分后恢复"
+                "（逻辑导出上限 50 MB）"
+            )
     except OSError:
         # 不存在 / 不可读交给下面的读取步骤给出具体原因
         pass
@@ -6400,7 +6406,7 @@ def run_session_delete_standalone(
             )
         )
     else:
-        print(f"已删除会话 {session_id}（{removed} 条消息）")
+        print(f"已删除会话 {_plain_safe(session_id)}（{removed} 条消息）")
         if not shared_tombstone:
             print(
                 "提示：共享删除墓碑未由本进程写入（REDIS_URL 未配置或已有其它"
@@ -6688,7 +6694,7 @@ def run_session_show_standalone(
     ]
     suffix = f"（{' / '.join(flags)}）" if flags else ""
     print(
-        f"会话 {session_id}：{label}{suffix} · {len(messages)} 条消息"
+        f"会话 {_plain_safe(session_id)}：{label}{suffix} · {len(messages)} 条消息"
     )
     for message in messages:
         role = str(message.get("role") or "assistant")

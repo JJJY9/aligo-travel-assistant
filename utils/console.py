@@ -17,6 +17,8 @@ import re
 import sys
 from typing import Any
 
+from utils.invisible_text import DISPLAY_FORMAT_RE, strip_display_format
+
 # 终端控制字符（C0 除 \t \n、DEL 与 C1 区）：存储的用户内容与模型输出都不
 # 可信，原样打印会让终端执行 OSC 52（写剪贴板）、CSI 清屏 / 隐藏光标、
 # OSC 8 伪造链接等序列（rich 的 escape 只转义方括号，不处理 ESC）
@@ -32,10 +34,7 @@ def strip_terminal_controls(text: object) -> str:
 # 词连接符、BOM、软连字符、行 / 段分隔符。零宽连接符 U+200C / U+200D 故意
 # 保留：ZWJ 是 emoji 组合序列与部分文字整形的一部分，剥掉会改变正常渲染。
 # 存储与导出保持原值（exporter / session_html 需要保真），只在终端显示层剥除。
-_DISPLAY_FORMAT_CONTROLS = re.compile(
-    "[\\u061c\\u00ad\\u200b\\u200e\\u200f\\u2028\\u2029"
-    "\\u202a-\\u202e\\u2060\\u2066-\\u2069\\ufeff]"
-)
+_DISPLAY_FORMAT_CONTROLS = DISPLAY_FORMAT_RE
 
 
 def strip_display_format_controls(text: object) -> str:
@@ -45,7 +44,19 @@ def strip_display_format_controls(text: object) -> str:
     「详见 /etc/passwd」之类的另一个字节序列；所有把不可信文本送上终端的
     路径（CLI 字段 / doctor 表格）都应先过本函数。
     """
-    return _DISPLAY_FORMAT_CONTROLS.sub("", strip_terminal_controls(text))
+    return strip_display_format(strip_terminal_controls(text))
+
+
+# 行 / 段分隔符归一：单独的 CR 会被 strip_terminal_controls 直接删除，
+# 把「北京\r上海」粘成「北京上海」；U+2028 / U+2029 不在终端控制符集合里，
+# 又会被 Markdown / HTML 查看器当换行。先按换行归一，再交给调用方决定
+# 是否继续 strip。
+_LINE_SEPARATORS = re.compile(r"\r\n|[\r\u2028\u2029]")
+
+
+def normalize_line_separators(text: object, replacement: str = "\n") -> str:
+    """把 CR / U+2028 / U+2029 统一替换为 ``replacement``（CRLF 只替一次）。"""
+    return _LINE_SEPARATORS.sub(replacement, str(text))
 
 
 class _AutoDecodeInput:

@@ -295,6 +295,20 @@ def test_letter_and_circled_lists_are_body_not_title():
     print("✓ 字母 / 圈号短清单按正文切分，不与下一章节混块")
 
 
+def test_symbol_only_chunks_are_indexed():
+    """emoji / 符号 / 组合符是真实内容，不能按 isalnum 静默丢弃。"""
+    from utils.text_chunker import split_text
+
+    text = "😀" * 600 + "\n\n" + "住宿标准" * 200
+    chunks = split_text(text, max_chars=400)
+    assert chunks and all(len(chunk) <= 400 for chunk in chunks)
+    assert sum(chunk.count("😀") for chunk in chunks) == 600
+    assert any("住宿标准" in chunk for chunk in chunks)
+    # 纯标点仍不入索引（既有契约不变）
+    assert split_text("。" * 500, max_chars=100) == []
+    print("✓ emoji / 符号分片保留，纯标点仍不入索引")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -318,6 +332,7 @@ if __name__ == "__main__":
     test_table_rows_are_body_not_title()
     test_punctuation_only_chunks_dropped()
     test_letter_and_circled_lists_are_body_not_title()
+    test_symbol_only_chunks_are_indexed()
     test_whitespace_only_chunks_dropped()
     test_merge_edge_branches()
     test_repo_documents_do_not_mix_sections()

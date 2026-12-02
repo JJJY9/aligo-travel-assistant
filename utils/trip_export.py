@@ -33,7 +33,7 @@ _FORMULA_PREFIXES = _FORMULA_CHARS + ("\t", "\r", "\n")
 # 一致，否则备份恢复保真的这类日期在 ICS 里不生成事件、HTML 排到最底），
 # \d 兼容非 ASCII 数字（int() 会把它们解析成等价数值，输出统一为 ASCII）
 _IDENTITY_DATE_RE = re.compile(
-    r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?"
+    r"(\d{4})[-/.年－／．](\d{1,2})[-/.月－／．](\d{1,2})[日号]?"
 )
 
 # X-ALIGO-TRIP-END 携带的原始返程日期上限（导入端同值）：附加属性是回导

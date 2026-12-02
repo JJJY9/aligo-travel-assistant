@@ -23200,6 +23200,73 @@ def test_session_search_matches_visible_text_and_fullwidth():
     print("✓ 会话搜索匹配可见文本并兼容全角 / 半角")
 
 
+def test_session_search_matches_compat_and_invisible_chars():
+    """①/㎏/㈱、NFD 组合重音与正文中的零宽格式符都能命中。"""
+    from webapp import server as server_module
+
+    assert server_module._match_snippet("费用①项 合计", "1")
+    assert server_module._match_snippet("重量㎏", "kg")
+    assert server_module._match_snippet("㈱东京", "株")
+    assert server_module._match_snippet("Cafe" + chr(0x301), "Café")
+    assert server_module._match_snippet(
+        "我下周去北" + chr(0x200B) + "京出差", "北京"
+    )
+    assert server_module._title_matches_query(
+        "北" + chr(0x200B) + "京出差", "北京"
+    )
+    print("✓ 搜索覆盖兼容字符 / NFD / 零宽格式符")
+
+
+def test_ci_find_uses_casefold_expansions():
+    """ß→ss / 连字等多字符折叠也能命中，片段按原文下标定位。"""
+    from webapp import server as server_module
+
+    assert server_module._ci_find("Straße am Rhein", "strasse") == 0
+    assert server_module._ci_find("Weiß", "weiss") == 0
+    assert server_module._ci_find("STRASSE", "straße") == 0
+    snippet = server_module._match_snippet("Weiß " * 10 + "needle", "needle")
+    assert "needle" in snippet and "Weiß" in snippet
+    print("✓ ci_find 覆盖 casefold 展开字符")
+
+
+def test_estimated_export_bytes_covers_separators_and_wrapper():
+    """知识导出体积估算计入列表分隔符与外层 payload，与真实字节一致。"""
+    import json
+
+    from webapp import server as server_module
+
+    documents = [
+        {"content": "杭州" * 10},
+        {"content": "上海" * 10},
+        {"title": "第三条"},
+    ]
+    exported_at = "2026-01-01T00:00:00+00:00"
+    estimate = server_module._estimated_export_bytes(documents, indent=2)
+    wrapper = (
+        len(
+            json.dumps(
+                {"version": 1, "exported_at": exported_at, "documents": []},
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8")
+        )
+        + 4
+    )
+    actual = len(
+        json.dumps(
+            {"version": 1, "exported_at": exported_at, "documents": documents},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+    )
+    assert estimate + wrapper == actual, (estimate, wrapper, actual)
+    compact = server_module._estimated_export_bytes(documents)
+    assert compact == len(
+        json.dumps(documents, ensure_ascii=False).encode("utf-8")
+    )
+    print("✓ 导出体积估算覆盖分隔符与外层 payload")
+
+
 def test_session_effective_title_consistent_across_entries():
     """无用户消息的会话在列表与合集导出统一回退「新对话」。"""
     from webapp import server as server_module

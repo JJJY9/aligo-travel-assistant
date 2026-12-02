@@ -342,6 +342,52 @@ def test_redacted_exc_text_masks_cause_chain():
     print("✓ redacted_exc_text 遮蔽异常链中的凭据")
 
 
+def test_redact_paths_covers_unicode_whitespace_in_paths():
+    """U+3000 / NBSP 等横向空白后的路径段同样整体遮蔽（不跨行）。"""
+    from utils.log_redact import redact_local_paths, redact_paths
+
+    for separator in (chr(0x3000), chr(0xA0), chr(0x2009)):
+        assert (
+            redact_paths(
+                "fail C:/Users/John" + separator + "Doe/secret.txt retry"
+            )
+            == "fail <路径> retry"
+        )
+        assert (
+            redact_paths(
+                "fail C:\\Users\\John" + separator + "Doe\\secret.txt retry"
+            )
+            == "fail <路径> retry"
+        )
+    # Unix 路径此前连 ASCII 空格都会漏掉后半段
+    assert (
+        redact_paths("load /home/John Doe/secret.txt failed")
+        == "load <路径> failed"
+    )
+    assert (
+        redact_paths("load /home/John" + chr(0x3000) + "Doe/secret.txt failed")
+        == "load <路径> failed"
+    )
+    # 引号包裹的路径仍整体遮蔽
+    assert (
+        redact_paths(
+            "load 'C:/Users/John" + chr(0x3000) + "Doe/secret.txt' failed"
+        )
+        == "load '<路径>' failed"
+    )
+    # 自然语言与 URL 不被吞；换行不当作路径内空白
+    cleaned = redact_paths(
+        "open C:/Users/alice"
+        + chr(0x3000)
+        + "与 https://huggingface.co/x (Connection refused)"
+    )
+    assert "与" in cleaned and "Connection refused" in cleaned, cleaned
+    assert "huggingface" not in cleaned, cleaned
+    assert redact_paths("C:/a\nb/c") == "<路径>\nb/c"
+    assert "<路径>" in redact_local_paths("C:/x" + chr(0x3000) + "y/z.txt")
+    print("✓ 路径脱敏覆盖 Unicode 横向空白")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -360,6 +406,7 @@ if __name__ == "__main__":
     test_redact_paths_covers_macos_and_nix_roots()
     test_redact_local_paths_keeps_urls_intact()
     test_redact_local_paths_covers_paths_with_spaces()
+    test_redact_paths_covers_unicode_whitespace_in_paths()
     test_redaction_keeps_url_after_spacey_cjk_path()
     # caplog 用例用共享替身真实执行：日志脱敏断言不能跳过（假绿）
     import _caplog_shim

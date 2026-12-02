@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from utils.console import strip_terminal_controls
+from utils.console import normalize_line_separators, strip_terminal_controls
 from utils.session_title import DEFAULT_SESSION_TITLE, session_title_from_content
 from utils.stored_message import render_stored_message
 from utils.timestamps import (
@@ -102,7 +102,9 @@ def _escape_inline_markdown(text: str) -> str:
 
 def sanitize_title(title: str) -> str:
     """导出用标题清洗：换行会伪造导出结构，Markdown / HTML 元字符转义。"""
-    text = " ".join(strip_terminal_controls(str(title or "")).split())
+    text = " ".join(
+        strip_terminal_controls(normalize_line_separators(title or "")).split()
+    )
     return _escape_inline_markdown(text)
 
 
@@ -199,7 +201,9 @@ def sanitize_body(text: str) -> str:
       物化会为每行生成独立字符串，导入端允许的 50MB 级备份可放大出
       ~1.2GB 峰值；整串转义是常数倍内存，同样不会放过原始 HTML。
     """
-    text = strip_terminal_controls(str(text)).strip()
+    text = strip_terminal_controls(
+        normalize_line_separators(str(text))
+    ).strip()
     if text.count("\n") > _MAX_BODY_LINES:
         # 行数超限：整串转义后一次加引用前缀（空行 "> " 与 ">" 等价）
         escaped = _escape_inline_markdown(text)

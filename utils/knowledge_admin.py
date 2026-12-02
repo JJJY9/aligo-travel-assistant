@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from utils.errors import AccountCapacityError, PartialImportError
+from utils.invisible_text import strip_invisible_format
 from utils.knowledge_paths import COLLECTION_NAME, knowledge_db_path
 from utils.milvus_client import get_milvus_client
 from utils.text_chunker import split_text
@@ -471,22 +472,22 @@ def _search_fold(text: object) -> str:
     return " ".join(str(text or "").split()).lower()
 
 
-# 全角字母 / 数字 / 表意空格：仅这些兼容字符需要 NFKC 兜底匹配，与会话
-# 搜索（utils/text_search）同一触发集合；全角标点不在此列，避免扩大匹配面
-_FULLWIDTH_ALNUM = re.compile("[０-９Ａ-Ｚａ-ｚ　]")
-
-
 def _search_hit(needle: str, text: object) -> bool:
-    """关键词命中判定（与折叠口径一致，含全角 / 半角 NFKC 兜底）。
+    """关键词命中判定（与折叠口径一致，含兼容字符 / 不可见格式符兜底）。
 
-    查询与正文都不做 NFKC 时，全角数字 / 字母输入（「２０２６」「ＡＢＣ」）
-    无法命中半角正文——会话与行程搜索都有该兜底，知识面板此前是唯一缺口。
+    查询与正文都不做 NFKC 时，兼容字符（「２０２６」「①」「㎏」）与 NFD
+    组合重音无法命中；零宽格式符夹在正文里也会让匹配断开。会话与行程
+    搜索都有同类兜底，这里保持一致。
     """
     folded = _search_fold(text)
     if needle in folded:
         return True
-    if not (
-        _FULLWIDTH_ALNUM.search(needle) or _FULLWIDTH_ALNUM.search(folded)
+    stripped_needle = strip_invisible_format(needle)
+    stripped_folded = strip_invisible_format(folded)
+    if stripped_needle and stripped_needle in stripped_folded:
+        return True
+    if unicodedata.is_normalized("NFKC", needle) and unicodedata.is_normalized(
+        "NFKC", folded
     ):
         return False
     normalized_needle = " ".join(

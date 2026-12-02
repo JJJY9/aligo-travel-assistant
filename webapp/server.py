@@ -4824,6 +4824,15 @@ def _estimated_export_bytes(
         if indent:
             # 外层 payload 缩进 2、列表项缩进 4：每行再多 4 个空格
             total += 4 * (serialized.count("\n") + 1)
+    if len(documents) > 1:
+        # 列表项之间的分隔符：indent=2 时为逗号 + 换行，compact 时为
+        # ", "（json.dumps 默认 item 分隔符）。漏掉会让恰好卡在 50MB
+        # 边界的导出被放行，下载后无法经面板回导。
+        total += 2 * (len(documents) - 1)
+    if indent is None and documents:
+        # compact 估算单独使用时补列表方括号；indent=2 的外层 payload
+        # （含 "documents": []）由知识导出侧的 wrapper 估算负责。
+        total += 2
     return total
 
 
@@ -7569,8 +7578,22 @@ def create_app(model: Any = None) -> FastAPI:
         # 也无法经 /api/knowledge/import 或备份恢复导回）直接 413。
         from utils.user_import import MAX_BACKUP_BYTES
 
+        exported_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         estimated_bytes = _estimated_export_bytes(documents, indent=2)
-        if estimated_bytes > MAX_BACKUP_BYTES:
+        # 外层 payload（version / exported_at / documents 键）不计入逐条
+        # 估算；空列表的 "[]" 变成带内容的 "[\n…\n  ]" 还要多 4 字节。
+        # 不补这一段会让恰好卡边界的导出被放行、下载后无法回导。
+        wrapper_bytes = (
+            len(
+                json.dumps(
+                    {"version": 1, "exported_at": exported_at, "documents": []},
+                    ensure_ascii=False,
+                    indent=2,
+                ).encode("utf-8")
+            )
+            + 4
+        )
+        if estimated_bytes + wrapper_bytes > MAX_BACKUP_BYTES:
             raise HTTPException(
                 status_code=413,
                 detail=(
@@ -7581,7 +7604,7 @@ def create_app(model: Any = None) -> FastAPI:
             )
         payload = {
             "version": 1,
-            "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "exported_at": exported_at,
             "documents": documents,
         }
         return Response(

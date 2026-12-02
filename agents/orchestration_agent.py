@@ -31,6 +31,7 @@ from agentscope.agent import AgentBase
 from agentscope.message import Msg
 
 from utils.agent_names import canonical_agent_name
+from utils.access_log import _safe_log_text
 from utils.skill_loader import skill_name_forms
 from utils.daemon_executor import DaemonThreadPoolExecutor
 from utils.entity_normalize import normalize_city
@@ -1376,7 +1377,9 @@ class OrchestrationAgent(AgentBase):
                 logger.error(
                     "Parallel agent execution failed: %s, error: %s",
                     agent_name,
-                    safe_error.replace("\n", " ").replace("\r", " ")[:300],
+                    _safe_log_text(
+                        safe_error.replace("\n", " ").replace("\r", " ")
+                    )[:300],
                 )
                 result = {
                     "status": "error",
@@ -1967,13 +1970,17 @@ class OrchestrationAgent(AgentBase):
                 logger.error(
                     "Agent execution failed (llm): %s, error: %s",
                     agent_name,
-                    safe_error.replace("\n", " ").replace("\r", " ")[:300],
+                    _safe_log_text(
+                        safe_error.replace("\n", " ").replace("\r", " ")
+                    )[:300],
                 )
                 raise
             logger.error(
                 "Agent execution failed: %s, error: %s",
                 agent_name,
-                safe_error.replace("\n", " ").replace("\r", " ")[:300],
+                _safe_log_text(
+                    safe_error.replace("\n", " ").replace("\r", " ")
+                )[:300],
             )
             return {
                 "status": "error",

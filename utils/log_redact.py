@@ -70,21 +70,30 @@ _BARE_API_KEY = re.compile(r"(?i)\b(?:sk|pk|rk|ak)-[A-Za-z0-9_\-]{12,}")
 # 本机绝对路径与上游 URL：技能错误文本会经编排层渲染给用户（Web / CLI），
 # 嵌入模型缓存目录、Milvus 库文件路径、下载地址都不应出现在回答里
 _URL_BODY = re.compile(r"https?://[^\s'\"<>）)]+")
-# 路径片段里允许空格：每段空格后的词必须由分隔符收尾（``Program Files\``、
+# 路径段之间的「横向空白」：ASCII 空格、Tab、NBSP、全角空格等，但不跨行
+# （CR / LF / VT / FF / NEL / U+2028 / U+2029 会让匹配横穿到下一行日志）。
+# 只用字面空格会让含 U+3000 / U+00A0 的路径只遮到第一个空白前，尾部目录
+# 与文件名原样回流到错误文本与 /api/doctor 响应。
+_PATH_SEP = r"[^\S\r\n\x0b\x0c\x85\u2028\u2029]"
+# 路径片段里允许空白：每段空白后的词必须由分隔符收尾（``Program Files\``、
 # ``John Doe\``、``Files (x86)\``），否则匹配会横穿自然语言句子、把
 # ``Connection refused`` 这类重试关键词一起吞掉。片段字符排除冒号：
-# 否则「路径 与 https://…」会把 URL 的 scheme 当成下一段路径一起吃掉
-_WINDOWS_PATH = re.compile(
-    r"(?<![\w])(?:[A-Za-z]:[\\/]|\\\\)"
-    r"[^\s'\"<>）)]*"
-    r"(?: (?:"
+# 否则「路径 与 https://…」会把 URL 的 scheme 当成下一段路径一起吃掉。
+# Unix 路径复用同一尾段：未加引号的 ``/home/John Doe/x`` 也必须整体遮蔽。
+_PATH_SPACED_TAIL = (
+    r"(?:" + _PATH_SEP + r"(?:"
     r"[^\s\\/:'\"<>）)]+(?:"
     r"[\\/]"
     r"| \([^()\s'\"<>）]+\)[\\/]"
-    r"| [^\s\\/:'\"<>）)]+[\\/]"
+    r"| " + _PATH_SEP + r"[^\s\\/:'\"<>）)]+[\\/]"
     r")"
     r"[^\s'\"<>）)]*"
     r"))*"
+)
+_WINDOWS_PATH = re.compile(
+    r"(?<![\w])(?:[A-Za-z]:[\\/]|\\\\)"
+    r"[^\s'\"<>）)]*"
+    + _PATH_SPACED_TAIL
 )
 # 引号内的路径整体遮蔽：引号给了明确边界，可以跨空格一直吃到收尾引号
 # （``'C:\Users\John Doe\My File.txt'``）
@@ -103,6 +112,7 @@ _QUOTED_UNIX_PATH = re.compile(
 )
 _UNIX_PATH = re.compile(
     r"(?<![\w:/])/(" + _UNIX_ROOTS + r")(?:/[^\s'\"<>）)]+)+"
+    + _PATH_SPACED_TAIL
 )
 
 

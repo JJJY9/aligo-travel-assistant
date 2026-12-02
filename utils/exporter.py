@@ -22,7 +22,7 @@ from utils.stored_message import render_stored_message
 from utils.timestamps import display_local_timestamp, to_aware
 from utils.trip_export import export_order_key
 
-_CELL_BREAK = re.compile(r"[\r\n]+")
+_CELL_BREAK = re.compile(r"(?:\r\n|[\r\n\u2028\u2029])+")
 
 
 def _md_cell(value: Any) -> str:

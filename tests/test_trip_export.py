@@ -737,6 +737,16 @@ def test_ics_reuses_full_calendar_uid_token():
     print("✓ 从 ICS 导入的完整 UID 原样复用")
 
 
+def test_identity_date_accepts_fullwidth_separators():
+    """全角日期分隔符在身份键里同样归一，行程不被静默排除。"""
+    from utils.trip_export import normalize_identity_date
+
+    for separator in ("－", "／", "．"):
+        raw = "2026" + separator + "03" + separator + "12"
+        assert normalize_identity_date(raw) == "2026-03-12", raw
+    print("✓ 身份日期接受全角分隔符")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -792,4 +802,5 @@ if __name__ == "__main__":
     test_identity_date_accepts_chinese_and_dot_dates()
     test_ics_reuses_full_calendar_uid_token()
     test_export_strips_unicode_line_separators_and_counts_events()
+    test_identity_date_accepts_fullwidth_separators()
     print("\n全部通过")

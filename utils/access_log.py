@@ -9,6 +9,8 @@ import logging
 import os
 import re
 
+from utils.invisible_text import DISPLAY_FORMAT_RE
+
 # 单条访问日志里用户可控字段的上限：uvicorn 允许约 64KB 的请求行（长查询
 # 串），未匹配路径的 404 不受限流——不截断时一个请求就能写入接近 64KB 的
 # 日志行（放大上千倍）。指标里的路径同样截到 200 字符、方法截到 16。
@@ -21,11 +23,10 @@ _warned_formats: set[str] = set()
 
 # 双向 / 零宽格式符：不渲染为字符，但会让 bidi-aware 的日志查看器重排或
 # 隐藏路径（%E2%80%AE 等 percent-encoded UTF-8 经 uvicorn 解码后进入路径）。
-# 故意不含 U+200C / U+200D（ZWJ 组合 emoji 必需），也不并入 _safe_log_text：
-# 后者同时服务一般消息与异常文本，全局剥离会破坏消息里的 emoji。
-_FORMAT_CONTROLS = re.compile(
-    "[؜­​‎‏‪-‮⁠⁦-⁩﻿]"
-)
+# 与终端显示层共用 utils.invisible_text 的字符类（保留 U+200C / U+200D）；
+# 不并入 _safe_log_text：后者同时服务一般消息与异常文本，全局剥离会破坏
+# 消息里的 emoji。
+_FORMAT_CONTROLS = DISPLAY_FORMAT_RE
 
 
 def _strip_format_controls(value: str) -> str:

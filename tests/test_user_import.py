@@ -1582,10 +1582,12 @@ def test_runner_rejects_oversized_backup(monkeypatch):
 
     path = _write_json(_export_payload())
     store = _real_store("u-big")
-    monkeypatch.setattr(user_import_module, "MAX_BACKUP_BYTES", 1)
+    # CLI 预检按原始字节读取上限拒绝（逻辑 50 MB 上限在解析后按导出形状
+    # 复核）；monkeypatch 原始预算验证解析前早退路径
+    monkeypatch.setattr(user_import_module, "MAX_BACKUP_RAW_BYTES", 1)
     code, out = _run_import(monkeypatch, "u-big", path, store, as_json=True)
     payload = json.loads(out)
-    assert code == 1 and "50 MB" in payload["error"]
+    assert code == 1 and "读取上限" in payload["error"]
     print("✓ 超大备份文件被拒绝")
 
 
@@ -7136,6 +7138,35 @@ def test_cli_utf16_backup_size_budget_is_encoding_aware(monkeypatch):
     finally:
         store._close() if hasattr(store, "_close") else None
     print("✓ CLI 备份体积预检按 UTF-16 / UTF-32 编码折算")
+
+
+def test_cli_utf8_escaped_backup_not_rejected_by_raw_budget(monkeypatch):
+    """ensure_ascii 转义的 UTF-8 备份按逻辑体积判定，不因原始字节误拒。"""
+    from utils import user_import as module
+
+    payload = {"preferences": {"home_location": "北" * 2000}}
+    folder = tempfile.mkdtemp(prefix="chailv_uimport_escaped_")
+    escaped_path = os.path.join(folder, "backup-escaped.json")
+    escaped_text = json.dumps(payload, ensure_ascii=True)
+    with io.open(escaped_path, "w", encoding="utf-8") as fh:
+        fh.write(escaped_text)
+    raw_size = os.path.getsize(escaped_path)
+    logical_size = len(
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    )
+    assert raw_size > logical_size + 1000, (raw_size, logical_size)
+    # 原始预算放行、逻辑上限仍按导出形状（+ 余量）判定：旧实现拿原始
+    # 字节对比逻辑上限，会把该备份误判为超过 50 MB
+    monkeypatch.setattr(module, "MAX_BACKUP_RAW_BYTES", raw_size + 1)
+    monkeypatch.setattr(module, "MAX_BACKUP_BYTES", logical_size + 1000)
+    store = _real_store("u-escaped")
+    try:
+        code, out = _run_import(monkeypatch, "u-escaped", escaped_path, store)
+        assert code == 0, out
+        assert "已恢复" in out, out
+    finally:
+        store._close() if hasattr(store, "_close") else None
+    print("✓ ensure_ascii 备份按逻辑体积判定，不被原始字节误拒")
 
 
 if __name__ == "__main__":

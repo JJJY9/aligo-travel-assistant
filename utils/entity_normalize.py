@@ -63,7 +63,7 @@ def _parse_iso(text: str) -> str | None:
     if len(text) > 10 and text[10].isdigit():
         return None
     match = re.fullmatch(
-        r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text[:10]
+        r"(\d{4})[-/－／．](\d{1,2})[-/－／．](\d{1,2})", text[:10]
     )
     if not match:
         return None
@@ -104,7 +104,7 @@ def normalize_date(
 
     # 年份省略的点号 / 斜杠月日（prompt 明确允许「2.27」「3/5」）：与
     # 「N月N日」同口径，已过去则顺延到明年
-    match = re.fullmatch(r"(\d{1,2})[./](\d{1,2})", text)
+    match = re.fullmatch(r"(\d{1,2})[./．／](\d{1,2})", text)
     if match:
         try:
             parsed = date(base.year, int(match.group(1)), int(match.group(2)))
@@ -235,7 +235,7 @@ def _explicit_year(value: object) -> int | None:
     """取出显式年份（``2026年…`` / ``2026-…`` / ``2026/…``），无则 None。"""
     if not isinstance(value, str):
         return None
-    match = re.match(r"^\s*(\d{4})\s*(?:年|[-/])", value)
+    match = re.match(r"^\s*(\d{4})\s*(?:年|[-/－／．])", value)
     if not match:
         return None
     return int(match.group(1))
