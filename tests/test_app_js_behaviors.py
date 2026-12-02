@@ -2000,6 +2000,126 @@ def test_user_switch_storage_failure_warns_and_keeps_old_account():
     print("✓ 切换用户存储失败时明确提示且不谎称持久化")
 
 
+def test_stored_invalid_session_user_id_keeps_valid_local_identity():
+    """sessionStorage 的非法每标签页身份不能连 localStorage 的合法身份一起删。"""
+    data = _run_harness("storedUserFallbackMixed")
+    mixed = data["sessionBadLocalGood"]
+    assert mixed["userId"] == "alice", mixed
+    assert mixed["rejected"] == "con", mixed
+    assert mixed["localLeft"] == "alice", mixed
+    assert mixed["sessionLeft"] is None, mixed
+    both = data["bothBad"]
+    assert both["userId"] == "web_user", both
+    assert both["rejected"] == "nul", both
+    assert both["localLeft"] is None and both["sessionLeft"] is None, both
+    local_only = data["localBadOnly"]
+    assert local_only == {
+        "userId": "web_user",
+        "rejected": "con",
+        "localLeft": None,
+        "sessionLeft": None,
+    }, local_only
+    print("✓ sessionStorage 非法临时身份不连删 local 合法长期身份")
+
+
+def test_user_switch_same_value_repairs_persisted_identity():
+    """内存身份与输入一致但持久化身份分叉：显式保存要对齐 localStorage。"""
+    data = _run_harness("userSwitchSameValuePersist")
+    cross = data["crossTab"]
+    assert cross["local"] == "alice" and cross["session"] == "alice", cross
+    # 身份未变：不得做切换路径的会话重置
+    assert cross["sessionId"] == "s1", cross
+    assert any("已保存用户 alice" in text for text in cross["toasts"]), cross
+    same = data["same"]
+    assert same["toasts"] == ["当前已是用户 alice，无需切换"], same
+    deep = data["deepLink"]
+    assert deep["userId"] == "bob" and deep["local"] == "bob", deep
+    fail = data["writeFail"]
+    assert fail["local"] == "alice", fail
+    assert any("未能保存" in text for text in fail["toasts"]), fail
+    print("✓ 同值显式保存修复被跨标签页 / 深链接改写的长期身份")
+
+
+def test_user_switch_partial_storage_failure_handled():
+    """只 sessionStorage 写失败时清掉旧值；两种失败并存时提示合并。"""
+    data = _run_harness("userSwitchPartialStorage")
+    session_only = data["sessionOnly"]
+    assert session_only["userId"] == "bob", session_only
+    assert session_only["local"] == "bob", session_only
+    assert session_only["session"] is None, "旧 session 身份必须清除以免遮蔽新 local"
+    assert session_only["toasts"][-1] == "已切换用户", session_only
+    both = data["localFailListFail"]
+    assert both["local"] == "alice" and both["session"] == "bob", both
+    assert "加载会话列表失败" in both["toasts"][-1], both
+    assert "未能保存" in both["toasts"][-1], both
+    assert data["reload"] == "bob", data
+    print("✓ 部分存储失败与会话列表失败并存时提示完整")
+
+
+def test_url_user_deep_link_invalid_reports_and_ignores():
+    """非法 ?user= 按 README 承诺提示后忽略；有效参数仍是标签页临时身份。"""
+    data = _run_harness("urlUserDeepLink")
+    invalid = data["invalid"]
+    assert invalid["userId"] == "u1", invalid
+    assert invalid["rejected"] is True, invalid
+    assert invalid["sessionLeft"] is None and invalid["localLeft"] == "u1", invalid
+    valid = data["valid"]
+    assert valid["userId"] == "alice" and valid["rejected"] is False, valid
+    assert valid["sessionLeft"] == "alice" and valid["localLeft"] == "u1", valid
+    assert any("链接中的用户 ID 无效" in text for text in data["toasts"]), data
+    print("✓ 非法 ?user= 深链接提示后忽略")
+
+
+def test_history_load_failure_offers_retry():
+    """会话列表加载失败的空态提供重试按钮，点击后按当前查询词重取。"""
+    data = _run_harness("historyRetry")
+    failed = data["failed"]
+    assert failed["sessions"] == 0, failed
+    assert "data-history-retry" in failed["html"], failed
+    assert "加载会话列表失败" in failed["html"], failed
+    assert data["requested"] == 2, data
+    assert data["after"]["sessions"] == ["s1"], data
+    print("✓ 会话列表失败空态可重试")
+
+
+def test_rename_unchanged_skips_write():
+    """重命名未修改直接回车不发 PUT，避免用陈旧标题覆盖其它标签页。"""
+    data = _run_harness("renameUnchanged")
+    unchanged = data["unchanged"]
+    assert unchanged["requests"] == 0, unchanged
+    assert unchanged["focused"] >= 1, unchanged
+    modified = data["modified"]
+    assert modified["body"] == {"user_id": "u1", "title": "新标题"}, modified
+    assert "会话已重命名" in modified["toasts"], modified
+    print("✓ 重命名未修改不发请求，真实修改仍保存")
+
+
+def test_chat_draft_and_stopped_turns_survive_reload():
+    """草稿与待对账停止回合按用户隔离持久化，刷新后恢复。"""
+    data = _run_harness("lifecyclePersistence")
+    draft = data["draftCase"]
+    assert draft["input"] == "去杭州的草稿", draft
+    # 副本保留到发送 / 清空：未输入就连续刷新时仍能恢复
+    assert draft["left"] is not None, draft
+    wrong = data["draftWrongUser"]
+    assert wrong["input"] == "", "其它用户的草稿不得恢复"
+    assert wrong["left"] is None, "其它用户的草稿副本必须删除"
+    pending = data["pendingCase"]["pending"]
+    assert pending == [
+        {
+            "sessionId": "s1",
+            "message": "未落库提问",
+            "turnId": "t1",
+            "reason": "已停止",
+        }
+    ], pending
+    assert "未发送的草稿" in data["persistOnPagehide"], data
+    forget = data["forgetClears"]
+    assert forget["afterRemember"] is True, forget
+    assert forget["afterForget"] is None, forget
+    print("✓ 草稿与待对账停止回合跨刷新保留")
+
+
 def test_delete_session_late_response_keeps_new_user_list():
     """A 的删除成功响应迟到且已切到 B：不能改 B 的列表 / 总数 / 游标。"""
     data = _run_harness("deleteSessionLateResponse")
@@ -2649,6 +2769,13 @@ if __name__ == "__main__":
     test_trip_dedupe_result_respects_request_user()
     test_panel_empty_state_export_label_and_conflict_total()
     test_user_switch_storage_failure_warns_and_keeps_old_account()
+    test_stored_invalid_session_user_id_keeps_valid_local_identity()
+    test_user_switch_same_value_repairs_persisted_identity()
+    test_user_switch_partial_storage_failure_handled()
+    test_url_user_deep_link_invalid_reports_and_ignores()
+    test_history_load_failure_offers_retry()
+    test_rename_unchanged_skips_write()
+    test_chat_draft_and_stopped_turns_survive_reload()
     test_delete_session_late_response_keeps_new_user_list()
     test_delete_session_unknown_outcome_reconciles()
     test_trip_filter_failure_does_not_claim_match_count()

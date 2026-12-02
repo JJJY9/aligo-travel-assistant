@@ -101,6 +101,103 @@ function safeStorageRemove(kind, key) {
   }
 }
 
+/* 页面生命周期持久化：聊天草稿与待对账的停止回合只存在 DOM / 内存时，
+   F5、关闭标签页、移动端后台被系统回收都会静默丢失（应用内切换有确认，
+   卸载路径没有）。用 sessionStorage 按用户隔离：每标签页独立、跨刷新
+   保留、不跨标签页 / 用户泄漏；恢复前校验 userId，防止共享机器串号。 */
+function persistChatDraft() {
+  const text = els && els.input ? els.input.value : "";
+  if (!text.trim()) {
+    safeStorageRemove("session", "aligo.chatDraft");
+    return;
+  }
+  safeStorageSet(
+    "session",
+    "aligo.chatDraft",
+    JSON.stringify({ userId: state.userId, text }),
+  );
+}
+
+function restoreChatDraft() {
+  const stored = safeStorageGet("session", "aligo.chatDraft");
+  if (!stored) return;
+  let payload = null;
+  try {
+    payload = JSON.parse(stored);
+  } catch {
+    payload = null;
+  }
+  // 坏值 / 其它用户的草稿：不恢复，删掉副本
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    payload.userId !== state.userId ||
+    typeof payload.text !== "string" ||
+    !payload.text.trim()
+  ) {
+    safeStorageRemove("session", "aligo.chatDraft");
+    return;
+  }
+  // 输入框已有内容（初始化期间用户已开始输入）：不覆盖，删掉副本
+  if (els.input && els.input.value) {
+    safeStorageRemove("session", "aligo.chatDraft");
+    return;
+  }
+  els.input.value = payload.text;
+  resizeInput();
+  // 副本保留到发送 / 清空：未输入就连续刷新时仍能恢复
+}
+
+function persistPendingStoppedTurns() {
+  if (!state.pendingStoppedTurns.length) {
+    safeStorageRemove("session", "aligo.stoppedTurns");
+    return;
+  }
+  safeStorageSet(
+    "session",
+    "aligo.stoppedTurns",
+    JSON.stringify({ userId: state.userId, items: state.pendingStoppedTurns }),
+  );
+}
+
+function restorePendingStoppedTurns() {
+  const stored = safeStorageGet("session", "aligo.stoppedTurns");
+  safeStorageRemove("session", "aligo.stoppedTurns");
+  if (!stored) return;
+  let payload = null;
+  try {
+    payload = JSON.parse(stored);
+  } catch {
+    payload = null;
+  }
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    payload.userId !== state.userId ||
+    !Array.isArray(payload.items)
+  ) {
+    return;
+  }
+  for (const item of payload.items) {
+    if (!item || typeof item !== "object") continue;
+    if (
+      typeof item.sessionId !== "string" ||
+      !item.sessionId ||
+      typeof item.turnId !== "string" ||
+      !item.turnId ||
+      typeof item.message !== "string"
+    ) {
+      continue;
+    }
+    rememberStoppedTurn(
+      item.sessionId,
+      item.message,
+      item.turnId,
+      typeof item.reason === "string" && item.reason ? item.reason : "已停止",
+    );
+  }
+}
+
 const state = {
   userId:
     safeStorageGet("session", "aligo.userId") ||
@@ -109,8 +206,11 @@ const state = {
   sessionId: safeStorageGet("session", "aligo.sessionId") || null,
   // 深链接里的会话 ID 被拒绝：init 时统一提示（此处 els 尚未定义）
   urlSessionRejected: false,
-  // 存储的用户 ID 被当前规则拒绝（规则收紧 / 历史非法值）：回退 web_user
-  // 但不静默，init 时提示用户修正（此处 els 尚未定义）
+  // 深链接里的用户 ID 被拒绝：README 承诺「非法值提示后忽略」，
+  // 同样等 init 里 toast 可用后再提示
+  urlUserRejected: false,
+  // 存储的用户 ID 被当前规则拒绝（规则收紧 / 历史非法值）：回退到仍合法的
+  // 存储身份（没有则 web_user）但不静默，init 时提示用户（此处 els 尚未定义）
   rejectedUserId: null,
   // 初始化请求完成前不允许发送：此时页面还没展示已保存会话的历史，
   // 发送会把消息写进一个界面从未展示过的旧会话
@@ -220,12 +320,30 @@ const RESERVED_DEVICE_NAMES = new Set([
 // 启动后校验：历史遗留的非法 / 设备保留名 ID 会让所有请求 422、界面不可用
 function sanitizeStoredUserId() {
   if (isValidId(state.userId)) return;
-  // 保留回退（避免整页 422），但记下被拒值，init 时提示用户修正，
-  // 否则会静默切进共享默认账号且原账号数据从面板消失
-  state.rejectedUserId = state.userId;
+  const rejected = state.userId;
+  const sessionUser = safeStorageGet("session", "aligo.userId");
+  const localUser = safeStorageGet("local", "aligo.userId");
+  // 只删除实际持有非法值的存储：state.userId 可能取自 sessionStorage 的
+  // 每标签页临时身份（?user= 深链接），而 localStorage 里仍是另一个合法的
+  // 长期身份——把它一起删掉会让本标签页与之后所有新标签页静默落到共享
+  // 默认账号 web_user
+  if (sessionUser !== null && !isValidId(sessionUser)) {
+    safeStorageRemove("session", "aligo.userId");
+  }
+  if (localUser !== null && !isValidId(localUser)) {
+    safeStorageRemove("local", "aligo.userId");
+  }
+  state.rejectedUserId = rejected;
+  // 优先回退到仍合法的长期身份；两个来源都不可用时才落共享默认账号
+  if (isValidId(localUser)) {
+    state.userId = localUser;
+    return;
+  }
+  if (isValidId(sessionUser)) {
+    state.userId = sessionUser;
+    return;
+  }
   state.userId = "web_user";
-  safeStorageRemove("session", "aligo.userId");
-  safeStorageRemove("local", "aligo.userId");
 }
 
 function utf8ByteLength(text) {
@@ -300,6 +418,9 @@ sanitizeStoredSessionId();
       state.userId = urlUser;
       // 分享链接只作为当前标签页的临时身份，不覆盖本地长期身份
       safeStorageSet("session", "aligo.userId", urlUser);
+    } else if (urlUser) {
+      // 与 ?session 同口径：非法值不静默吞掉（空参数不提示）
+      state.urlUserRejected = true;
     }
     const urlSession = params.get("session");
     if (urlSession && isValidSessionId(urlSession)) {
@@ -3923,7 +4044,7 @@ async function loadSessions(query = state.searchQuery, options = {}) {
       state.sessionsLoadedQuery = null;
       state.sessionsLoadedArchived = null;
       els.history.innerHTML =
-        '<div class="history-empty">加载会话列表失败，请稍后重试</div>';
+        '<div class="history-empty">加载会话列表失败，请稍后重试 <button type="button" class="ghost" data-history-retry>重试</button></div>';
       return false;
     }
     renderHistory();
@@ -4423,6 +4544,13 @@ function startRenameSession(item, session, initialValue) {
       input.focus();
       return;
     }
+    // 未修改直接回车 / 误点确认：不发 PUT。列表可能来自旧快照（另一标签页
+    // 已重命名），按陈旧标题原样回写会静默覆盖对方的修改；基线用打开编辑
+    // 时的 session.title，而不是 initialValue（恢复草稿时后者是用户输入）
+    if (value === (session.title || "")) {
+      cancel();
+      return;
+    }
     settled = true;
     try {
       const saved = await getJSON(
@@ -4747,6 +4875,9 @@ async function sendMessage(text, options = {}) {
   if (draft.trim() === message) {
     els.input.value = "";
     resizeInput();
+    // 已发送的文本不再算草稿：清掉持久化副本，刷新后不能把已发出的提问
+    // 重新填回输入框诱导重发
+    persistChatDraft();
   }
 
   const assistant = createAssistantMessage(message);
@@ -4995,6 +5126,8 @@ function restoreDraftText(text) {
 ${draftNow}`;
   }
   resizeInput();
+  // 回填后立刻刷新可能再被回收：持久化，避免「对账刚回填就丢」
+  persistChatDraft();
 }
 
 /* 没有会话 ID 的停止 / 中断：客户端未收到首帧（含会话 ID），但服务端可能
@@ -5023,12 +5156,15 @@ function rememberStoppedTurn(sessionId, message, turnId, reason) {
     return;
   }
   state.pendingStoppedTurns.push({ sessionId, message, turnId, reason });
+  // 刷新 / 关标签页后仍要能对账：正文只在这份登记里，必须随登记持久化
+  persistPendingStoppedTurns();
 }
 
 function forgetStoppedTurn(sessionId, turnId) {
   state.pendingStoppedTurns = state.pendingStoppedTurns.filter(
     (item) => !(item.sessionId === sessionId && item.turnId === turnId),
   );
+  persistPendingStoppedTurns();
 }
 
 /* 新回合结束后补跑被跳过的停止对账：已落库则静默重载一致的历史，未落库
@@ -9237,6 +9373,15 @@ async function saveUser() {
     return;
   }
   const value = raw;
+  // 长度超限先于字符集提示：maxlength 已按 UTF-16 码元放大到 128，粘贴
+  // 大量增补平面字符时会先撞上 64 码点 / 210 字节上限，继续报「只能包含
+  // 中文、字母…」会误导用户以为字符不合法
+  if (Array.from(value).length > 64 || utf8ByteLength(value) > 210) {
+    const tooLong = "用户 ID 过长（最多 64 个字符且不超过 210 字节）";
+    markFieldError(els.userIdInput, tooLong);
+    toast(tooLong);
+    return;
+  }
   if (RESERVED_DEVICE_NAMES.has(value.toLowerCase())) {
     // 设备保留名（con / nul / com1…）满足字符规则但不被服务端接受：
     // 固定文案会让用户反复改大小写仍无法成功
@@ -9261,11 +9406,14 @@ async function saveUser() {
       kbFormDirty() ||
       tripFormDirty() ||
       prefFormDirty() ||
-      els.input.value.trim()
+      els.input.value.trim() ||
+      // 待对账的停止回合正文只在这份内存登记里：切号清空后若服务端
+      // 最终未落库，提问原文无法恢复，必须一并纳入「未保存内容」确认
+      state.pendingStoppedTurns.length
     ) {
       if (
         !window.confirm(
-          "当前有未保存的内容（含聊天草稿），切换用户将丢弃。继续？",
+          "当前有未保存的内容（含聊天草稿与尚未确认保存的停止提问），切换用户将丢弃。继续？",
         )
       ) {
         return;
@@ -9287,15 +9435,25 @@ async function saveUser() {
     state.searchQuery = "";
     clearTimeout(searchTimer);
     // 两个存储都必须实际写入（session 供当前标签页刷新，local 供重载 /
-    // 新标签页）；safeStorageSet 自身捕获异常并返回是否成功
+    // 新标签页）；初始化优先读 sessionStorage，旧值残留会掩盖刚写入的新
+    // local——session 写失败就删掉旧值，让重载回退到 local
     const savedLocal = safeStorageSet("local", "aligo.userId", value);
-    safeStorageSet("session", "aligo.userId", value);
-    userIdPersisted = savedLocal;
+    const savedSession = safeStorageSet("session", "aligo.userId", value);
+    if (!savedSession) {
+      safeStorageRemove("session", "aligo.userId");
+    }
+    const sessionUsable =
+      savedSession || safeStorageGet("session", "aligo.userId") === null;
+    userIdPersisted = savedLocal && sessionUsable;
     state.sessionId = null;
     state.partialHistory = false;
     state.renderedStart = null;
     state.retiredThreadVisible = false;
     state.pendingStoppedTurns = [];
+    // 持久化副本属于上一个账号：不清会把旧账号的待对账提问 / 草稿
+    // 在下次刷新时恢复进新账号
+    safeStorageRemove("session", "aligo.stoppedTurns");
+    safeStorageRemove("session", "aligo.chatDraft");
     safeStorageRemove("session", "aligo.sessionId");
     syncSessionControls();
     setConversationTitle("新对话");
@@ -9360,12 +9518,32 @@ async function saveUser() {
       els.saveUser.textContent = "保存并切换";
     }
     if (sessionsLoaded === false) {
-      // 切号本身已生效（userId 已写存储），但列表加载失败：不能谎称全部成功
-      toast(`已切换到 ${value}，但加载会话列表失败`);
+      // 切号本身已生效（userId 已写存储），但列表加载失败：不能谎称全部成功；
+      // 存储也没写成功时必须一并说明重载会回退，否则用户误以为身份已持久化
+      toast(
+        userIdPersisted
+          ? `已切换到 ${value}，但加载会话列表失败`
+          : `已切换到 ${value}，但加载会话列表失败；且浏览器未能保存用户 ID（仅当前标签页有效），重新打开页面会恢复原账号`,
+      );
       return;
     }
   } else {
-    toast(`当前已是用户 ${value}，无需切换`);
+    // 内存身份未变，但持久化身份可能已被其它标签页改写、来自 ?user= 深链接
+    // （只写 sessionStorage）或上次写入失败：显式点「保存并切换」要对齐
+    // localStorage，否则新标签页 / 重载会静默回到旧账号。身份未变，不做
+    // 切换路径的表单 / 会话重置
+    if (safeStorageGet("local", "aligo.userId") === value) {
+      toast(`当前已是用户 ${value}，无需切换`);
+      return;
+    }
+    const savedLocal = safeStorageSet("local", "aligo.userId", value);
+    const savedSession = safeStorageSet("session", "aligo.userId", value);
+    if (!savedSession) safeStorageRemove("session", "aligo.userId");
+    toast(
+      savedLocal
+        ? `已保存用户 ${value}`
+        : `已保存用户 ${value}（仅当前标签页有效）：浏览器未能保存用户 ID，重新打开页面会恢复原账号`,
+    );
     return;
   }
   toast(
@@ -9389,14 +9567,23 @@ function bindEvents() {
   // （启动后熔断或后端重启时不能一直显示「在线」）
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") refreshHealth();
+    // 移动端后台回收不保证触发 pagehide：隐藏时先落一次草稿
+    else persistChatDraft();
   });
   window.addEventListener("online", () => refreshHealth());
+  window.addEventListener("pagehide", persistChatDraft);
 
   // 会话列表统一委托：行打开 + 置顶/重命名/归档/删除都按 data-action 分派。
   // 每行不再单独注册监听器（大列表整表重建时注册数千个是纯开销）。
   els.history.addEventListener("click", (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== "function") return;
+    // 列表加载失败的空态重试（与概览 data-status-retry 同款委托）：
+    // 静态失败文案没有重试入口时，用户只能靠搜索 / 发消息间接恢复
+    if (target.closest("[data-history-retry]")) {
+      loadSessions(state.searchQuery, { reset: true });
+      return;
+    }
     const item = target.closest(".history-item");
     if (!item) return;
     const session = state.sessions.find(
@@ -9433,7 +9620,10 @@ function bindEvents() {
     sendMessage(els.input.value);
   });
 
-  els.input.addEventListener("input", resizeInput);
+  els.input.addEventListener("input", () => {
+    resizeInput();
+    persistChatDraft();
+  });
   els.input.addEventListener("keydown", (event) => {
     // Safari/WebKit 确认输入法候选词的回车：compositionend 先于 keydown
     // 派发，此时 isComposing 已为 false，只能靠 keyCode 229（VK_PROCESS）
@@ -10042,19 +10232,32 @@ function bindEvents() {
 async function init() {
   welcomeTemplate = els.messages.querySelector("[data-welcome]").cloneNode(true);
   els.userIdInput.value = state.userId;
+  // 卸载前没发出去的草稿 / 未完成对账的停止回合：按用户校验后恢复
+  restoreChatDraft();
+  restorePendingStoppedTurns();
   bindEvents();
   if (state.urlSessionRejected) {
     // 深链接里的会话 ID 非法（设备名会话可用；export 等保留字拒绝）
     state.urlSessionRejected = false;
     toast("链接中的会话 ID 无效，已忽略");
   }
+  if (state.urlUserRejected) {
+    // 与 ?session 同口径，兑现 README「非法值提示后忽略」的承诺
+    state.urlUserRejected = false;
+    toast("链接中的用户 ID 无效，已忽略");
+  }
   if (state.rejectedUserId) {
-    // 存储的用户 ID 被规则拒绝：已回退 web_user，提示用户修正或切回原账号
+    // 存储的用户 ID 被规则拒绝：可能已回退到另一个合法账号（localStorage
+    // 长期身份），也可能落回共享默认账号——文案必须与实际回退目标一致
     const rejected = String(state.rejectedUserId);
     state.rejectedUserId = null;
     const chars = Array.from(rejected);
     const shown = chars.length > 24 ? `${chars.slice(0, 24).join("")}…` : rejected;
-    toast(`原用户 ID「${shown}」不符合当前规则，已临时切换到 web_user；请在「记忆与数据」中修正`);
+    toast(
+      state.userId === "web_user"
+        ? `原用户 ID「${shown}」不符合当前规则，已临时切换到 web_user；请在「记忆与数据」中修正`
+        : `原用户 ID「${shown}」不符合当前规则，已回退到已保存的账号「${state.userId}」`,
+    );
   }
   updateThemeButton();
   restoreSidebar();
@@ -10114,6 +10317,9 @@ async function init() {
   }
   syncSessionControls();
   state.ready = true;
+  // 刷新前未完成对账的停止回合：现在会话恢复完成，按原机制补跑（已落库
+  // 静默重载，确认未落库才把提问放回输入框，结果未知只提示不重发）
+  flushPendingStoppedTurns().catch(() => {});
   // 初始化期间用户可能已打开记忆面板 / 在侧栏搜索框输入：此时抢焦点会把
   // 输入内容送进被弹层遮住的聊天框，回车直接变成发送
   const active = document.activeElement;

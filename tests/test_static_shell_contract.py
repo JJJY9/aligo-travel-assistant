@@ -265,6 +265,14 @@ def test_textarea_maxlength_uses_utf16_double_bound():
     print("✓ textarea maxlength 按 UTF-16 码元放大 2 倍")
 
 
+def test_user_id_input_maxlength_uses_utf16_double_bound():
+    """用户 ID 上限 64 码点：input maxlength 同样按 UTF-16 码元放大 2 倍。"""
+    html = _read("index.html")
+    tag = re.search(r'<input[^>]*id="userId"[^>]*>', html).group(0)
+    assert 'maxlength="128"' in tag, tag
+    print("✓ 用户 ID maxlength 按 UTF-16 码元放大 2 倍")
+
+
 def test_rename_input_has_accessible_name():
     source = _read("app.js")
     assert "重命名会话：${session.title || \"新对话\"}（回车保存，Esc 取消）" in source
