@@ -346,6 +346,32 @@ def test_merge_preference_value_empty_list():
     print("✓ 空列表 append 不产生嵌套列表")
 
 
+def test_merge_preference_value_unicode_equivalent_dedup():
+    """全角 / 兼容字符 / 尾随空白 / 零宽 / 大小写等价视为同一条偏好。
+
+    落库保留首次出现的原文（不改写已有值）；非字符串仍精确比较。
+    """
+    from utils.preference_values import merge_preference_value
+
+    # 首尾空白：保留已有原文
+    assert merge_preference_value(["汉庭"], "汉庭 ") == ["汉庭"]
+    assert merge_preference_value(["汉庭 "], "汉庭") == ["汉庭 "]
+    # 全角拉丁 / 大小写 / 兼容字符（NFKC）
+    assert merge_preference_value(["Hilton"], "Ｈｉｌｔｏｎ") == ["Hilton"]
+    assert merge_preference_value(["Hilton"], "hilton") == ["Hilton"]
+    assert merge_preference_value(["①"], "1") == ["①"]
+    # 零宽空格（保留 ZWNJ / ZWJ 的口径见 utils.invisible_text）
+    assert merge_preference_value(["汉庭"], "汉​庭") == ["汉庭"]
+    # 列表批量追加
+    assert merge_preference_value(["东航"], ["国航", "东航 "]) == ["东航", "国航"]
+    # 不等价不合并；非字符串精确比较
+    assert merge_preference_value(["汉庭"], "如家") == ["汉庭", "如家"]
+    assert len(merge_preference_value([{"a": "Hilton"}], {"a": "hilton"})) == 2
+    # 比较归一但不改写原值
+    assert merge_preference_value(None, " 汉庭 ") == [" 汉庭 "]
+    print("✓ 偏好去重按 Unicode 等价口径（不改写原文）")
+
+
 def test_preference_blank_items_filtered():
     """模型输出的 null / 空白项不能绕过门禁落库，也不能混进合并结果。"""
     from utils.preference_values import has_preference_value, merge_preference_value
@@ -535,6 +561,7 @@ if __name__ == "__main__":
     test_robust_json_parse_fenced_inputs()
     test_extract_response_text_object_attribute()
     test_merge_preference_value_empty_list()
+    test_merge_preference_value_unicode_equivalent_dedup()
     test_preference_blank_items_filtered()
     test_preference_value_depth_guard()
     test_preference_value_numeric_domain()

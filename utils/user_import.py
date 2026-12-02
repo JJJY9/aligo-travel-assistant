@@ -763,6 +763,10 @@ def merged_backup_limit_problem(
     # CLI 导出的秒级时间戳更窄；session_id 是 CLI 导出恒写的空串，
     # Web 导出没有——三者取跨通道上界，高估是 fail-closed 的安全方向）
     payload = dict(existing)
+    # 真实 user-export / Web /api/export 的外层 wrapper 恒写 "version": 1；
+    # 重建形状漏掉它会少算 16 字节，让恰好卡 50 MiB 边界的导入 fail-open
+    # （恢复放行、随后真实导出永久 413）。
+    payload.setdefault("version", 1)
     payload.setdefault("user_id", target_user_id or _USER_ID_PLACEHOLDER)
     payload.setdefault("exported_at", "1970-01-01T00:00:00.000000")
     payload.setdefault("session_id", "")
@@ -1387,6 +1391,9 @@ def _export_shape_baseline(
     合并后的 payload 仍保留合成键（跨通道上界，那里高估是安全方向）。
     """
     payload = dict(existing)
+    # 与真实导出 wrapper 同形状：该键恒出现在 CLI / Web 备份里，
+    # 基线漏计会让临近上限的账号被误判（见上方 session_id 的同因说明）
+    payload.setdefault("version", 1)
     payload["user_id"] = user_id or _USER_ID_PLACEHOLDER
     payload.setdefault("exported_at", "1970-01-01T00:00:00.000000")
     if include_session_id:
@@ -1726,6 +1733,8 @@ def sections_limit_problem(
         trim_json_timestamps=not conservative,
     )
     payload: dict[str, Any] = {
+        # 真实导出 wrapper 恒含该键：漏计会让边界上的备份被放行后无法导出
+        "version": 1,
         # 传入真实账号 ID 时按真实宽度估算；ID 未知才用最坏占位
         # （占位 256 字节，会把逼近 50MB 的合法账号重导自身备份误拒）
         "user_id": user_id or _USER_ID_PLACEHOLDER,

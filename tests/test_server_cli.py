@@ -157,8 +157,10 @@ def test_app_text_log_format_includes_thread_name(monkeypatch):
     monkeypatch.setattr(logging, "basicConfig", fake_basic_config)
     monkeypatch.setattr(server, "access_log_format", lambda **kwargs: "text")
     server._configure_app_logging()
-    assert "[%(threadName)s]" in captured.get("format", ""), captured
-    print("✓ 文本日志格式包含 threadName")
+    text_format = captured.get("format", "")
+    assert "[%(threadName)s]" in text_format, captured
+    assert "[%(request_id)s]" in text_format, captured
+    print("✓ 文本日志格式包含 threadName 与请求 ID")
 
 
 def test_help_output_survives_non_utf8_code_page():

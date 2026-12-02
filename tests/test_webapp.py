@@ -3960,6 +3960,40 @@ def test_unhandled_exception_log_is_redacted(caplog):
     print("✓ 500 兜底日志脱敏上游密钥")
 
 
+def test_request_id_context_visible_to_app_and_reset():
+    """中间件把 X-Request-ID 注入日志上下文：请求内可读，结束后复位。"""
+    from utils.access_log import current_request_id
+    from webapp.server import RequestContextMiddleware
+
+    seen = {}
+
+    async def probe_app(scope, receive, send):
+        seen["during"] = current_request_id()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def send(message):
+        pass
+
+    async def receive():
+        return {"type": "http.request"}
+
+    async def run(scope):
+        await RequestContextMiddleware(probe_app)(scope, receive, send)
+        seen["after"] = current_request_id()
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/health",
+        "headers": [(b"host", b"127.0.0.1"), (b"x-request-id", b"rid-ctx")],
+    }
+    asyncio.run(run(scope))
+    assert seen["during"] == "rid-ctx", seen
+    assert seen["after"] == "", seen
+    print("✓ 请求 ID 日志上下文在请求内可见、结束后复位")
+
+
 def test_chat_stream_error_log_is_redacted(monkeypatch, caplog):
     """流式兜底日志不能把网关回显的 API Key 写进应用日志。"""
     import logging
@@ -17872,7 +17906,7 @@ def test_usage_cache_fingerprint_includes_tz_epoch(monkeypatch):
     print("✓ 用量缓存指纹包含进程时区世代")
 
 
-
+def test_usage_cache_fingerprint_rolls_over_midnight(monkeypatch):
     """跨过午夜后指纹必须变化：近 7 天窗口要向前滚动。"""
     from webapp import server as server_module
 
@@ -23800,6 +23834,9 @@ def test_estimated_export_bytes_covers_separators_and_wrapper():
     assert compact == len(
         json.dumps(documents, ensure_ascii=False).encode("utf-8")
     )
+    # compact 估算对空列表同样补 "[]" 的 2 字节（indent=2 侧由 wrapper
+    # 负责，且空集合导出在调用方已提前 503）
+    assert server_module._estimated_export_bytes([]) == 2
     print("✓ 导出体积估算覆盖分隔符与外层 payload")
 
 

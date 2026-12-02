@@ -4,6 +4,7 @@
 默认输出与原格式一致的单行文本；设置环境变量 ``LOG_FORMAT=json`` 后输出
 JSON lines（`event=http_request`），便于日志采集、检索与告警。
 """
+import contextvars
 import json
 import logging
 import os
@@ -19,6 +20,39 @@ MAX_METHOD_TEXT = 16
 
 # 无法识别的取值只告警一次（access_log_format 每请求调用）
 _warned_formats: set[str] = set()
+
+# 当前请求的 X-Request-ID（无请求上下文时为空串）。中间件在请求入口
+# 设置、finally 复位；普通应用日志经 RequestIdLogFilter 注入记录，
+# 文本 / JSON 格式统一以「-」占位。asyncio.to_thread 会复制上下文，
+# 线程池里的后台工作因此继承所属请求的 ID。
+_REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "aligo_request_id", default=""
+)
+
+
+def set_request_id(value: str) -> contextvars.Token[str]:
+    return _REQUEST_ID.set(str(value or ""))
+
+
+def reset_request_id(token: contextvars.Token[str]) -> None:
+    try:
+        _REQUEST_ID.reset(token)
+    except ValueError:
+        # 跨上下文复位（理论上只会在错误地跨任务共享 token 时发生）：
+        # 退回直接置空，避免日志链路把异常抛给业务请求
+        _REQUEST_ID.set("")
+
+
+def current_request_id() -> str:
+    return _REQUEST_ID.get()
+
+
+class RequestIdLogFilter(logging.Filter):
+    """把当前请求 ID 注入日志记录（缺失时占位 ``-``）。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = _REQUEST_ID.get() or "-"
+        return True
 
 
 # 双向 / 零宽格式符：不渲染为字符，但会让 bidi-aware 的日志查看器重排或
@@ -129,6 +163,10 @@ class JsonLogFormatter(logging.Formatter):
             # 后台任务（导入 / 天气 / 自检）线程都有可读名称：多线程混流时
             # 靠它区分日志来源（文本格式同样输出 threadName）
             "thread": record.threadName,
+            # 请求级关联：由 RequestIdLogFilter 注入；没有请求上下文时为
+            # "-"。访问日志消息自带 request_id 时会以同值覆盖（顶层字段
+            # 不重复）。
+            "request_id": getattr(record, "request_id", None) or "-",
         }
         message = record.getMessage()
         try:

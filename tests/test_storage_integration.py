@@ -945,6 +945,33 @@ def test_json_preference_cap_covers_append_and_helpers(monkeypatch):
     print("✓ JSON 偏好上限覆盖 append / 酒店品牌 / 航司的新建分支")
 
 
+def test_json_preference_append_deduplicates_unicode_equivalents():
+    """JSON 后端 append_preference / add_hotel_brand 按 Unicode 等价去重。
+
+    全角 / 大小写 / 尾随空白 / 零宽变体不应在列表里堆出重复条目（落库
+    保留首次出现的原文）。
+    """
+    import tempfile
+
+    from context.long_term_memory import LongTermMemory
+
+    store = LongTermMemory(f"json-pref-uni-{uuid.uuid4().hex[:8]}", tempfile.mkdtemp())
+    store.append_preference("hotel_brands", "汉庭")
+    store.append_preference("hotel_brands", "汉庭 ")
+    store.append_preference("hotel_brands", "汉​庭")
+    assert store.get_preference("hotel_brands") == ["汉庭"]
+
+    store.append_preference("airlines", "Hilton")
+    store.append_preference("airlines", "Ｈｉｌｔｏｎ")
+    store.append_preference("airlines", "hilton")
+    assert store.get_preference("airlines") == ["Hilton"]
+
+    store.add_hotel_brand("如家")
+    store.add_hotel_brand("如家 ")
+    assert store.get_preference("hotel_brands") == ["汉庭", "如家"]
+    print("✓ JSON 偏好追加按 Unicode 等价去重")
+
+
 def test_json_add_brand_rejects_oversized_merge():
     """add_hotel_brand / add_airline 合并后同样受单值上限约束（与
     save_preference / PG 后端同口径）：超限抛 ValueError 且不落盘。"""

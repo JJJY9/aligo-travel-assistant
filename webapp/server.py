@@ -83,9 +83,12 @@ from context.storage import (
 from utils.access_log import (
     MAX_LOG_TEXT,
     JsonLogFormatter,
+    RequestIdLogFilter,
     _safe_log_text,
     access_log_format,
     format_access_log,
+    reset_request_id,
+    set_request_id,
 )
 from utils.agent_names import canonical_agent_name
 from utils.daemon_executor import DaemonThreadPoolExecutor
@@ -895,6 +898,10 @@ class RequestContextMiddleware:
                 )
             await send(message)
 
+        # 请求级日志上下文：普通应用日志经 RequestIdLogFilter 自动带上本
+        # 请求的 X-Request-ID；finally 复位，避免长连接任务把 ID 泄漏给
+        # 同一任务上下文的后续工作（每个请求任务仍各自持有副本）。
+        request_id_token = set_request_id(request_id)
         try:
             if host_rejected:
                 # DNS rebinding 探测也要进访问日志与指标（否则被白名单挡下的
@@ -1087,6 +1094,7 @@ class RequestContextMiddleware:
                         or metric_path == _UNMATCHED_METRIC_PATH
                     ),
                 )
+            reset_request_id(request_id_token)
 
 
 class _BodyTooLarge(Exception):
@@ -5093,9 +5101,10 @@ def _estimated_export_bytes(
         # ", "（json.dumps 默认 item 分隔符）。漏掉会让恰好卡在 50MB
         # 边界的导出被放行，下载后无法经面板回导。
         total += 2 * (len(documents) - 1)
-    if indent is None and documents:
-        # compact 估算单独使用时补列表方括号；indent=2 的外层 payload
-        # （含 "documents": []）由知识导出侧的 wrapper 估算负责。
+    if indent is None:
+        # compact 估算单独使用时补列表方括号（空列表 json.dumps([]) 为 "[]"）；
+        # indent=2 的外层 payload（含 "documents": []）由知识导出侧的
+        # wrapper 估算负责。
         total += 2
     return total
 
@@ -7954,7 +7963,7 @@ def create_app(model: Any = None) -> FastAPI:
         # 知识库合法上限约 5 万行 ×（400 字正文 + 10×200 字元数据）：整库
         # indent=2 序列化会在内存里同时驻留整串 str 与完整 bytes（实测
         # 5000 行峰值 ~66MB，线性外推单请求 ~0.9GB），两个导出槽并发即可
-        # 把 1-2GB 进程 OOM。先按逐条紧凑序列化估算下界（只产生单条小
+        # 把 1-2GB 进程 OOM。先按逐条序列化（indent=2）估算下界（只产生单条小
         # 字符串，不物化整份大对象）：超过面板导入上限（50MB，导出后本来
         # 也无法经 /api/knowledge/import 或备份恢复导回）直接 413。
         from utils.user_import import MAX_BACKUP_BYTES
@@ -11974,8 +11983,21 @@ def _configure_app_logging() -> None:
     else:
         logging.basicConfig(
             level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s",
+            format=(
+                "%(asctime)s %(levelname)s %(name)s [%(threadName)s] "
+                "[%(request_id)s] %(message)s"
+            ),
         )
+    # 请求 ID 注入到根 handler：文本格式用 %(request_id)s、JSON 由
+    # JsonLogFormatter 输出同名字段；无请求上下文时为 "-"。basicConfig
+    # 在 root 已有 handler 时是 no-op，因此统一遍历现有 handler 补 filter
+    # （重复调用不重复挂）。
+    for _handler in logging.getLogger().handlers:
+        if not any(
+            isinstance(_filter, RequestIdLogFilter)
+            for _filter in _handler.filters
+        ):
+            _handler.addFilter(RequestIdLogFilter())
     logging.getLogger("httpx").setLevel(logging.WARNING)
     # 重新探测会触发「LOG_FORMAT 非法」的一次性告警：此时 handler 已装好，
     # 告警带时间/级别/来源且 JSON 模式下是合法 JSON 行
