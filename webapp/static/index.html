@@ -230,12 +230,15 @@
             <button class="stop-btn" id="stopBtn" type="button" hidden>
               <svg class="icon"><use href="#i-stop"></use></svg>停止
             </button>
-            <button class="send-btn" id="sendBtn" type="submit" title="发送" aria-label="发送">
+            <!-- 默认 disabled：app.js 完成事件绑定后才启用。脚本加载慢 /
+                 失败期间点击不会触发原生表单提交（整页刷新并丢草稿） -->
+            <button class="send-btn" id="sendBtn" type="submit" title="发送" aria-label="发送" disabled>
               <svg class="icon"><use href="#i-arrow-up"></use></svg>
             </button>
           </div>
         </form>
         <p class="composer-note">Aligo 会记住你的出行偏好 · 回答由 AI 生成，请核对关键信息</p>
+        <noscript><p class="composer-note">Aligo 需要启用 JavaScript 才能使用。</p></noscript>
       </div>
     </main>
   </div>

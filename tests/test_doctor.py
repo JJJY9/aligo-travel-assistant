@@ -282,6 +282,20 @@ def test_version_check_detects_static_version_mismatch(monkeypatch, tmp_path):
     print("✓ index.html 静态资源版本不一致时警告")
 
 
+def test_version_check_reports_missing_static_shell(monkeypatch, tmp_path):
+    from utils import doctor as doctor_module
+    from utils.version import APP_VERSION
+
+    (tmp_path / "pyproject.toml").write_text(
+        f'version = "{APP_VERSION}"', encoding="utf-8"
+    )
+    monkeypatch.setattr(doctor_module, "PROJECT_ROOT", tmp_path)
+    result = check_version_consistency()
+    assert result.status == STATUS_WARN
+    assert "webapp/static/index.html 缺失" in result.detail
+    print("✓ 静态外壳缺失时版本一致性检查警告")
+
+
 def test_skills_check_reports_repo_skills():
     result = check_skills()
     assert result.status == STATUS_OK, result.detail
@@ -1515,6 +1529,7 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_version_check_wheel_mode_checks_static": "需要 tmp_path 夹具",
     "test_version_check_handles_non_utf8_files": "需要 tmp_path 夹具",
     "test_version_check_detects_static_version_mismatch": "需要 tmp_path 夹具",
+    "test_version_check_reports_missing_static_shell": "需要 tmp_path 夹具",
     "test_model_dir_follows_runtime_data_root": "需要 tmp_path 夹具",
     "test_model_dir_accepts_models_without_data_prefix": "需要 tmp_path 夹具",
     "test_model_dir_fallback_outside_checkout_uses_runtime_root": "需要 tmp_path 夹具",

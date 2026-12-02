@@ -175,8 +175,9 @@ function makeStorage() {
   };
 }
 
-function buildEnv(source) {
+function buildEnv(source, currentScriptSrc) {
   const doc = {
+    currentScript: currentScriptSrc ? { src: currentScriptSrc } : null,
     getElementById() {
       return makeNode();
     },
@@ -9245,6 +9246,51 @@ function scenarioUserFieldErrorReset(source) {
   })()`);
 }
 
+async function scenarioVersionMismatch(source) {
+  // 页面构建版本（app.js 的 ?v=）与 /api/health 的 version 不一致：首次
+  // 提示一次、顶栏 title 同时显示两侧版本；同版本 / 取不到构建版本时不提示。
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const runHealth = async (env, data) => {
+    const run = (code) => runIn(env, code);
+    run('state.userId = "u1"; updateUserCard = () => {};');
+    run("refreshHealth()");
+    const request = await waitRequest(env);
+    request.resolve(data);
+    await tick();
+    return run(
+      "({ toasts: __toasts.slice(), title: els.health.title, text: els.healthText.textContent })"
+    );
+  };
+  const health = {
+    status: "ok",
+    model: "test-model",
+    has_api_key: true,
+    version: "2.0.0",
+    circuit_breaker: "closed",
+  };
+  const results = {};
+
+  {
+    const env = buildEnv(source, "http://localhost/static/app.js?v=1.0.0");
+    const first = await runHealth(env, health);
+    const second = await runHealth(env, health);
+    results.mismatch = { first, second };
+  }
+
+  {
+    const env = buildEnv(source, "http://localhost/static/app.js?v=2.0.0");
+    results.match = await runHealth(env, health);
+  }
+
+  {
+    // 无 currentScript（内联 / 测试环境）：跳过比对，保持旧文案
+    const env = buildEnv(source);
+    results.noBuild = await runHealth(env, health);
+  }
+
+  return results;
+}
+
 async function main() {
   let source = fs.readFileSync(appPath, "utf8");
   const stripped = source.replace(/\ninit\(\);\s*$/, "\n// init() disabled by harness\n");
@@ -9515,6 +9561,8 @@ async function main() {
     payload = scenarioUserFieldErrorReset(source);
   } else if (scenario === "archiveRefreshWindow") {
     payload = await scenarioArchiveRefreshWindow(source);
+  } else if (scenario === "versionMismatch") {
+    payload = await scenarioVersionMismatch(source);
   } else {
     throw new Error(`unknown scenario: ${scenario}`);
   }
