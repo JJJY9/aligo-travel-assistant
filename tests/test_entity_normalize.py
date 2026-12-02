@@ -240,12 +240,24 @@ def test_event_range_containing_today_across_new_year():
 
 def test_truncated_iso_dates_are_rejected_not_folded():
     """2026-11-100 不能盲截成 2026-11-10（写成 100 日的日期被静默改写）。"""
-    from utils.entity_normalize import _parse_iso, normalize_event_data
+    from utils.entity_normalize import (
+        _parse_iso,
+        normalize_date,
+        normalize_event_data,
+    )
 
     assert _parse_iso("2026-11-100") is None
     assert _parse_iso("2026-11-10") == "2026-11-10"
     # 带尾注的展示形态仍按日期前缀解析（既有行为不变）
     assert _parse_iso("2026-11-10（周一）") == "2026-11-10"
+    # 未补零日号 + 时间：第 11 个字符恰是时间数字，不能被当成多一位日号
+    assert _parse_iso("2026-12-1 09:00") == "2026-12-01"
+    assert normalize_date("2026-12-1 09:00", date(2026, 12, 2)) == "2026-12-01"
+    assert (
+        normalize_date("2026年12月1日 09:00", date(2026, 12, 2))
+        == "2026-12-01"
+    )
+    assert _parse_iso("2026-11-100 09:00") is None
     data = normalize_event_data(
         {"start_date": "2026-11-100", "end_date": "2026-11-10"},
         today=date(2026, 11, 1),

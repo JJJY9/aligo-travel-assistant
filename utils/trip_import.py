@@ -648,7 +648,7 @@ def _ics_event_row(
     )
     if start_parsed is None:
         return None, "缺少或非法的 DTSTART", None
-    start_dt, _start_has_time = start_parsed
+    start_dt, start_has_time = start_parsed
     start_date = start_dt.strftime("%Y-%m-%d")
     end_date = ""
     dtend_raw = props.get("DTEND", "").strip()
@@ -672,8 +672,13 @@ def _ics_event_row(
             except OverflowError:
                 duration_end = None
             if duration_end is not None:
+                # 结束口径取决于「结束时刻是否含在当日」：时长含时分量时
+                # 结束是时刻（含尾）；纯日 / 周时长只有 DTSTART 也是
+                # VALUE=DATE 时才按排他日期减一天——DATE-TIME 起点 +
+                # P2D 的结束时刻（起点时刻 + 2 天）是含尾的，与等价的
+                # DTEND 一致，不能按全天排他口径少算一天
                 inclusive = _inclusive_end_date(
-                    start_dt, duration_end, duration[1]
+                    start_dt, duration_end, duration[1] or start_has_time
                 )
                 if inclusive is not None:
                     end_date = inclusive.strftime("%Y-%m-%d")
@@ -762,7 +767,11 @@ def _ics_event_row(
     # 被截掉，用户与导入报告都看不到任何异常。走 warnings 只提示不拒绝
     # （CSV 口径是非法返程整行拒绝，两种格式的严格度差异在文档中说明）。
     warning = None
-    if end_parsed is None and end_date == "":
+    if end_parsed is not None and end_date == "":
+        # DTEND 能解析但结束早于 DTSTART（外部日历 / 手工填写写反）：
+        # 返程日期同样被截成单日，与「无法解析」同口径提示而不是静默
+        warning = "DTEND 早于 DTSTART，返程日期按单日导入"
+    elif end_parsed is None and end_date == "":
         if dtend_raw:
             warning = "DTEND 无法解析，返程日期按单日导入"
         elif duration_raw:

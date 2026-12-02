@@ -1409,6 +1409,53 @@ def test_chat_returns_reply_and_usage():
         _cleanup(user_id)
 
 
+def test_chat_assistant_timestamp_matches_history_and_replay():
+    """非流式 /api/chat 的助手时间戳与流式 done / 刷新后历史同口径（带偏移）。
+
+    MemoryManager 产出 naive 本地串：原样返回时，与服务器时区不同的脚本
+    客户端会按自身时区解释、偏差数小时；幂等缓存回放的也必须是归一后的
+    同一形状。
+    """
+    from datetime import datetime
+
+    client = _client()
+    user_id = _unique_user("web_test_chat_ts")
+    try:
+        payload = {
+            "message": "你好",
+            "user_id": user_id,
+            "session_id": "sess-ts",
+            "idempotency_key": "ts-1",
+        }
+        response = client.post("/api/chat", json=payload)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        timestamp = data["assistant_timestamp"]
+        assert timestamp, data
+        parsed = datetime.fromisoformat(timestamp)
+        assert parsed.tzinfo is not None, (
+            f"非流式响应的助手时间戳必须带偏移：{timestamp!r}"
+        )
+        detail = client.get(
+            "/api/sessions/sess-ts", params={"user_id": user_id}
+        )
+        assert detail.status_code == 200, detail.text
+        stored = [
+            item["timestamp"]
+            for item in detail.json()["messages"]
+            if item["role"] == "assistant"
+        ][-1]
+        assert datetime.fromisoformat(stored) == parsed, (timestamp, stored)
+        replay = client.post("/api/chat", json=payload)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["assistant_timestamp"] == timestamp, (
+            "幂等回放必须返回同一形状的助手时间戳"
+        )
+        print("✓ 非流式助手时间戳与历史 / 回放同口径")
+    finally:
+        _cleanup(user_id)
+
+
 def test_chat_idempotency_key_replays_without_rerun():
     """同一幂等键重放缓存响应；不同键仍真实执行。"""
 
@@ -3367,6 +3414,10 @@ def test_session_updated_at_excludes_future_timestamps():
     by_id = {item["session_id"]: item for item in sessions}
     assert by_id["s-fut"]["updated_at"].startswith(older[:16]), by_id
     assert by_id["s-only-fut"]["updated_at"] == "", "只有未来消息时无最近更新"
+    # 只有未来消息的会话带 future 标记（前端据此归入「未来」组）；混合
+    # 会话与无时间戳脏数据不能被误标
+    assert by_id["s-only-fut"].get("future") is True, by_id
+    assert "future" not in by_id["s-fut"], by_id
     assert sessions[0]["session_id"] == "s-now", "真实最新会话排第一"
     assert sessions[-1]["session_id"] == "s-only-fut", "无最近更新排最后"
     assert by_id["s-fut"]["message_count"] == 2, "未来消息仍计入条数"

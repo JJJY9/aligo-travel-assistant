@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Sequence
 
 from utils.access_log import _safe_log_text
@@ -206,6 +206,32 @@ def _iso_order_key(value: Any) -> str:
     return normalized[:26]
 
 
+def _local_offset_at(epoch: float) -> timedelta:
+    """该时刻的进程本地 UTC 偏移（按当日 DST 规则，而不是当前时刻）。"""
+    local_wall = datetime.fromtimestamp(epoch)
+    utc_wall = datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+    return local_wall - utc_wall
+
+
+# DST 回拨的重复窗口宽度（常见 1 小时，Lord Howe 等 30 分钟）：epoch
+# 向前移动这些量仍得到同一墙钟，说明该时刻是「重复小时的第二次出现」
+_SECOND_OCCURRENCE_DELTAS = (1800.0, 3600.0, 7200.0)
+
+
+def _local_wall_is_second_occurrence(epoch: float) -> bool:
+    """该时刻是否落在 DST 回拨重复小时的第二次出现。
+
+    不能用 ``astimezone()`` 返回值判断：无参 ``astimezone()`` 的 tzinfo 是
+    定值偏移，``fold`` 恒为 0，夏令时地区也识别不出歧义。第二次出现的
+    特征是「向前移动回拨量后本地墙钟不变」（第一次出现则向后移动才不变）。
+    """
+    wall = datetime.fromtimestamp(epoch)
+    return any(
+        datetime.fromtimestamp(epoch - delta) == wall
+        for delta in _SECOND_OCCURRENCE_DELTAS
+    )
+
+
 def _canonical_timestamp(value: Any) -> str | None:
     """调用方时间戳统一为本地 naive ISO（与 ``datetime.now().isoformat()``
     同形）；空 / 非法返回 None。
@@ -217,14 +243,35 @@ def _canonical_timestamp(value: Any) -> str | None:
     统一各实例的 TZ（建议全部设为 UTC），仅时钟同步不足以保证跨实例
     指纹、有序插入与截断守卫口径一致。升级前以 naive 串写入 seen 集合的
     旧指纹继续匹配；升级前经 PG 回填写入的 aware 串指纹（若有）在消息
-    TTL 窗口内不会命中，属一次性的发布过渡影响。"""
+    TTL 窗口内不会命中，属一次性的发布过渡影响。
+
+    naive 输入也先经解析再格式化：ISO 基本格式（``20261202T163641``）与
+    空格分隔写法在同一天按字典序恒大于扩展格式，Lua 排序键 / 截断守卫
+    会把过去的消息误判为未来；归一化后与实时写入同形。DST 回拨的重复
+    小时里，第二次出现的时刻保留本地偏移：两个不同绝对时刻折叠成同一
+    naive 串会让内容指纹碰撞、第二条被当作重复丢弃。"""
     if not isinstance(value, str) or not value.strip():
         return None
     parsed = parse_iso_datetime(value)
-    if parsed is None or parsed.tzinfo is None:
+    if parsed is None:
         return value
     try:
-        return parsed.astimezone().replace(tzinfo=None).isoformat()
+        if parsed.tzinfo is None:
+            return parsed.isoformat()
+        local = parsed.astimezone()
+        naive_local = local.replace(tzinfo=None)
+        try:
+            epoch = parsed.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return naive_local.isoformat()
+        # 用该时刻的 localtime 墙钟（按当日 DST 规则），而不是 astimezone()
+        # 的定值偏移推算结果
+        wall = datetime.fromtimestamp(epoch)
+        if _local_wall_is_second_occurrence(epoch):
+            return wall.replace(
+                tzinfo=timezone(_local_offset_at(epoch))
+            ).isoformat()
+        return wall.isoformat()
     except (OverflowError, ValueError, OSError):
         return value
 

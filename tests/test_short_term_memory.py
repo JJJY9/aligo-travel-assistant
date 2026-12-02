@@ -3007,6 +3007,64 @@ def test_canonical_timestamp_aligns_backfill_with_realtime(monkeypatch):
     print("✓ 带偏移时间戳归一后跨表示去重生效")
 
 
+def test_canonical_timestamp_normalizes_basic_iso():
+    """naive 基本格式 / 空格分隔时间戳归一为扩展格式，排序键同口径。
+
+    ISO 基本格式（20261202T163641）在同一天按字典序恒大于扩展格式，
+    Lua 排序键 / 截断守卫会把过去的消息误判为未来。
+    """
+    from context import short_term_memory as module
+
+    assert (
+        module._canonical_timestamp("20261202T163641")
+        == "2026-12-02T16:36:41"
+    )
+    assert (
+        module._canonical_timestamp("2026-12-02 16:36:41")
+        == "2026-12-02T16:36:41"
+    )
+    # 已是扩展格式的实时串逐字节不变（指纹跨来源对齐的前提）
+    assert (
+        module._canonical_timestamp("2026-12-02T16:36:41.123456")
+        == "2026-12-02T16:36:41.123456"
+    )
+    print("✓ 基本格式时间戳归一为扩展格式")
+
+
+def test_canonical_timestamp_keeps_dst_fold_hour_distinct():
+    """DST 回拨的重复小时保留偏移：两个绝对时刻不能折叠成同一指纹。"""
+    import os
+    import time as _time
+
+    from context import short_term_memory as module
+
+    if not hasattr(_time, "tzset"):
+        pytest.skip("需要 time.tzset 才能模拟有夏令时的本地时区")
+    previous_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "Europe/Berlin"
+    _time.tzset()
+    try:
+        first = module._canonical_timestamp("2026-10-25T02:30:00+02:00")
+        second = module._canonical_timestamp("2026-10-25T02:30:00+01:00")
+        assert first == "2026-10-25T02:30:00", first
+        assert second == "2026-10-25T02:30:00+01:00", second
+        assert first != second
+        id_first = module.message_content_id(
+            {"role": "user", "content": "Q", "timestamp": first}
+        )
+        id_second = module.message_content_id(
+            {"role": "user", "content": "Q", "timestamp": second}
+        )
+        assert id_first != id_second, "重复小时的两条消息不能被当成同一条"
+    finally:
+        if previous_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous_tz
+        _time.tzset()
+    print("✓ DST 重复小时指纹可区分")
+
+
 def test_append_op_starts_new_window_after_drain(monkeypatch):
     """重放清空后新入队的操作开启新计速窗口（不继承旧起点被整体丢弃）。"""
     from context import short_term_memory as module

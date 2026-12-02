@@ -8758,7 +8758,55 @@ function scenarioTimeConsistency(source) {
     const msg2 = createAssistantMessage("问题2");
     msg2.setReply("回答2", {});
     const fallback = msg2.timeEl.textContent;
-    return { labels, expected, withStamp, fallback };
+    // 只有未来消息的会话（后端 future 标记 + updated_at 空）归入「未来」；
+    // 无标记的空 updated_at（脏数据）仍按「更早」
+    state.sessions = [
+      {
+        session_id: "s-fut",
+        title: "未来导入",
+        updated_at: "",
+        future: true,
+        pinned: false,
+        archived: false,
+      },
+      {
+        session_id: "s-dirty",
+        title: "脏数据",
+        updated_at: "",
+        pinned: false,
+        archived: false,
+      },
+    ];
+    state.showArchived = false;
+    state.searchQuery = "";
+    state.sessionsLoadedQuery = "";
+    state.sessionsLoadedArchived = false;
+    state.sessionTotal = 2;
+    state.archivedMatches = 0;
+    els.history = document.createElement("div");
+    els.historyStatus = { textContent: "" };
+    renderHistory = __origRenderHistory;
+    renderHistory();
+    const groups = els.history.children.filter(
+      (n) => n && String(n.className || "").includes("history-group"),
+    );
+    const groupOf = (id) => {
+      const group = groups.find((g) =>
+        g.children.some((c) => c && c.dataset && c.dataset.id === id),
+      );
+      const heading = group && group.children[0];
+      return heading ? heading.textContent : "";
+    };
+    const futureGroup = groupOf("s-fut");
+    const dirtyGroup = groupOf("s-dirty");
+    return {
+      labels,
+      expected,
+      withStamp,
+      fallback,
+      futureGroup,
+      dirtyGroup,
+    };
   })()`);
 }
 

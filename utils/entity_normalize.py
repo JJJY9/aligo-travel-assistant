@@ -57,7 +57,26 @@ def normalize_city(value: object) -> str:
     return text.strip()
 
 
+_CLOCK_SUFFIX_RE = re.compile(
+    r"[T\s]+\d{1,2}[:：]\d{2}(?::\d{2}(?:[.,]\d+)?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def strip_clock_suffix(text: str) -> str:
+    """剥离日期末尾的时间段（``2026-12-1 09:00`` → ``2026-12-1``）。
+
+    未补零日号 + 时间时第 11 个字符恰是时间数字（``2026-12-1 09:00`` 的
+    下标 10 是 ``'0'``），会被「多一位日号」守卫误判为非法日期而整字段
+    丢弃；带时间的日期本应按日期归一（与 ``_trip_date`` 文档口径一致）。
+    """
+    if not isinstance(text, str):
+        return text
+    return _CLOCK_SUFFIX_RE.sub("", text)
+
+
 def _parse_iso(text: str) -> str | None:
+    text = strip_clock_suffix(text)
     # 末尾紧跟数字的串（2026-11-100）是写错位的日期，不能盲截前 10 位
     # 当成合法日期：那会把「100 日」静默改写成 10 号。
     if len(text) > 10 and text[10].isdigit():
@@ -97,6 +116,8 @@ def normalize_date(
     text = str(value or "").strip()
     if not text:
         return None
+    # 带时间的日期先剥离时间段：中文 / 未补零日号 + 时间都要按日期归一
+    text = strip_clock_suffix(text)
 
     iso = _parse_iso(text)
     if iso:

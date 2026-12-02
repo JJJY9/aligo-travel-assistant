@@ -254,6 +254,71 @@ def test_agent_error_uses_aggregated_message():
     print("✓ 失败智能体使用聚合条目的 message")
 
 
+def test_status_converts_aware_timestamp_to_local():
+    """status 最近对话时间列与 sessions 同口径：aware 先换算本地时区。"""
+    import time
+
+    class _ShortTerm:
+        def get_recent_context(self, n_turns=5):
+            return [
+                {
+                    "role": "user",
+                    "content": "带偏移",
+                    "timestamp": "2026-11-04T12:00:00+00:00",
+                },
+                {
+                    "role": "assistant",
+                    "content": "Z 后缀",
+                    "timestamp": "2026-11-04T12:00:00Z",
+                },
+            ]
+
+    class _Memory:
+        short_term = _ShortTerm()
+
+        def reload_long_term(self):
+            pass
+
+        def get_full_context(self):
+            return {
+                "short_term": {"statistics": {"total_messages": 2}},
+                "long_term": {"statistics": {"total_trips": 0}},
+            }
+
+        @property
+        def long_term(self):
+            raise AssertionError("status 不应读取长期记忆")
+
+    if not hasattr(time, "tzset"):
+        from datetime import datetime
+
+        if not datetime.now().astimezone().utcoffset():
+            pytest.skip("需要非 UTC 本地时区或 time.tzset")
+    previous_tz = os.environ.get("TZ")
+    if hasattr(time, "tzset"):
+        os.environ["TZ"] = "Asia/Shanghai"
+        time.tzset()
+    try:
+        instance = _new_cli()
+        instance.memory_manager = _Memory()
+        instance.user_id = "u1"
+        instance.session_id = "s1"
+        instance._agent_cache = {}
+        instance.model = None
+        asyncio.run(instance.show_status())
+        output = instance._buffer.getvalue()
+        assert "20:00:00" in output, output
+        assert "12:00:00" not in output, output
+    finally:
+        if hasattr(time, "tzset"):
+            if previous_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_tz
+            time.tzset()
+    print("✓ status 时间列换算本地时区（Z 后缀 3.10 也可解析）")
+
+
 def test_status_renders_assistant_plaintext():
     class _ShortTerm:
         def get_recent_context(self, n_turns=5):
@@ -850,6 +915,7 @@ if __name__ == "__main__":
     test_local_timestamp_text_tolerates_extreme_years()
     test_local_timestamp_text_parses_iso_variants()
     test_agent_error_message_fallback()
+    test_status_converts_aware_timestamp_to_local()
     test_status_renders_assistant_plaintext()
     test_status_table_single_lines_multiline_message()
     test_preferences_table_keeps_zero_and_lists()

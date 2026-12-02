@@ -209,6 +209,12 @@ def test_normalize_event_date_rejects_truncated_iso():
     module = _load_agent_module()
     assert module._normalize_event_date("2026-11-100") is None
     assert module._normalize_event_date("2026-11-10") == "2026-11-10"
+    # 未补零日号 + 时间按日期归一；多一位日号 + 时间仍拒绝
+    assert module._normalize_event_date("2026-12-1 09:00") == "2026-12-01"
+    assert (
+        module._normalize_event_date("2026年12月1日 09:00") == "2026-12-01"
+    )
+    assert module._normalize_event_date("2026-11-100 09:00") is None
     print("✓ 事项日期拒绝截断改写")
 
 
