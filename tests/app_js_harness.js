@@ -282,6 +282,7 @@ function buildEnv(source) {
     globalThis.__origMarkActiveHistory = markActiveHistory;
     globalThis.__origGetJSON = getJSON;
     globalThis.__origNewSession = newSession;
+    globalThis.__origSetConversationTitle = setConversationTitle;
     getJSON = (...args) =>
       new Promise((resolve, reject) => {
         __requests.push({ args, resolve, reject });
@@ -487,6 +488,69 @@ function scenarioRender(source) {
     table_code_pipe: invoke(
       "renderMarkdown",
       "| `a|b` | c |\n| --- | --- |\n| 1 | 2 |"
+    ),
+    // 孤立反引号不能吞掉整行的列分隔符（表头/表体列数必须一致）
+    table_unpaired_tick_body: invoke(
+      "renderMarkdown",
+      "| 项目 | 金额 |\n| --- | --- |\n| 酒店` | 300 |"
+    ),
+    table_unpaired_tick_header: invoke(
+      "renderMarkdown",
+      "| a` | b |\n| --- | --- |\n| 1 | 2 |"
+    ),
+    // 行尾被转义的 \| 是单元格内容，不能被当成行尾分隔符剥掉
+    table_trailing_escaped_pipe: invoke(
+      "renderMarkdown",
+      "| 项目 | 金额 \\|\n| --- | --- |\n| 酒店 | 300 |"
+    ),
+    // 反斜杠转义的字面反引号不参与代码配对，也不能吞掉列分隔符
+    table_escaped_tick_pipe: invoke(
+      "renderMarkdown",
+      "| a \\` | b |\n| --- | --- |\n| 1 | 2 |"
+    ),
+    // 双向 / 零宽控制符必须在显示出口剥离（保留 ZWJ）
+    bidi_escape: invoke(
+      "escapeHtml",
+      "已通过审核" + String.fromCharCode(0x202e) + " moc.live//:sptth "
+        + String.fromCharCode(0x202d) + " 点击领取" + String.fromCharCode(0x200b)
+    ),
+    bidi_markdown: invoke(
+      "renderMarkdown",
+      "审核" + String.fromCharCode(0x202e) + " moc.live//:sptth "
+        + String.fromCharCode(0x202d) + " 领取" + String.fromCharCode(0x200b)
+    ),
+    bidi_zwj_kept: invoke("escapeHtml", "a" + String.fromCharCode(0x200d) + "b"),
+    bidi_preview: invoke(
+      "knowledgePreview",
+      "片段" + String.fromCharCode(0x202e) + " moc.live//:sptth",
+      ""
+    ),
+    // 与 utils/invisible_text.DISPLAY_FORMAT_CLASS 的口径契约：各区间端点
+    // 均应剥离，ZWNJ / ZWJ 保留
+    bidi_ranges: invoke(
+      "stripDisplayFormat",
+      "x" +
+        [
+          0x061c, 0x00ad, 0x180e, 0x200b, 0x200e, 0x200f,
+          0x202a, 0x202b, 0x202c, 0x202d, 0x202e,
+          0x2060, 0x2061, 0x2062, 0x2063, 0x2064,
+          0x2066, 0x2067, 0x2068, 0x2069, 0x2028, 0x2029,
+          0xfeff, 0xfff9, 0xfffa, 0xfffb,
+          0x1bca0, 0x1bca3, 0x1d173, 0x1d17a, 0xe0000, 0xe007f,
+        ]
+          .map((cp) => String.fromCodePoint(cp))
+          .join("") +
+        "y"
+    ),
+    bidi_joiners_kept: invoke(
+      "stripDisplayFormat",
+      "a" + String.fromCodePoint(0x200c, 0x200d) + "b"
+    ),
+    bidi_title: runIn(
+      env,
+      `__origSetConversationTitle(${JSON.stringify(
+        "标题" + String.fromCharCode(0x202e) + " moc.live//:sptth"
+      )}); els.convTitle.textContent`
     ),
     table_backslash_escape: invoke(
       "renderMarkdown",

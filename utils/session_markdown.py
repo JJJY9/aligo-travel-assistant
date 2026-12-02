@@ -16,6 +16,12 @@ from utils.timestamps import (
 
 _FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 
+# 任意空白缩进（含制表符）的围栏形行：CommonMark 在块解析前按 tab stop
+# 展开制表符，行首制表符相对引用块内容起点展开后可能只剩 ≤3 列缩进，在
+# 渲染器一侧仍是合法开围栏；而 _FENCE_RE 只认字面空格，两侧围栏状态会
+# 错位（本模块按正文转义、渲染器按围栏原样输出），必须按歧义降级处理。
+_FENCE_ANY_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+
 # 超大消息跳过行内代码配对：未配对反引号的逐行回扫在恶意构造（无空行 +
 # 递增反引号串）下可退化为超线性。全部转义（围栏内容仍原样保留）是安全
 # 且线性的降级——代价只是代码段样式丢失，不会放过原始 HTML
@@ -75,6 +81,34 @@ def _fence_like(line: str, fence: str) -> bool:
         return False
     run = len(body) - len(body.lstrip(fence[0]))
     return run >= len(fence) and not body[run:].strip()
+
+
+def _tab_fence_ambiguous(line: str) -> bool:
+    """行首空白含制表符的围栏形行。
+
+    CommonMark 按 tab stop=4 展开制表符（引用块内容是相对 '> ' 之后的
+    位置），``\\t~~~`` 这类行在渲染器一侧可能成为合法开围栏，而本模块的
+    ``_fence_open`` 只认字面空格、当普通正文转义——状态错位后后续原始
+    HTML 会在渲染器已退出围栏时被原样输出。
+    """
+    match = _FENCE_ANY_RE.match(line)
+    return bool(match and "\t" in match.group(1))
+
+
+def _disarm_tab_fence(line: str, escape) -> str:
+    """把制表符缩进的围栏形行按正文转义，并让围栏串无法被解析为围栏。
+
+    反引号串已由 ``_escape_body_line`` / ``_escape_inline_markdown`` 转义；
+    ``~`` 不是它们的转义对象，需要在这里补一个反斜杠（CommonMark 中
+    ``\\~`` 显示为字面 ``~``，整行不再构成围栏）。插入位置的行首缩进只含
+    空格 / 制表符，转义前后逐字符等长，偏移可直接复用。
+    """
+    escaped = escape(line)
+    match = _FENCE_ANY_RE.match(line)
+    if match and match.group(2)[0] == "~":
+        prefix = len(match.group(1))
+        escaped = escaped[:prefix] + "\\" + escaped[prefix:]
+    return escaped
 
 
 def _escape_inline_markdown(text: str) -> str:
@@ -187,7 +221,9 @@ def sanitize_body(text: str) -> str:
       围栏形行），本条消息余下内容全部转义：渲染器可能已按容器相对缩进
       关闭了围栏，原样透传会放行原始 HTML；若它仍认为在围栏内，多转义
       只损失代码样式，不会破坏安全。歧义后不再开 / 关围栏，避免把真实
-      关围栏重新解析成新开围栏；
+      关围栏重新解析成新开围栏。无围栏状态下出现制表符缩进的围栏形行
+      同样按歧义处理：CommonMark 按 tab stop 展开后它可能是渲染器一侧的
+      合法开围栏，本模块只认字面空格，两侧状态会错位；
     - 行内代码只保留同一行内成对的反引号；未配对反引号一律反斜杠转义
       （显示为字面反引号）：导出器对段落边界的推断与真实渲染器不可能
       完全一致，裸反引号一旦被渲染器与其它行配对，后续内容会被当作代码
@@ -277,6 +313,16 @@ def sanitize_body(text: str) -> str:
             fence = opener
             fence_indent = _leading_spaces(line)
             rendered.append(_quote_line(line))
+            continue
+        if _tab_fence_ambiguous(line):
+            # 无围栏状态下出现制表符缩进的围栏形行：渲染器按 tab stop 展开
+            # 后可能把它当合法开围栏，本模块却按正文处理——状态从此错位，
+            # 后续原始 HTML 会在渲染器一侧的围栏外被原样输出。本行按正文
+            # 转义并让围栏串失效，余下内容全部转义（渲染器即使仍认为在
+            # 围栏内，多转义也只损失代码样式）
+            degraded = True
+            escape = _escape_inline_markdown if fast_mode else _escape_body_line
+            rendered.append(_quote_line(_disarm_tab_fence(line, escape)))
             continue
         if fast_mode:
             # 超过配对阈值：行内反引号不再参与配对，连同尖括号全部转义
