@@ -1817,7 +1817,7 @@ def test_eviction_prefers_add_only_journals(monkeypatch, caplog):
             pass
         assert "del-keep" in module._PENDING_JOURNALS, "含删除的日志应最后淘汰"
         assert len(module._PENDING_JOURNALS) <= module._PENDING_JOURNALS_MAX
-        assert "丢弃最旧会话" in caplog.text, "淘汰待重放消息必须记录警告"
+        assert "丢弃会话" in caplog.text, "淘汰待重放消息必须记录警告"
     finally:
         with module._PENDING_JOURNALS_LOCK:
             module._PENDING_JOURNALS.clear()
@@ -2050,6 +2050,91 @@ def test_pending_journal_eviction_tiers(monkeypatch):
         module._PENDING_JOURNALS.clear()
         module._PENDING_JOURNALS.update(saved)
     print("✓ 延迟操作日志淘汰优先级")
+
+
+def test_pending_journal_eviction_is_user_fair(caplog):
+    """注册表满额时优先牺牲会话最多的用户自己的最旧日志，不跨用户挤占。
+
+    故障期日志按会话键共享、有全局上限：若只按全局插入序淘汰，单个用户
+    持续新建会话就会把其他用户仍在故障窗口内的新增 / 删除操作挤掉，恢复
+    后这些用户的删除不会被重放（已删轮次复活）或新增静默缺失。
+    """
+    from context import short_term_memory as module
+
+    bob_add = module.session_key("s-b1", "bob")
+    bob_del = module.session_key("s-b2", "bob")
+    alice_oldest = module.session_key("s-a0", "alice")
+    saved = dict(module._PENDING_JOURNALS)
+    try:
+        # 场景一：其他用户待重放的新增，不被本用户的大量新增挤掉
+        with module._PENDING_JOURNALS_LOCK:
+            module._PENDING_JOURNALS.clear()
+        with module._pending_journal(bob_add) as journal:
+            journal.ops.append(("add", ("payload", "op-bob")))
+        for index in range(module._PENDING_JOURNALS_MAX - 1):
+            with module._pending_journal(
+                module.session_key(f"s-a{index}", "alice")
+            ) as journal:
+                journal.ops.append(("add", ("payload", f"op-a{index}")))
+        with module._pending_journal(module.session_key("s-new", "alice")):
+            pass
+        assert bob_add in module._PENDING_JOURNALS, (
+            "其他用户的待重放新增不应被单用户的大量会话挤掉"
+        )
+        assert alice_oldest not in module._PENDING_JOURNALS, (
+            "应淘汰条目最多的用户自己的最旧日志"
+        )
+        assert len(module._PENDING_JOURNALS) <= module._PENDING_JOURNALS_MAX
+
+        # 场景二：删除类操作同样按用户公平淘汰（复活风险不能被他人负载放大）
+        with module._PENDING_JOURNALS_LOCK:
+            module._PENDING_JOURNALS.clear()
+        with module._pending_journal(bob_del) as journal:
+            journal.ops.append(("truncate", ("q", "op-bob", "cut")))
+        for index in range(module._PENDING_JOURNALS_MAX - 1):
+            with module._pending_journal(
+                module.session_key(f"s-a{index}", "alice")
+            ) as journal:
+                journal.ops.append(("clear", None))
+        with module._pending_journal(module.session_key("s-new", "alice")):
+            pass
+        assert bob_del in module._PENDING_JOURNALS, (
+            "其他用户的待重放删除不应被单用户的故障期会话挤出"
+        )
+        assert alice_oldest not in module._PENDING_JOURNALS, (
+            "删除类日志同层内仍应淘汰条目最多的用户自己的最旧日志"
+        )
+        assert "丢弃会话" in caplog.text
+    finally:
+        with module._PENDING_JOURNALS_LOCK:
+            module._PENDING_JOURNALS.clear()
+            module._PENDING_JOURNALS.update(saved)
+    print("✓ 故障期日志按用户公平淘汰")
+
+
+def test_pending_journal_eviction_single_user_fifo():
+    """单用户场景仍按全局最旧淘汰：公平性不改变既有 FIFO 顺序。"""
+    from context import short_term_memory as module
+
+    saved = dict(module._PENDING_JOURNALS)
+    try:
+        with module._PENDING_JOURNALS_LOCK:
+            module._PENDING_JOURNALS.clear()
+        for index in range(module._PENDING_JOURNALS_MAX):
+            with module._pending_journal(
+                module.session_key(f"s-a{index}", "alice")
+            ) as journal:
+                journal.ops.append(("add", ("payload", f"op-a{index}")))
+        assert module._evict_journal_locked() == (
+            module.session_key("s-a0", "alice"),
+            1,
+            "消息",
+        )
+    finally:
+        with module._PENDING_JOURNALS_LOCK:
+            module._PENDING_JOURNALS.clear()
+            module._PENDING_JOURNALS.update(saved)
+    print("✓ 单用户日志淘汰保持 FIFO")
 
 
 def test_outage_truncate_without_expect_replays(monkeypatch):

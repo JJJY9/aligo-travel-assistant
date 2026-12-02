@@ -2960,6 +2960,45 @@ function scenarioKbImportSummary(source) {
   };
 }
 
+async function scenarioKbSharedDisclosure(source) {
+  // 知识库是全局共享的（服务端 /api/knowledge* 不带 user_id）：导入 / 删除 /
+  // 清理重复的确认框必须与备份恢复提示同口径披露跨账号影响
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const results = {};
+  run(`
+    els.memorySheet.hidden = false;
+    state.kbImporting = false;
+    state.kbSaving = false;
+    state.kbDeleting = new Set();
+    globalThis.__kbConfirms = [];
+    confirm = (message) => { __kbConfirms.push(message); return false; };
+    els.kbImport = { disabled: false, textContent: "", addEventListener() {} };
+    els.kbImportFile = {
+      value: "",
+      files: [{
+        size: 64,
+        arrayBuffer: async () =>
+          new TextEncoder().encode('{"documents":[{"content":"x"}]}').buffer,
+      }],
+    };
+    getJSON = async (url) => {
+      if (url === "/api/knowledge/import/preview") return { would_import: 1 };
+      if (url === "/api/knowledge/duplicates/cleanup") {
+        return { planned: 2, groups: 1 };
+      }
+      return { available: true, total: 0, items: [], categories: [] };
+    };
+  `);
+  await run("importKnowledgeFile()");
+  results.import_confirm = run("__kbConfirms.slice()");
+  await run("removeKnowledgeDocument({id: 7, metadata: {}})");
+  results.delete_confirm = run("__kbConfirms.slice()");
+  await run("runKbDedupe()");
+  results.dedupe_confirm = run("__kbConfirms.slice()");
+  return results;
+}
+
 async function scenarioKbImportAllInvalid(source) {
   // 无预览（文件 > 2MB）+ 全部条目无效：与 CLI 同结论「备份未能恢复」，
   // 不能与「全部已存在」的正常幂等结果共用「已导入 0 条」文案
@@ -8790,6 +8829,8 @@ async function main() {
     payload = scenarioChatPersisted(source);
   } else if (scenario === "kbImportSummary") {
     payload = scenarioKbImportSummary(source);
+  } else if (scenario === "kbSharedDisclosure") {
+    payload = await scenarioKbSharedDisclosure(source);
   } else if (scenario === "kbImportAllInvalid") {
     payload = await scenarioKbImportAllInvalid(source);
   } else if (scenario === "kbDelete") {

@@ -847,11 +847,32 @@ _PENDING_MAX_AGE_SEC = DEFAULT_TOMBSTONE_TTL_SEC
 _TOMB_QUEUE_MIN = 4096
 
 
+def _journal_owner(key: str) -> str:
+    """从会话键解析待重放日志的归属用户；旧格式（无用户段）返回空串。
+
+    会话键格式见 :func:`session_key`：``aligo:session:{user}:{id}:messages``。
+    用户 / 会话 ID 的字符集均不含冒号（Web 端 ``^[\\w-]{1,64}$``），按冒号
+    切分无歧义；不带用户段的旧键归属未知，按共享桶处理。
+    """
+    parts = key.split(":")
+    if (
+        len(parts) == 5
+        and parts[0] == "aligo"
+        and parts[1] == "session"
+        and parts[4] == "messages"
+    ):
+        return parts[2]
+    return ""
+
+
 def _evict_journal_locked() -> tuple[str, int, str] | None:
     """注册表满时淘汰一条日志（调用方持有注册表锁）。
 
     按「空日志 → 只含新增的日志 → 任意日志」的顺序淘汰：删除类操作丢失会
-    让已清空 / 已删除的轮次在恢复后复活，放到最后才牺牲。
+    让已清空 / 已删除的轮次在恢复后复活，放到最后才牺牲。同一层内按用户
+    公平淘汰：优先牺牲待重放会话最多的用户自己的最旧日志，单个用户的大量
+    故障期会话不会挤掉其他用户仍在窗口内的新增 / 删除操作；旧格式（无用户
+    段）的日志在没有归属候选时才兜底（单用户场景仍等价全局 FIFO）。
     返回 (会话键, 丢弃条数, 类别)，由调用方在释放注册表锁后再记录日志，
     避免日志 I/O 拉长全局锁的持有时间。
     """
@@ -862,22 +883,51 @@ def _evict_journal_locked() -> tuple[str, int, str] | None:
                 stale.lock.release()
                 return None
             stale.lock.release()
-    for stale_key, stale in list(_PENDING_JOURNALS.items()):
-        if stale.lock.acquire(blocking=False):
-            only_adds = all(kind == "add" for kind, _ in stale.ops)
-            if only_adds:
-                dropped = len(stale.ops)
-                del _PENDING_JOURNALS[stale_key]
-                stale.lock.release()
-                return stale_key, dropped, "消息"
-            stale.lock.release()
-    for stale_key, stale in list(_PENDING_JOURNALS.items()):
-        if stale.lock.acquire(blocking=False):
+    # 非阻塞取锁：_drop_idle_journal 是「持 journal.lock 再取注册表锁」，
+    # 这里持注册表锁阻塞等 journal.lock 会形成锁序反转
+    held: list[tuple[str, _PendingJournal, str]] = []
+    try:
+        for stale_key, stale in list(_PENDING_JOURNALS.items()):
+            if stale.lock.acquire(blocking=False):
+                held.append((stale_key, stale, _journal_owner(stale_key)))
+        if not held:
+            return None
+        order = {key: index for index, key in enumerate(_PENDING_JOURNALS)}
+        for only_adds in (True, False):
+            candidates = [
+                item
+                for item in held
+                if not only_adds
+                or all(kind == "add" for kind, _ in item[1].ops)
+            ]
+            if not candidates:
+                continue
+            known = [item for item in candidates if item[2]]
+            if known:
+                counts: dict[str, int] = {}
+                for key in _PENDING_JOURNALS:
+                    owner = _journal_owner(key)
+                    if owner:
+                        counts[owner] = counts.get(owner, 0) + 1
+                oldest: dict[str, tuple[str, _PendingJournal, str]] = {}
+                for item in known:
+                    current = oldest.get(item[2])
+                    if current is None or order[item[0]] < order[current[0]]:
+                        oldest[item[2]] = item
+                chosen = min(
+                    oldest.values(),
+                    key=lambda item: (-counts.get(item[2], 0), order[item[0]]),
+                )
+            else:
+                chosen = min(candidates, key=lambda item: order[item[0]])
+            stale_key, stale, _owner = chosen
             dropped = len(stale.ops)
             del _PENDING_JOURNALS[stale_key]
+            return stale_key, dropped, "消息" if only_adds else "操作"
+        return None
+    finally:
+        for _, stale, _ in held:
             stale.lock.release()
-            return stale_key, dropped, "操作"
-    return None
 
 
 @contextmanager
@@ -894,7 +944,7 @@ def _pending_journal(key: str) -> Iterator[_PendingJournal]:
                 _PENDING_JOURNALS[key] = journal
         if evicted is not None:
             logger.warning(
-                "短期记忆故障操作日志过多，丢弃最旧会话（%s）的 %s 条待重放%s",
+                "短期记忆故障操作日志过多，丢弃会话（%s）的 %s 条待重放%s",
                 evicted[0],
                 evicted[1],
                 evicted[2],

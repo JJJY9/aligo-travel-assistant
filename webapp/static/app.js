@@ -8092,7 +8092,7 @@ async function runKbDedupe() {
       return;
     }
     const ok = window.confirm(
-      `将删除 ${planned} 条重复片段（${Number(preview.groups || 0)} 组，每组保留最早一条）。继续？`,
+      `将删除 ${planned} 条重复片段（${Number(preview.groups || 0)} 组，每组保留最早一条）。${KB_SHARED_NOTE}继续？`,
     );
     if (!ok) {
       // 取消不覆盖之前的结果，但被本次动作作废的「进行中」文案必须清掉
@@ -8301,7 +8301,7 @@ async function removeKnowledgeDocument(doc) {
     : legacyParts
       ? `旧版多分片记录中的这一片（#${docId}，共 ${parts} 片，其余分片需逐条删除）`
       : `知识片段 #${docId}`;
-  if (!window.confirm(`删除${label}？`)) return;
+  if (!window.confirm(`删除${label}？${KB_SHARED_NOTE}`)) return;
   if (state.kbDeleting.has(docId)) return;
   state.kbDeleting.add(docId);
   const row = els.kbList.querySelector(`.kb-row[data-id="${docId}"]`);
@@ -8733,6 +8733,12 @@ const KB_IMPORT_MAX_BYTES = 50 * 1024 * 1024;
 // 预览接口一次提交整份文档（2MB 请求体上限）：超出的文件跳过预览，
 // 直接按条数确认后分批导入（重复项在导入时仍会被跳过）
 const KB_IMPORT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
+// 知识库没有用户维度（服务端 /api/knowledge* 不接收 user_id）：任何账号
+// 导入的片段对所有账号可见、可编辑、可删除、可导出。写操作确认框必须与
+// 备份恢复路径（「合并到共享知识库」）同口径披露，避免用户把个人资料
+// 当私有内容写入
+const KB_SHARED_NOTE =
+  "（知识库为所有账号共享：任何账号都可查看、编辑、删除或导出）";
 
 // 服务端按请求重组多分片文档：同组的全部片段必须落在同一个请求里，
 // 否则一篇文档会被拆成几段分别导入（内容截断）。同组片段在导出中
@@ -8884,6 +8890,7 @@ async function importKnowledgeFile() {
     } else {
       confirmText += "（文件较大，已跳过导入前预览；重复项会在导入时自动跳过）";
     }
+    confirmText += KB_SHARED_NOTE;
     // 预览期间面板被关闭：不再弹确认，更不能在看不见的界面里写库
     // 只看记忆面板本身：快捷键浮层打开时 isModalOpen() 也为真，
     // 面板已关仍会弹确认并在看不见的界面里写库

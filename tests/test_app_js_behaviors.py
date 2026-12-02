@@ -1386,6 +1386,16 @@ def test_knowledge_import_all_invalid_reports_unrecovered():
     print("✓ 知识导入全部无效时提示备份未能恢复（与 CLI 同口径）")
 
 
+def test_knowledge_shared_disclosure_in_confirmations():
+    """知识库全局共享：导入 / 删除 / 清理重复确认必须披露跨账号影响。"""
+    data = _run_harness("kbSharedDisclosure")
+    for key in ("import_confirm", "delete_confirm", "dedupe_confirm"):
+        texts = data[key]
+        assert texts, (key, data)
+        assert all("知识库为所有账号共享" in text for text in texts), (key, texts)
+    print("✓ 知识库共享披露出现在导入 / 删除 / 去重确认")
+
+
 def test_knowledge_delete_legacy_parts_without_group():
     """旧版多分片（有 parts 无 group）单条删除：不能带 group=1（服务端 400）。"""
     data = _run_harness("kbDelete")
@@ -2561,6 +2571,7 @@ if __name__ == "__main__":
     test_reconcile_confirms_after_open_session()
     test_knowledge_import_skip_summary_distinguishes_conflicts()
     test_knowledge_import_all_invalid_reports_unrecovered()
+    test_knowledge_shared_disclosure_in_confirmations()
     test_knowledge_delete_legacy_parts_without_group()
     test_knowledge_group_delete_syncs_local_rows_on_refresh_failure()
     test_kb_dedupe_success_removes_rows_locally()
