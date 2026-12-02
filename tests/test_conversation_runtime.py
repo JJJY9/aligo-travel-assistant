@@ -139,6 +139,26 @@ def _make_runtime():
     return runtime, memory
 
 
+def test_elapsed_uses_monotonic_clock(monkeypatch):
+    """回合耗时用单调时钟：墙钟回拨不能产生负值或虚高耗时。"""
+    import types
+
+    runtime, _memory = _make_runtime()
+    ticks = iter([1000.0, 1060.0])
+    monkeypatch.setattr(
+        "agents.conversation.time",
+        types.SimpleNamespace(
+            perf_counter=lambda: next(ticks),
+            monotonic=time.monotonic,
+            time=lambda: 940.0,
+        ),
+    )
+    result = asyncio.run(runtime.ask("你好"))
+    assert result["elapsed"] == 60.0, result["elapsed"]
+    assert result["elapsed"] >= 0
+    print("✓ 回合耗时使用单调时钟")
+
+
 def test_ask_runs_memory_io_off_event_loop():
     """reload / 偏好 / 最近对话 / 两次 add_message 都不能在事件循环线程执行。"""
     runtime, memory = _make_runtime()
@@ -628,7 +648,14 @@ def test_ask_releases_half_open_probe_on_early_failure(monkeypatch):
     from utils.errors import MemoryPersistenceError
 
     times = {"now": 100.0}
-    monkeypatch.setattr("utils.circuit_breaker.time.monotonic", lambda: times["now"])
+    # 模块作用域替换：asyncio 事件循环的 time() 动态读 stdlib
+    # time.monotonic，直接补丁全局属性会冻结事件循环定时器（等待即挂起）
+    import types
+
+    monkeypatch.setattr(
+        "utils.circuit_breaker.time",
+        types.SimpleNamespace(monotonic=lambda: times["now"], time=time.time),
+    )
     breaker = CircuitBreaker(
         failure_threshold=1, recovery_timeout_sec=60, half_open_successes=2
     )
@@ -2572,6 +2599,11 @@ if __name__ == "__main__":
         test_summary_injection_neutralized_in_system_message()
         test_ask_survives_memory_snapshot_shape()
         test_ask_releases_half_open_probe_on_early_failure(mp)
+    finally:
+        mp.undo()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_elapsed_uses_monotonic_clock(mp)
     finally:
         mp.undo()
     test_parse_failure_is_user_facing_error()

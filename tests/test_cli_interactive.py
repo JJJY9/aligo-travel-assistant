@@ -632,7 +632,18 @@ def test_process_query_releases_probe_on_early_failure(monkeypatch):
     )
     breaker.record_failure()
     real_monotonic = cb_module.time.monotonic
-    monkeypatch.setattr(cb_module.time, "monotonic", lambda: real_monotonic() + 61)
+    # 模块作用域替换：asyncio 事件循环的 time() 动态读 stdlib
+    # time.monotonic，直接补丁全局属性会冻结事件循环定时器
+    import time
+    import types
+
+    monkeypatch.setattr(
+        cb_module,
+        "time",
+        types.SimpleNamespace(
+            monotonic=lambda: real_monotonic() + 61, time=time.time
+        ),
+    )
     agent.circuit_breaker = breaker
 
     async def boom(user_input=""):

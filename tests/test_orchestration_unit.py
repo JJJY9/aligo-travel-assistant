@@ -146,7 +146,17 @@ def test_turn_budget_stops_next_batch(monkeypatch):
     from utils.llm_resilience import RetryBudgetExhausted
 
     times = {"now": 100.0}
-    monkeypatch.setattr(oa.time, "monotonic", lambda: times["now"])
+    # 只替换模块属性（不回写 stdlib time）：asyncio 定时器与预算判断共用
+    # 全局单调时钟，直接补丁会让事件循环的等待永不返回
+    import types
+
+    from utils import llm_resilience
+
+    fake_time = types.SimpleNamespace(
+        monotonic=lambda: times["now"], perf_counter=time.perf_counter
+    )
+    monkeypatch.setattr(oa, "time", fake_time)
+    monkeypatch.setattr(llm_resilience, "time", fake_time)
 
     class First(_StubAgent):
         async def reply(self, x):
@@ -178,7 +188,15 @@ def test_run_agent_retry_respects_turn_deadline(monkeypatch):
     import agents.orchestration_agent as oa
 
     times = {"now": 99.0}
-    monkeypatch.setattr(oa.time, "monotonic", lambda: times["now"])
+    import types
+
+    from utils import llm_resilience
+
+    fake_time = types.SimpleNamespace(
+        monotonic=lambda: times["now"], perf_counter=time.perf_counter
+    )
+    monkeypatch.setattr(oa, "time", fake_time)
+    monkeypatch.setattr(llm_resilience, "time", fake_time)
 
     class Flaky(_StubAgent):
         async def reply(self, x):
@@ -3618,6 +3636,9 @@ def test_update_memory_matches_slash_date_history_row():
     assert _trip_date("2026-W45") == "2026-11-02"
     assert _trip_date("2026-W45-1T10:00:00") == "2026-11-02"
     assert _trip_date("2026-W99-1") == ""
+    # 未补零日号 + 时间（时间数字落在第 11 个字符）按日期归一，不再丢弃
+    assert _trip_date("2026-12-1 09:00") == "2026-12-01"
+    assert _trip_date("2026-12-1T09:00") == "2026-12-01"
     # 身份日期只认完整 YYYY-MM-DD：带时间后缀 / 基本格式 / 非法日历日与
     # 状态 / 统计 / 存储去重同口径按无日期处理
     assert _trip_identity_date("2026-03-12T10:00:00") == ""

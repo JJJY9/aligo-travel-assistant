@@ -194,7 +194,9 @@ class ConversationRuntime:
              "elapsed": 秒, "persisted": 是否已写入长期记忆}
         """
         rc = RESILIENCE_CONFIG
-        start = time.time()
+        # 回合耗时用单调时钟：墙钟在回合中被校时 / 回拨会得到负值或虚高
+        # 耗时（同结构内逐智能体 duration 与超时预算都用单调时钟）
+        start = time.perf_counter()
         usage_before = self._usage_snapshot()
 
         # 半开状态下 raise_if_open 会占用唯一的试探名额。本轮若在真正调用
@@ -500,7 +502,7 @@ class ConversationRuntime:
             ]
             usage = self._drain_unsettled_usage(self._usage_delta(usage_before))
             usage_value = usage
-            elapsed = round(time.time() - start, 2)
+            elapsed = round(time.perf_counter() - start, 2)
             meta = build_turn_meta(
                 intention_data,
                 result_data,

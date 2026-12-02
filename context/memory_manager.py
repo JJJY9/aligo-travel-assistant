@@ -30,7 +30,7 @@ from utils.log_redact import redact_secret
 from utils.metrics import REQUEST_METRICS
 from utils.preference_values import preference_prompt_lines
 from utils.prompt_safety import bounded_prompt_text, neutralize_prompt_text
-from utils.timestamps import to_aware
+from utils.timestamps import chronological_key, to_aware
 from utils.trip_sort import normalized_date_key, trip_sort_key
 from utils.turn_meta import strip_turn_meta
 
@@ -553,6 +553,14 @@ class MemoryManager:
         # 才能在长期记忆回填 / 故障重放与实时副本之间对齐
         user_ts = self._pop_staged_user_timestamp(user_content)
         assistant_ts = datetime.now().isoformat()
+        # 后端在「用户暂存时间戳晚于助手时间戳」（回合中墙钟回拨 / 参数
+        # 颠倒）时会把助手钳到用户再落库；这里先按同一口径钳平，保证
+        # last_turn_assistant_timestamp 与短期副本等于真实落库值——否则
+        # done 事件的完成时刻与刷新后的历史时间相差一个回拨量
+        if user_ts is not None and chronological_key(user_ts) > chronological_key(
+            assistant_ts
+        ):
+            assistant_ts = user_ts
         committed = self.long_term.add_chat_turn(
             user_content,
             assistant_content,

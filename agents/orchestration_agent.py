@@ -34,7 +34,7 @@ from utils.agent_names import canonical_agent_name
 from utils.access_log import _safe_log_text
 from utils.skill_loader import skill_name_forms
 from utils.daemon_executor import DaemonThreadPoolExecutor
-from utils.entity_normalize import normalize_city
+from utils.entity_normalize import normalize_city, strip_clock_suffix
 from utils.json_safe import sanitize_json, strip_nul
 from utils.log_redact import redact_paths, redacted_exc_text
 from utils.llm_resilience import (
@@ -385,6 +385,9 @@ def _trip_date(value: Any) -> str:
     text = _as_text(value).strip()
     if not text:
         return ""
+    # 带时间的日期先剥离时间段：未补零日号 + 时间（2026-12-1 09:00）会
+    # 被下面的 index-10 守卫误判为「多一位日号」而整字段丢弃
+    text = strip_clock_suffix(text)
     # 末尾紧跟数字的串（2026-11-100）是写错位的日期：strptime(text[:10])
     # 会把它静默改写成 10 号（与 entity_normalize._parse_iso 同一守卫）
     if len(text) > 10 and text[10].isdigit():

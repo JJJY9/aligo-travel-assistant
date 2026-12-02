@@ -121,6 +121,49 @@ def test_persist_turn_reuses_staged_timestamps():
     print("✓ 落库沿用暂存时间戳（短期/长期内容指纹一致）")
 
 
+def test_persist_turn_reports_backend_clamped_timestamp(monkeypatch):
+    """后端钳平助手时间戳后，上报值与短期副本必须等于真实落库值。
+
+    回合进行中墙钟回拨（DST 回拨 / NTP 步进）时，用户暂存时间戳可能晚于
+    助手落库时刻：两个后端都会把助手钳到用户，但钳平值必须回传给
+    MemoryManager——否则流式 done 事件与刷新后的历史显示相差一个回拨量，
+    短期副本的内容指纹也与长期记忆对不上。
+    """
+    from datetime import datetime
+
+    from context.short_term_memory import message_content_id
+
+    class _FrozenDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat("2026-10-25T02:00:15")
+
+    manager = MemoryManager("u-clamp", "s1", storage_path=tempfile.mkdtemp())
+    user_ts = manager.stage_message(
+        "user", "问题", timestamp="2026-10-25T02:59:50"
+    )
+    assert user_ts == "2026-10-25T02:59:50"
+    monkeypatch.setattr("context.memory_manager.datetime", _FrozenDT)
+    manager.persist_turn("问题", "回答")
+    history = manager.long_term.get_chat_history(session_id="s1")
+    assert [m["role"] for m in history] == ["user", "assistant"], history
+    assert history[0]["timestamp"] == history[1]["timestamp"] == user_ts, (
+        "后端必须按用户时间戳钳平，保证问答顺序"
+    )
+    assert manager.last_turn_assistant_timestamp == history[-1]["timestamp"], (
+        "运行层上报的完成时刻必须等于真实落库值"
+    )
+    shadow = manager.short_term.get_recent_context()
+    assistants = [m for m in shadow if m["role"] == "assistant"]
+    assert assistants and assistants[-1]["timestamp"] == history[-1]["timestamp"], (
+        "短期助手副本与落库共享同一时间戳"
+    )
+    assert message_content_id(assistants[-1]) == message_content_id(history[-1]), (
+        "短期副本与长期记忆的内容指纹一致"
+    )
+    print("✓ 后端钳平后的助手时间戳回传（上报 / 短期副本 / 落库一致）")
+
+
 def test_persist_turn_does_not_rebuild_snapshot_store(monkeypatch):
     """JSON 后端的 persist_turn 不重建实例：写锁内重载已足够。"""
     from context.long_term_memory import LongTermMemory as StoreClass
@@ -611,6 +654,11 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_persist_turn_reuses_staged_timestamps()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_persist_turn_reports_backend_clamped_timestamp(_mp)
+    finally:
+        _mp.undo()
     test_persist_turn_veto_skips_assistant_stage()
     _mp = pytest.MonkeyPatch()
     try:

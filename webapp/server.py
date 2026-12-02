@@ -5528,6 +5528,9 @@ def _group_sessions(
     # 历史，原实现对同一个最新时间戳反复 fromisoformat，几十万条消息时 CPU
     # 直接翻倍
     updated_keys: dict[str, Any] = {}
+    # 全部消息都晚于 future_cutoff 的会话：updated_at 保持空串（既有契约，
+    # 排最后），另记标记供前端归入「未来」分组
+    future_seen: set[str] = set()
     # 未来时间戳（导入 / 备份恢复允许超前，年份上限 2100）不参与「最近
     # 更新」：与存储层「最近 N 条」窗口（now + 1h 上界）同一口径。否则
     # 一条 2030 年的导入消息会让会话永久置顶，且此后真实消息永远无法把
@@ -5554,6 +5557,7 @@ def _group_sessions(
             parsed_key = _cached_chronological_key(tz_epoch, timestamp)
             # 未来异常时间戳不参与最近更新（非法 / 空键仍按原行为参与）
             if parsed_key and parsed_key > future_cutoff:
+                future_seen.add(str(session_id))
                 # 记录最早被排除的时间戳：时钟推进到 future_cutoff 达到
                 # 它时聚合结果会变，缓存必须在那之前失效
                 if future_boundary is not None and (
@@ -5583,6 +5587,14 @@ def _group_sessions(
                     entry["snippet"] = snippet
                     # 会话内消息序号（0 起），供前端打开会话时定位到命中消息
                     entry["match_index"] = entry["message_count"] - 1
+
+    # 只有未来消息的会话：updated_at 保持空串（既有排序契约），
+    # 标记 future 让前端归入「未来」分组——此前空串被前端当成「更早」，
+    # README 承诺的「未来」分组永不出现
+    for future_session_id in future_seen:
+        future_entry = grouped.get(future_session_id)
+        if future_entry is not None and not future_entry["updated_at"]:
+            future_entry["future"] = True
 
     if live_session_ids is not None:
         # 聚合后的会话集合即列表可见集合（已按 None / 空白串 / 保留字过滤），
@@ -9519,6 +9531,13 @@ def create_app(model: Any = None) -> FastAPI:
             "session_id": session.session_id,
             **_json_safe_value(result),
         }
+        # assistant_timestamp 来自 MemoryManager（naive 服务器本地串）：与流式
+        # done 事件、刷新后会话历史（均已归一为带偏移 ISO）同口径。否则脚本
+        # 客户端按自身时区解释会出现数小时偏差，幂等缓存回放的也是 naive 形状
+        if response_payload.get("assistant_timestamp"):
+            response_payload["assistant_timestamp"] = _aware_timestamp_text(
+                response_payload["assistant_timestamp"]
+            )
         if idem_key is not None:
             _remember_idempotent(
                 state.idempotency,

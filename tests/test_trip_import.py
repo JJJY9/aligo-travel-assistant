@@ -1030,6 +1030,77 @@ def test_ics_timed_end_inclusive_except_midnight():
     print("✓ ICS DATE-TIME 结束时刻含尾，仅 00:00 排他")
 
 
+def test_ics_duration_with_timed_start_keeps_full_end_day():
+    """DATE-TIME 起点 + 纯日 / 周 DURATION：结束时刻含尾，与等价 DTEND 一致。"""
+    def event(start: str, duration: str) -> str:
+        return (
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n"
+            f"DTSTART:{start}\nDURATION:{duration}\n"
+            "SUMMARY:客户会议\n"
+            "END:VEVENT\nEND:VCALENDAR\n"
+        )
+
+    rows, _ = parse_trips_ics(event("20261110T090000", "P2D"))
+    assert rows[0]["end_date"] == "2026-11-12", "定时起点的 P2D 不能少一天"
+    rows, _ = parse_trips_ics(event("20261110T090000", "P1D"))
+    assert rows[0]["end_date"] == "2026-11-11"
+    rows, _ = parse_trips_ics(event("20261110T090000", "P1W"))
+    assert rows[0]["end_date"] == "2026-11-17"
+    rows, _ = parse_trips_ics(event("20261110T090000", "PT48H"))
+    assert rows[0]["end_date"] == "2026-11-12"
+
+    def date_event(duration: str) -> str:
+        return (
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n"
+            "DTSTART;VALUE=DATE:20261110\n"
+            f"DURATION:{duration}\n"
+            "SUMMARY:全天会议\n"
+            "END:VEVENT\nEND:VCALENDAR\n"
+        )
+
+    # 全天（VALUE=DATE）起点仍按排他日期口径减一天
+    rows, _ = parse_trips_ics(date_event("P2D"))
+    assert rows[0]["end_date"] == "2026-11-11"
+    rows, _ = parse_trips_ics(date_event("P2DT5H"))
+    assert rows[0]["end_date"] == "2026-11-12"
+    print("✓ ICS 定时起点 + 纯日/周时长结束日含尾")
+
+
+def test_ics_inverted_dtend_warns_instead_of_silent_drop():
+    """DTEND 能解析但早于 DTSTART：按单日导入并提示，不静默截断。"""
+    def event(start: str, end: str) -> str:
+        return (
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n"
+            f"DTSTART;VALUE=DATE:{start}\n"
+            f"DTEND;VALUE=DATE:{end}\n"
+            "SUMMARY:北京 → 上海（出差）\n"
+            "END:VEVENT\nEND:VCALENDAR\n"
+        )
+
+    rows, errors = parse_trips_ics(event("20261210", "20261208"))
+    assert len(rows) == 1
+    assert rows[0]["end_date"] == ""
+    warnings = getattr(errors, "warnings", [])
+    assert len(warnings) == 1 and "DTEND" in warnings[0][1], warnings
+
+    # DATE-TIME 写反同样告警
+    timed = (
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\n"
+        "DTSTART:20261210T180000\nDTEND:20261210T090000\n"
+        "SUMMARY:写反的会议\n"
+        "END:VEVENT\nEND:VCALENDAR\n"
+    )
+    rows, errors = parse_trips_ics(timed)
+    assert rows[0]["end_date"] == ""
+    assert len(getattr(errors, "warnings", [])) == 1
+
+    # 合法的多日事件不产生告警
+    rows, errors = parse_trips_ics(event("20261208", "20261210"))
+    assert rows[0]["end_date"] == "2026-12-09"
+    assert not getattr(errors, "warnings", [])
+    print("✓ ICS 倒置 DTEND 告警而不静默截断")
+
+
 def test_csv_formula_guard_roundtrip():
     """公式注入防护前导引号在导入端还原，含已有引号的值也可逆。"""
     from utils.trip_export import render_trips_csv
@@ -2213,6 +2284,8 @@ if __name__ == "__main__":
     test_ics_unfold_long_line_is_linear()
     test_ics_collects_invalid_events()
     test_ics_unparsable_dtend_warns_instead_of_silent_drop()
+    test_ics_duration_with_timed_start_keeps_full_end_day()
+    test_ics_inverted_dtend_warns_instead_of_silent_drop()
     test_ics_external_summary_fallback()
     test_ics_summary_balanced_full_width_parens()
     test_ics_unescape_preserves_unknown_escapes()

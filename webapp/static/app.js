@@ -3317,6 +3317,7 @@ function historyRenderSignature() {
       session.archived ? 1 : 0,
       session.snippet || "",
       session.match_index === undefined ? "" : session.match_index,
+      session.future ? 1 : 0,
     ]),
   });
 }
@@ -3422,7 +3423,12 @@ function renderHistory() {
 
     const groups = new Map();
     regular.forEach((session) => {
-      const label = dateGroupLabel(session.updated_at);
+      // 只有未来消息的会话：后端 updated_at 为空（不参与置顶 / 排序），
+      // 用 future 标记归入「未来」组而不是落进「更早」
+      const label =
+        session.future === true
+          ? "未来"
+          : dateGroupLabel(session.updated_at);
       if (!groups.has(label)) groups.set(label, []);
       groups.get(label).push(session);
     });

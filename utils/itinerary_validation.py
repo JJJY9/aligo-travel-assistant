@@ -125,6 +125,47 @@ _DURATION_RE = re.compile(
 _WEEK_DURATION_RE = re.compile(
     r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十]+)\s*(?:周|个?星期|个?礼拜)"
 )
+# 裸「N日」消歧（20日左右出发 / 我5日出发 vs 去杭州5日 / 往返5日）：
+# 前缀剥掉代词与计划类填充词后落在句首 / 句读边界、后缀剥掉模糊词后以
+# 日期动词开头，日号才按日期语义跳过而不是计为行程天数
+_DATE_FILLERS = (
+    "我们", "你们", "他们", "大家", "本人",
+    "预计", "计划", "打算", "准备", "安排",
+    "大约", "大概", "约", "就", "于", "在",
+    "我", "你", "您", "他", "她",
+)
+_DATE_FUZZY_SUFFIXES = ("左右", "前后", "上下", "大约", "大概", "约")
+_DATE_VERB_PREFIXES = (
+    "返回", "回程", "返程", "回到", "回来", "回",
+    "出发", "抵达", "到", "至", "去", "飞", "离",
+    "开始", "入住",
+)
+
+
+def _bare_day_is_date(prefix: str, suffix: str) -> bool:
+    """无「N月」前置的裸「N日」是否出现在日期位置。
+
+    「20日左右出发」「我5日出发去杭州」的日号是日期；「去杭州5日」
+    「往返5日」「出差5日回北京」的前缀不是句读边界，按行程天数处理。
+    """
+    head = prefix
+    changed = True
+    while changed:
+        changed = False
+        for word in _DATE_FILLERS:
+            if head.endswith(word):
+                head = head[: -len(word)].rstrip()
+                changed = True
+                break
+    if head and head[-1] not in "，,、；;。. \t\n和与及":
+        return False
+    tail = suffix
+    for word in _DATE_FUZZY_SUFFIXES:
+        if tail.startswith(word):
+            tail = tail[len(word):].lstrip()
+            break
+    return tail.startswith(_DATE_VERB_PREFIXES)
+
 # 必去项里混入的天数 / 预算片段：截断后再清洗动词后缀
 _MUST_SEE_DURATION_RE = re.compile(
     r"(?:\d+(?:\.\d+)?|[0-9一二两三四五六七八九十]+)\s*[天日].*$"
@@ -496,6 +537,12 @@ def _text_duration(text: str) -> int | None:
         if prefix.endswith(("玩", "待", "住", "停留", "游玩", "旅游", "行程")):
             preferred = number
             break
+        # 日期语义的裸「N日」（无「N月」前置）：日号落在句首 / 句读边界且
+        # 后接出发 / 返回等日期动词时不是行程天数
+        if match.group(0).strip().endswith("日") and _bare_day_is_date(
+            prefix, suffix
+        ):
+            continue
         # 日期语义的裸「N日」：句内已有「N月N日」，且前缀是句读 / 空格 /
         # 并列连接词、后缀是返回 / 出发等日期动词时，不是行程天数
         if (

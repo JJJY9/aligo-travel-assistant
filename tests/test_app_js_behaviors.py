@@ -1947,6 +1947,12 @@ def test_time_labels_and_assistant_timestamp():
     assert len(data["fallback"]) == 5 and data["fallback"][2] == ":", (
         "旧服务端不带时间戳时回退完成时刻（HH:MM）"
     )
+    assert data["futureGroup"] == "未来", (
+        "只有未来消息的会话必须归入「未来」组（README 承诺）"
+    )
+    assert data["dirtyGroup"] == "更早", (
+        "无 future 标记的空 updated_at 仍按「更早」"
+    )
     print("✓ 未来日期分组与流式气泡时间戳")
 
 

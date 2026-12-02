@@ -721,7 +721,8 @@ class AligoCLI:
 
         from utils.json_safe import sanitize_json
 
-        start_time = time.time()
+        # 回合耗时用单调时钟：墙钟在回合中被校时 / 回拨会得到负值或虚高耗时
+        start_time = time.perf_counter()
         usage_before = self.model.usage.snapshot() if hasattr(self.model, "usage") else None
 
         # ---------- 仅新增：熔断检查 ----------
@@ -970,7 +971,7 @@ class AligoCLI:
             usage_delta = self._drain_unsettled_usage(
                 self._usage_delta(usage_before)
             )
-            elapsed = time.time() - start_time
+            elapsed = time.perf_counter() - start_time
             if usage_delta is not None:
                 delta_calls = usage_delta["calls"]
                 if delta_calls > 0:
@@ -1956,17 +1957,22 @@ class AligoCLI:
                 if len(content) > 100:
                     content = content[:100] + "..."
 
-                # 格式化时间
+                # 格式化时间：与 sessions / session-show 同一稳健解析
+                # （3.10 不接受 Z / +0800 / 基本格式）；aware 值先换算本地
+                # 时区，不能把 UTC 墙钟原样显示成东八区时刻
                 timestamp = msg.get("timestamp", "")
+                time_str = ""
                 if timestamp:
-                    from datetime import datetime
+                    from utils.timestamps import parse_iso_datetime
+
                     try:
-                        dt = datetime.fromisoformat(timestamp)
-                        time_str = dt.strftime("%H:%M:%S")
-                    except Exception:
+                        dt = parse_iso_datetime(str(timestamp))
+                        if dt is not None:
+                            if dt.tzinfo is not None:
+                                dt = dt.astimezone()
+                            time_str = dt.strftime("%H:%M:%S")
+                    except (OverflowError, OSError, ValueError):
                         time_str = ""
-                else:
-                    time_str = ""
 
                 dialogue_table.add_row(
                     _table_cell(role_name),

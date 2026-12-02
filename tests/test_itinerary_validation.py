@@ -1048,6 +1048,32 @@ def test_return_date_is_not_duration():
     print("✓ 返程日期不当作行程天数")
 
 
+def test_bare_departure_day_is_not_duration():
+    """无「N月」前置的裸「N日」在日期位置（20日左右出发）不是行程天数。"""
+    assert "duration_days" not in extract_requirements(
+        "20日左右出发去北京", {"destination": "北京"}
+    )
+    assert "duration_days" not in extract_requirements(
+        "我5日出发去杭州出差",
+        {"destination": "杭州", "start_date": "2026-12-05"},
+    )
+    assert "duration_days" not in extract_requirements(
+        "5日返回北京"
+    )
+    # 时长写法必须保持原判
+    assert extract_requirements("去杭州3日游")["duration_days"] == 3
+    assert extract_requirements("共2日")["duration_days"] == 2
+    assert extract_requirements("往返5日")["duration_days"] == 5
+    assert extract_requirements("玩3日")["duration_days"] == 3
+    assert extract_requirements("停留5日左右")["duration_days"] == 5
+    assert extract_requirements("出差5日回北京")["duration_days"] == 5
+    assert "duration_days" not in extract_requirements("3月4日出发，5日返回")
+    assert "duration_days" not in extract_requirements("5日到7日")
+    assert "duration_days" not in extract_requirements("第一天")
+    assert extract_requirements("我5日出发，玩3天")["duration_days"] == 3
+    print("✓ 裸出发日号不误判为行程天数")
+
+
 def test_daily_plans_dict_sorted_by_day_number():
     """字典形态 daily_plans 按数值日序校验（10 不排在 2 前面）。"""
     from utils.itinerary_validation import _daily_plans
@@ -1173,6 +1199,7 @@ if __name__ == "__main__":
     test_budget_arabic_wan_tail_digit()
     test_negation_not_only_words_are_positive()
     test_return_date_is_not_duration()
+    test_bare_departure_day_is_not_duration()
     test_daily_plans_dict_sorted_by_day_number()
     test_render_activity_keys_shared_with_validation()
     print("\n全部通过")

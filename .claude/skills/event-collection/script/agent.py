@@ -633,6 +633,11 @@ def _missing_contradicts_substantive(
 
 def _normalize_event_date(text: str) -> str | None:
     """中文 / 斜杠日期归一为 ISO；非法日历日返回 None（字段置 null）。"""
+    from utils.entity_normalize import strip_clock_suffix
+
+    # 带时间的日期（2026-12-1 09:00 / 2026年12月1日 09:00）先剥离时间段：
+    # 不剥离时未补零日号会被下面的 index-10 守卫误判为多一位日号
+    text = strip_clock_suffix(text)
     match = _DATE_TEXT_RE.fullmatch(text)
     if match:
         year, month, day = (int(part) for part in match.groups())
