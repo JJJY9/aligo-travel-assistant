@@ -1760,6 +1760,39 @@ def test_empty_short_term_backfills_current_session_history():
     print("✓ 短期记忆为空时从长期记忆回填本会话上下文并写回")
 
 
+def test_backfill_failure_logs_redacted_warning(caplog):
+    """回填读失败降级为无历史时必须有脱敏 WARNING（默认 INFO 可见）。"""
+    import logging
+
+    runtime, memory = _make_runtime()
+
+    class _EmptyShortTerm:
+        def get_recent_context(self, n_turns=5):
+            return []
+
+        def add_message(self, role, content, metadata=None, timestamp=None):
+            pass
+
+    class _FailingLongTerm:
+        def get_preference(self):
+            return {}
+
+        def get_chat_history(self, **kwargs):
+            raise RuntimeError(
+                "could not connect: postgresql://alice:S3cr3tPw@db.internal:5432/aligo"
+            )
+
+    memory.short_term = _EmptyShortTerm()
+    memory.long_term = _FailingLongTerm()
+    with caplog.at_level(logging.WARNING, logger="agents.conversation"):
+        asyncio.run(runtime.ask("帮我看下行程"))
+    text = caplog.text
+    assert "回填本会话历史失败" in text, text
+    assert "S3cr3tPw" not in text, text
+    assert "postgresql://***@" in text, text
+    print("✓ 回填失败记脱敏 WARNING")
+
+
 def test_backfill_window_follows_short_term_capacity_and_drops_orphan():
     """回填深度跟随短期容量（max_turns×2），奇数历史的孤立助手消息丢弃。"""
     runtime, memory = _make_runtime()
@@ -2553,6 +2586,7 @@ if __name__ == "__main__":
     _shim = _caplog_shim.CaplogShim()
     try:
         test_memory_commit_failure_log_is_redacted(_shim)
+        test_backfill_failure_logs_redacted_warning(_shim)
     finally:
         _shim.close()
     test_deferred_memory_committed_after_successful_persist()

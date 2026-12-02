@@ -148,6 +148,80 @@ def test_missing_skills_root(monkeypatch, tmp_path):
     print("✓ 技能目录缺失时注册器为空")
 
 
+def _collect_registry_warnings(monkeypatch, skills_root: Path, level: int):
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("agents.lazy_agent_registry")
+    handler = _Collect()
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(level)
+    try:
+        monkeypatch.setattr(
+            lazy_agent_registry, "resolve_skills_root", lambda: skills_root
+        )
+        LazyAgentRegistry(model="fake-model", cache={})
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    return records
+
+
+def test_missing_skills_root_logs_warning_without_console(monkeypatch):
+    """Web 侧（无控制台）目录缺失必须落 WARNING：默认 INFO 才能看到根因。"""
+    import logging
+
+    root = Path(tempfile.mkdtemp()) / "missing"
+    records = _collect_registry_warnings(monkeypatch, root, logging.DEBUG)
+    warnings = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+    assert any("not found" in m for m in warnings), warnings
+    assert all("[yellow]" not in m and "[/yellow]" not in m for m in warnings)
+    print("✓ 无控制台时技能目录缺失记 WARNING（无 Rich 标记）")
+
+
+def test_empty_skills_root_logs_warning_without_console(monkeypatch):
+    """目录存在但无技能同样 WARNING，且提示 ALIGO_SKILLS_DIR。"""
+    import logging
+
+    root = Path(tempfile.mkdtemp())
+    records = _collect_registry_warnings(monkeypatch, root, logging.DEBUG)
+    warnings = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+    assert any(
+        "no loadable skills" in m and "ALIGO_SKILLS_DIR" in m for m in warnings
+    ), warnings
+    print("✓ 无控制台时空技能目录记 WARNING")
+
+
+def test_failure_with_injected_console_redacts_traceback(monkeypatch):
+    """CLI 注入控制台时栈保留，但 API Key 与本机路径必须先脱敏。"""
+    import contextlib
+
+    from rich.console import Console
+
+    secret_source = (
+        "raise RuntimeError('Incorrect API key provided: "
+        "sk-abcdefghijklmnop1234 at C:/Users/SecretUser/keys.txt')\n"
+    )
+    registry = _registry(monkeypatch, {"leaky": secret_source})
+    registry.console = Console(file=io.StringIO(), force_terminal=False)
+    registry._console_injected = True
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        with pytest.raises(RuntimeError):
+            registry["leaky"]
+    output = err.getvalue()
+    assert "sk-abcdefghijklmnop1234" not in output, output
+    assert "SecretUser" not in output, output
+    assert "Traceback" in output, "栈仍应保留以便排查"
+    print("✓ CLI 注入控制台时加载失败栈已脱敏")
+
+
 def test_import_failure_propagates(monkeypatch):
     registry = _registry(monkeypatch, {"broken": _BROKEN_SOURCE})
     with pytest.raises(RuntimeError, match="boom at import"):
@@ -530,6 +604,9 @@ if __name__ == "__main__":
         test_unknown_agent,
         test_import_failure_propagates,
         test_failure_without_console_logs_and_stays_quiet,
+        test_missing_skills_root_logs_warning_without_console,
+        test_empty_skills_root_logs_warning_without_console,
+        test_failure_with_injected_console_redacts_traceback,
         test_missing_agent_class,
         test_keys_include_legacy_names,
         test_names_resolve_case_insensitively,

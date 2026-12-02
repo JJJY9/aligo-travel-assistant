@@ -1385,8 +1385,10 @@ class ConversationRuntime:
                     and recent[0].get("role") == "assistant"
                 ):
                     recent = recent[1:]
-            except Exception:  # noqa: BLE001 - 回填失败按无历史继续
-                logger.debug("回填本会话历史失败", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - 回填失败按无历史继续
+                logger.warning(
+                    "回填本会话历史失败，本轮上下文降级: %s", redacted_exc_text(exc)
+                )
                 recent = []
             if recent:
                 # 回填必须写回短期记忆：编排器 _prepare_context 直接读
@@ -1453,8 +1455,11 @@ class ConversationRuntime:
                         # 以 Redis 真实内容校正影子缓存
                         if callable(seed):
                             seed(recent)
-                except Exception:  # noqa: BLE001 - 写回失败不影响本轮
-                    logger.debug("回填历史写回短期记忆失败", exc_info=True)
+                except Exception as exc:  # noqa: BLE001 - 写回失败不影响本轮
+                    logger.warning(
+                        "回填历史写回短期记忆失败，本轮上下文降级: %s",
+                        redacted_exc_text(exc),
+                    )
         return preferences, recent
 
     async def _call_with_resilience(

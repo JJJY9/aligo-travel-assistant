@@ -75,14 +75,22 @@ class LazyAgentRegistry:
             "event_collection": "event-collection"
         }
 
-    def _say(self, text: str) -> None:
+    def _say(
+        self,
+        text: str,
+        *,
+        log_level: int = logging.DEBUG,
+        log_text: str | None = None,
+    ) -> None:
         """装饰性输出：控制台编码不兼容 / 输出流异常时忽略，绝不能因此让技能加载失败。
 
-        未注入控制台（Web / 后台）时改走 debug 日志：直接 print 会往
-        stdout 写纯文本，而 Web 进程的 stdout 只应承载服务本身的输出。
+        未注入控制台（Web / 后台）时改走日志：直接 print 会往 stdout 写
+        纯文本，而 Web 进程的 stdout 只应承载服务本身的输出。装饰性消息
+        默认 DEBUG；运维告警调用方传 log_level=WARNING 与纯文本 log_text
+        （Rich 标记不能进日志）。
         """
         if self.console is None:
-            logger.debug("%s", text)
+            logger.log(log_level, "%s", text if log_text is None else log_text)
             return
         try:
             self.console.print(text)
@@ -92,16 +100,26 @@ class LazyAgentRegistry:
     def _discover_skills(self):
         """扫描 .claude/skills 目录寻找可用的 Agent"""
         if not self.skills_root.exists():
-            self._say(f"[yellow]Warning: Skills directory {self.skills_root} not found[/yellow]")
+            msg = f"Skills directory {self.skills_root} not found"
+            self._say(
+                f"[yellow]Warning: {msg}[/yellow]",
+                log_level=logging.WARNING,
+                log_text=f"Warning: {msg}",
+            )
             return
 
         self._skill_map.update(skill_scripts(self.skills_root))
         if not self._skill_map:
             # 目录存在但没有可加载技能：多为 ALIGO_SKILLS_DIR 指向了空/错误目录。
             # 与「目录缺失」同口径给出告警，否则 Web / CLI 会静默变成 0 技能。
+            msg = (
+                f"skills directory {self.skills_root} exists but "
+                "has no loadable skills (check ALIGO_SKILLS_DIR)"
+            )
             self._say(
-                f"[yellow]Warning: skills directory {self.skills_root} exists but "
-                "has no loadable skills (check ALIGO_SKILLS_DIR)[/yellow]"
+                f"[yellow]Warning: {msg}[/yellow]",
+                log_level=logging.WARNING,
+                log_text=f"Warning: {msg}",
             )
         # 意图 prompt 展示的是 SKILL.md frontmatter 的 name；注册器必须也能
         # 解析它，否则自定义技能（name != 目录名）被模型调度时永远「未注册」
@@ -295,9 +313,19 @@ class LazyAgentRegistry:
             safe = redact_paths(e)
             if self._console_injected:
                 self._say(f"[red]✗ 加载 {agent_name} 失败: {safe}[/red]")
+                import sys
                 import traceback
 
-                traceback.print_exc()
+                # 栈保留诊断价值，但异常文本可能含上游回显的 API Key /
+                # 本机路径：与 console 提示同口径（redact_paths）脱敏后再写
+                # stderr，不能 print_exc 原样输出
+                tb_text = "".join(
+                    traceback.format_exception(type(e), e, e.__traceback__)
+                )
+                try:
+                    sys.stderr.write(redact_paths(tb_text) + "\n")
+                except Exception:  # noqa: BLE001 - 输出失败不影响加载语义
+                    pass
             else:
                 # Web / 无控制台：只写一条合法日志（单行、已脱敏），
                 # 不把 traceback 直接打到 stderr（会夹在 JSON 日志行之间）

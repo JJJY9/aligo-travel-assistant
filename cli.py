@@ -31,7 +31,12 @@ import math
 
 # 轻量组件直接导入；运行时组件（agentscope / rich / 模型）单独保护：
 # doctor / skills 等诊断命令必须在这些依赖缺失时仍能启动并如实报告缺失项
-from config import LLM_CONFIG, RESILIENCE_CONFIG, SYSTEM_CONFIG
+from config import (
+    LLM_CONFIG,
+    RESILIENCE_CONFIG,
+    SYSTEM_CONFIG,
+    flush_early_warnings,
+)
 from utils.circuit_breaker import CircuitBreaker, CircuitOpenError
 from utils.console import (
     PipeSafeTextIO,
@@ -9195,6 +9200,8 @@ def _configure_cli_logging() -> None:
     """
     root = logging.getLogger()
     if root.handlers:
+        # config 的导入期告警可能早于现有 handler 入队：配置就绪后重放
+        flush_early_warnings()
         return
 
     class _StderrHandler(logging.StreamHandler):
@@ -9216,6 +9223,8 @@ def _configure_cli_logging() -> None:
     root.addHandler(handler)
     # 默认 WARNING：不把共享模块的 INFO 灌进 Rich 交互界面
     root.setLevel(logging.WARNING)
+    # config 在导入期（handler 安装前）暂存的校验告警在此时重放
+    flush_early_warnings()
 
 
 def main():

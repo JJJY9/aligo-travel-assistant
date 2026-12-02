@@ -110,6 +110,8 @@ def test_json_formatter_merges_access_fields():
     assert data["logger"] == "webapp.server"
     assert data["level"] == "INFO"
     assert data["time"]
+    # 后台任务线程名进结构化日志：多线程混流时可归属
+    assert data["thread"]
 
     plain = logging.LogRecord(
         "webapp.server", logging.WARNING, __file__, 11, "plain %s", ("msg",), None

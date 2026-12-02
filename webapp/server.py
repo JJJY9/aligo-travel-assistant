@@ -30,7 +30,6 @@ import os
 import re
 import threading
 import time
-import traceback
 import uuid
 import weakref
 from urllib.parse import urlsplit
@@ -132,7 +131,12 @@ from utils.knowledge_admin import (
     update_document,
 )
 from utils.knowledge_stats import knowledge_status
-from utils.log_redact import redact_local_paths, redact_paths, redact_secret
+from utils.log_redact import (
+    redact_local_paths,
+    redact_paths,
+    redact_secret,
+    redacted_exc_text,
+)
 from utils.metrics import REQUEST_METRICS
 from utils.paths import default_data_root
 from utils.preference_values import (
@@ -2267,8 +2271,10 @@ class _LeasedStreamingResponse(StreamingResponse):
                 try:
                     with contextlib.suppress(asyncio.CancelledError):
                         await aclose()
-                except Exception:  # noqa: BLE001 - 关闭失败不影响租约释放
-                    logger.debug("关闭流式响应生成器失败", exc_info=True)
+                except Exception as exc:  # noqa: BLE001 - 关闭失败不影响租约释放
+                    logger.warning(
+                        "关闭流式响应生成器失败: %s", _redacted_exc_log_text(exc)
+                    )
             if self._stream_state is not None:
                 # 断连记账：ASGI 2.3（uvicorn 0.54）下 Starlette 会把
                 # http.disconnect 的取消吞掉、正常返回，中间件看不到任何
@@ -4771,15 +4777,14 @@ def _redact_doctor_detail(text: str) -> str:
 
 
 def _redacted_exc_log_text(exc: BaseException) -> str:
-    """异常 + traceback 的日志文本（先脱敏）。
+    """异常 + traceback 的日志文本（先脱敏再压成单行）。
 
     上游网关 / SDK 常在错误体里回显 API Key 与内部地址；直接交给 logger 并
     传 ``exc_info=True`` 时，Formatter 还会从未脱敏的异常对象重新格式化
-    traceback。这里一次性把 traceback 文本脱敏，调用方不要再传 exc_info。
+    traceback。这里委托 :func:`utils.log_redact.redacted_exc_text`，调用方
+    不要再传 exc_info。
     """
-    return redact_secret(
-        "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    )
+    return redacted_exc_text(exc)
 
 
 _QUARANTINE_MESSAGE_PREFIXES = (
@@ -8232,7 +8237,10 @@ def create_app(model: Any = None) -> FastAPI:
                 # 与 CLI pref-set / 行程 PUT 同一口径：UPSERT 已提交，读回
                 # 失败只降级为警告并回显提交值，不能报 503「保存失败」
                 logger.warning(
-                    "保存偏好后读取失败: %s", redact_paths(exc)
+                    "保存偏好后读取失败（%s，%s）: %s",
+                    payload.user_id,
+                    _request_id(request),
+                    redact_paths(exc),
                 )
                 value = append_value if payload.append else payload.value
                 read_warning = "偏好已保存，但暂时无法读取，请稍后刷新"
@@ -8252,7 +8260,12 @@ def create_app(model: Any = None) -> FastAPI:
             # 存储写锁内的类型上限复核（并发新增可越过锁外预检）
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001 - 写盘失败统一提示
-            logger.warning("保存偏好失败: %s", redact_paths(exc))
+            logger.warning(
+                "保存偏好失败（%s，%s）: %s",
+                payload.user_id,
+                _request_id(request),
+                redact_paths(exc),
+            )
             raise _storage_failure("保存失败", exc) from exc
         finally:
             _close_long_term(store)
@@ -8908,7 +8921,12 @@ def create_app(model: Any = None) -> FastAPI:
                     await asyncio.to_thread(
                         state.unmark_deleted, user_id, session_id, token
                     )
-                logger.warning("检查会话是否存在失败: %s", redact_paths(exc))
+                logger.warning(
+                    "检查会话是否存在失败（%s/%s）: %s",
+                    user_id,
+                    session_id,
+                    redact_paths(exc),
+                )
                 raise _storage_failure("删除失败", exc) from exc
             except Exception as exc:  # noqa: BLE001 - 删除失败统一提示
                 # 本进程早先的墓碑（locally_marked_before）保留；只有本次
@@ -8930,7 +8948,12 @@ def create_app(model: Any = None) -> FastAPI:
                         await asyncio.to_thread(
                             state.unmark_deleted, user_id, session_id, token
                         )
-                logger.warning("删除会话失败: %s", redact_paths(exc))
+                logger.warning(
+                    "删除会话失败（%s/%s）: %s",
+                    user_id,
+                    session_id,
+                    redact_paths(exc),
+                )
                 raise _storage_failure("删除失败", exc) from exc
             if existed or removed:
                 # 删除成功（含并发中已被其它请求删掉、本次删到 0 条）：以本
@@ -9439,7 +9462,10 @@ def create_app(model: Any = None) -> FastAPI:
                     headers={"Retry-After": "5"} if status == 503 else None,
                 ) from exc
             except Exception as exc:  # noqa: BLE001 - 对外返回友好错误
-                logger.warning(
+                # 未预期异常是核心链路的故障信号：ERROR 级别才能进入按级别
+                # 路由的告警/日志采集；已知可重试错误（CircuitOpen /
+                # MemoryPersistence / UserFacing）保持 WARNING
+                logger.error(
                     "对话处理失败（%s）: %s",
                     _request_id(request),
                     _redacted_exc_log_text(exc),
@@ -9923,8 +9949,9 @@ def create_app(model: Any = None) -> FastAPI:
                         # 流式响应已发出 200，异常只能通过 error 事件返回。
                         # 原始异常文本可能含内部细节（SQL / 文件路径 / 上游
                         # 响应体），只写日志，不返回给客户端；请求 ID 用于
-                        # 与服务端日志对照
-                        logger.warning(
+                        # 与服务端日志对照。未预期异常按 ERROR 记录，供按级别
+                        # 告警的部署发现核心链路故障
+                        logger.error(
                             "流式对话失败（%s）: %s",
                             rid,
                             _redacted_exc_log_text(exc),
@@ -10208,9 +10235,19 @@ def create_app(model: Any = None) -> FastAPI:
             # 写入已提交后的重读失败不能报成 503：用户重试会重复新增
             # （与 CLI trip-add 的「保存失败 / 读取失败」区分同一口径）
             if trip_id is None:
-                logger.warning("添加行程失败: %s", redact_paths(exc))
+                logger.warning(
+                    "添加行程失败（%s，%s）: %s",
+                    payload.user_id,
+                    _request_id(request),
+                    redact_paths(exc),
+                )
                 raise _storage_failure("添加行程失败", exc) from exc
-            logger.warning("添加行程后读取失败: %s", redact_paths(exc))
+            logger.warning(
+                "添加行程后读取失败（%s，%s）: %s",
+                payload.user_id,
+                _request_id(request),
+                redact_paths(exc),
+            )
             return _json_safe_value(
                 {
                     "trip_id": trip_id,
@@ -11781,16 +11818,23 @@ def _configure_app_logging() -> None:
     网关凭据（doctor 也把 base_url 当凭据脱敏），INFO 根日志会让凭据原样
     进入应用日志与采集管道。httpcore / openai SDK 只在 DEBUG 输出，无需处理。
     """
-    if access_log_format() == "json":
+    if access_log_format(warn=False) == "json":
         handler = logging.StreamHandler()
         handler.setFormatter(JsonLogFormatter())
         logging.basicConfig(level=logging.INFO, handlers=[handler])
     else:
         logging.basicConfig(
             level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+            format="%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s",
         )
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # 重新探测会触发「LOG_FORMAT 非法」的一次性告警：此时 handler 已装好，
+    # 告警带时间/级别/来源且 JSON 模式下是合法 JSON 行
+    access_log_format()
+    # config 在 import 期（handler 安装前）暂存的校验告警在此时重放
+    from config import flush_early_warnings
+
+    flush_early_warnings()
     # sentence-transformers 的 encode / predict 在 logger 有效级别为 INFO 时
     # 会自动向 stderr 画 tqdm 批进度条（show_progress_bar=None 的默认判定），
     # 与 JSON 日志 / 采集管道混流；模型推理无逐批进度需求（CLI 的根日志
@@ -11844,18 +11888,29 @@ def main() -> None:
     try:
         application = create_app()
     except Exception as exc:  # noqa: BLE001 - 启动失败时给出友好提示
-        print(f"启动失败：{exc}")
+        # SystemExit 的 __cause__ 解释器不会渲染：之前只有一行无时间戳、
+        # 无堆栈的 stdout，且 str(exc) 未经脱敏。先经 logger 记录脱敏后的
+        # 完整 traceback（JSON 模式下是合法 JSON 行），再给终端友好提示
+        logger.error("Web 启动失败: %s", _redacted_exc_log_text(exc))
+        hint_lines = [f"启动失败：{redact_secret(str(exc))}"]
         # 与 CLI 交互模式同口径：只有确实没配置密钥时才引导配置，
         # 否则已配置密钥的用户会被带向错误的排查方向
         if not LLM_CONFIG.get("api_key"):
-            print(
+            hint_lines.append(
                 "请先配置 API Key（环境变量 LLM_API_KEY，或创建 config_local.py）"
             )
         else:
-            print(
+            hint_lines.append(
                 "密钥已配置，请运行 python cli.py doctor 查看环境自检；"
                 "上面的错误不是密钥缺失"
             )
+        if access_log_format() == "json":
+            # JSON 模式 stdout 只应承载结构化日志：提示行同样走 logger
+            for line in hint_lines:
+                logger.error("%s", line)
+        else:
+            for line in hint_lines:
+                print(line)
         raise SystemExit(1) from exc
 
     uvicorn.run(

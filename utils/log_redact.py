@@ -212,9 +212,18 @@ def redacted_exc_text(exc: BaseException) -> str:
     ``logger.…(..., exc_info=True)`` 会让日志 Formatter 从原始异常对象重新
     格式化 traceback，绕过 :func:`redact_secret`；需要保留 traceback 的诊断
     价值时，调用方改用本函数把脱敏后的文本作为普通参数记录。
+
+    先脱敏再压成单行：上游错误体常回显 multi-line HTML / 文本，物理换行
+    会被默认 text 格式拆成多条日志行（可伪造带时间戳的整行）；脱敏后再
+    用 :func:`utils.access_log._safe_log_text` 清洗残余控制符，与
+    ``llm_resilience`` 对上游错误体的单行化口径一致。
     """
     import traceback
 
-    return redact_secret(
+    from utils.access_log import _safe_log_text
+
+    text = redact_secret(
         "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     )
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " | ")
+    return _safe_log_text(text)

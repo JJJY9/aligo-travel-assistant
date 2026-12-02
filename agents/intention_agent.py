@@ -33,6 +33,7 @@ from utils.json_parser import (
     robust_json_parse,
 )
 from utils.llm_resilience import is_permanent_llm_error, is_retriable_error
+from utils.log_redact import redact_secret
 from utils.prompt_safety import neutralize_prompt_text
 from utils.skill_loader import SkillLoader
 
@@ -987,7 +988,7 @@ class IntentionAgent(AgentBase):
                 if result is None:
                     logger.error(
                         "JSON parse failed. Text sample: %s",
-                        _safe_log_text(text[:100]),
+                        _safe_log_text(redact_secret(text[:100])),
                     )
                     raise ValueError(f"Failed to parse JSON. Error: {e1}") from e1
 

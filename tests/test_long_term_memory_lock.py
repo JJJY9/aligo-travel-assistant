@@ -124,6 +124,27 @@ def test_save_fsyncs_before_atomic_replace(monkeypatch, tmp_path):
     print("✓ 保存先 fsync 再原子替换")
 
 
+def test_save_failure_logs_redacted_traceback(monkeypatch, tmp_path, caplog):
+    """落盘失败是 _persist 无 cause 异常的唯一诊断来源：脱敏 traceback 必须保留。"""
+    import logging
+
+    memory = LongTermMemory("savefail", str(tmp_path))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(
+            "disk full: postgresql://alice:S3cr3tPw@db.internal:5432/aligo"
+        )
+
+    monkeypatch.setattr("context.long_term_memory.fsync_parent_dir", boom)
+    with caplog.at_level(logging.ERROR, logger="context.long_term_memory"):
+        with pytest.raises(MemoryPersistenceError):
+            memory.save_preference("home_location", "北京")
+    text = caplog.text
+    assert "Traceback" in text and "RuntimeError" in text, text
+    assert "S3cr3tPw" not in text, text
+    assert "postgresql://***@" in text, text
+
+
 def test_load_closes_handle_before_parse(monkeypatch, tmp_path):
     """解析前关闭读句柄：Windows 上打开中的句柄会阻塞其它进程的替换。"""
     import builtins
@@ -936,6 +957,7 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_reload_latest_retries_transient_read_permission_error": "需要 tmp_path / monkeypatch 夹具",
     "test_migration_backup_uses_source_snapshot_under_lock": "需要 tmp_path / monkeypatch 夹具",
     "test_migration_backup_lock_is_reentrant_in_write_path": "需要 tmp_path 夹具",
+    "test_save_failure_logs_redacted_traceback": "需要 tmp_path / caplog 夹具",
 }
 
 if __name__ == "__main__":

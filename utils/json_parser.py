@@ -8,6 +8,7 @@ import math
 import re
 
 from utils.access_log import MAX_LOG_TEXT, _safe_log_text
+from utils.log_redact import redact_secret
 
 logger = logging.getLogger(__name__)
 
@@ -820,7 +821,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
             end = min(len(json_str), error_pos + 50)
             logger.warning(
                 "Error context: ...%s...",
-                _safe_log_text(json_str[start:end])[:MAX_LOG_TEXT],
+                _safe_log_text(redact_secret(json_str[start:end]))[:MAX_LOG_TEXT],
             )
 
     # 尝试2: 移除控制字符后解析
@@ -959,7 +960,7 @@ def robust_json_parse(text: str, fallback=None) -> dict:
     # 所有尝试都失败
     logger.error(
         "All JSON parsing attempts failed. Full JSON: %s",
-        _safe_log_text(json_str)[:MAX_LOG_TEXT],
+        _safe_log_text(redact_secret(json_str))[:MAX_LOG_TEXT],
     )
 
     if fallback is not None:

@@ -2,17 +2,55 @@
 Configuration for the Aligo Multi-Agent System
 """
 import ast
+import atexit
 import logging
 import importlib.util
 import ipaddress
 import math
 import os
 import re
+import threading
 import tokenize
 from pathlib import Path
 from typing import TypeVar, TypedDict, cast
 
 logger = logging.getLogger(__name__)
+
+# 导入期告警：cli / webapp 在安装日志 handler 之前就 import config（顶层
+# 常量求值会触发本模块的校验告警）。此时直接 logger.warning 会落到
+# logging.lastResort，输出无时间 / 级别 / 来源的裸行——LOG_FORMAT=json 时
+# 还是非 JSON 行，破坏逐行契约。先入队，入口配置完日志后重放；纯
+# ``import config`` 的脚本由 atexit 兜底（格式化后写 stderr）。
+_PENDING_CONFIG_WARNINGS: list[tuple[str, tuple[object, ...]]] = []
+_pending_warnings_lock = threading.Lock()
+
+
+def _warn_config(msg: str, *args: object) -> None:
+    if logging.getLogger().hasHandlers():
+        logger.warning(msg, *args)
+        return
+    with _pending_warnings_lock:
+        _PENDING_CONFIG_WARNINGS.append((msg, args))
+
+
+def flush_early_warnings() -> None:
+    """重放导入期暂存的告警（幂等；入口配置完日志后调用）。"""
+    with _pending_warnings_lock:
+        pending = _PENDING_CONFIG_WARNINGS[:]
+        _PENDING_CONFIG_WARNINGS.clear()
+    if not pending:
+        return
+    if not logging.getLogger().hasHandlers():
+        last_resort = logging.lastResort
+        if last_resort is not None:
+            last_resort.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+            )
+    for msg, args in pending:
+        logger.warning(msg, *args)
+
+
+atexit.register(flush_early_warnings)
 
 # LLM Configuration
 # 默认使用 DeepSeek（OpenAI 兼容接口），也支持豆包、OpenAI 等任意兼容服务。
@@ -66,7 +104,7 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         # 静默回退会让一次笔误（如 CHAT_RATE_LIMIT=2,000）变成看不见的默认值
-        logger.warning(
+        _warn_config(
             "环境变量 %s=%r 不是整数，使用默认值 %s",
             name,
             str(raw)[:40],
@@ -90,7 +128,7 @@ def _env_float(name: str, default: float) -> float:
     try:
         value = float(raw)
     except ValueError:
-        logger.warning(
+        _warn_config(
             "环境变量 %s=%r 不是数字，使用默认值 %s",
             name,
             str(raw)[:40],
@@ -98,7 +136,7 @@ def _env_float(name: str, default: float) -> float:
         )
         return default
     if not math.isfinite(value):
-        logger.warning(
+        _warn_config(
             "环境变量 %s=%r 不是有限数值，使用默认值 %s",
             name,
             str(raw)[:40],
@@ -124,7 +162,7 @@ def _env_bool(name: str, default: bool) -> bool:
         return False
     # 无法识别的写法（enabled / ture 笔误）此前静默按 False：开关
     # 永远不生效且无任何提示
-    logger.warning(
+    _warn_config(
         "环境变量 %s=%r 不是布尔值（true/false/1/0/yes/no/on/off），使用默认值 %s",
         name,
         raw[:40],
@@ -152,7 +190,7 @@ def _clamp_warn(
     clamped = max(low, value) if high is None else max(low, min(high, value))
     if clamped != value:
         bound = f">= {low:g}" if high is None else f"{low:g}..{high:g}"
-        logger.warning(
+        _warn_config(
             "环境变量 %s=%r 超出范围（需 %s%s），按 %s 处理",
             name,
             value,
@@ -232,7 +270,7 @@ def _read_literal_api_key(local_file: Path) -> str:
         except (ValueError, TypeError, SyntaxError):
             literal = None
         if isinstance(literal, str):
-            logger.warning(
+            _warn_config(
                 "已从 %s 读取字面量 API_KEY（安装形态不执行 config_local.py 中的代码）",
                 local_file,
             )
@@ -404,14 +442,14 @@ SYSTEM_CONFIG: SystemConfig = {
 # 全败并最终打开熔断（全站 503）；数百位的超大值在 float() 转换时
 # OverflowError
 if SYSTEM_CONFIG["timeout"] < 1:
-    logger.warning(
+    _warn_config(
         "LLM_REQUEST_TIMEOUT_SEC=%s 非法（需 >= 1 秒；0/负数会导致每次请求"
         "立即超时），按 120 秒处理",
         SYSTEM_CONFIG["timeout"],
     )
     SYSTEM_CONFIG["timeout"] = 120
 elif SYSTEM_CONFIG["timeout"] > 3600:
-    logger.warning(
+    _warn_config(
         "LLM_REQUEST_TIMEOUT_SEC=%s 超出合理上限，按 3600 秒处理",
         SYSTEM_CONFIG["timeout"],
     )
@@ -475,7 +513,7 @@ RAG_CONFIG: RAGConfig = {
 # 重建索引（2 万片段约 0.4–0.5 GB），且全程无提示。按下限 1 秒的
 # 合理值 60 秒处理并告警
 if RAG_CONFIG["bm25_ttl_sec"] < 1:
-    logger.warning(
+    _warn_config(
         "RAG_BM25_TTL_SEC=%s 非法（需 >= 1 秒；0/负数会让 BM25 索引缓存"
         "永不命中、每次问答都在请求线程重建索引），按 60 秒处理",
         RAG_CONFIG["bm25_ttl_sec"],
@@ -510,7 +548,7 @@ STORAGE_CONFIG: StorageConfig = {
 _MAX_REDIS_TTL_SEC = 10 * 365 * 86400
 _redis_ttl_sec = int(STORAGE_CONFIG["redis_ttl_sec"])
 if _redis_ttl_sec > _MAX_REDIS_TTL_SEC:
-    logger.warning(
+    _warn_config(
         "REDIS_TTL_SEC=%s 过大（上限 %s 秒，约 10 年），按上限处理",
         _redis_ttl_sec,
         _MAX_REDIS_TTL_SEC,
@@ -592,7 +630,7 @@ RATE_LIMIT_CONFIG: RateLimitConfig = {
 # 窗口 <= 0 会让所有滑动窗口桶退化成「永远是新窗口」（每次请求都被放行，
 # 形同不限流）：按下限 1 秒处理并告警，而不是静默 fail-open
 if int(RATE_LIMIT_CONFIG["window_sec"]) < 1:
-    logger.warning(
+    _warn_config(
         "CHAT_RATE_WINDOW_SEC=%s 非法（需 >= 1 秒），按 1 秒处理",
         RATE_LIMIT_CONFIG["window_sec"],
     )
@@ -601,7 +639,7 @@ if int(RATE_LIMIT_CONFIG["window_sec"]) < 1:
 # 窗口远大于正常业务节奏时，键表打满会持续整个窗口。只告警不硬钳，避免
 # 破坏有意的日配额配置
 if int(RATE_LIMIT_CONFIG["window_sec"]) > 86400:
-    logger.warning(
+    _warn_config(
         "CHAT_RATE_WINDOW_SEC=%s 超过一天：进程内限流器的键表在窗口内不会"
         "老化，建议配置 REDIS_URL 或确认 RATE_LIMIT_MAX_KEYS 足够",
         RATE_LIMIT_CONFIG["window_sec"],
@@ -616,14 +654,14 @@ if int(RATE_LIMIT_CONFIG["window_sec"]) > 86400:
 _MAX_WINDOW_SEC = 366 * 86400
 _window_sec = int(RATE_LIMIT_CONFIG["window_sec"])
 if _window_sec > _MAX_WINDOW_SEC:
-    logger.warning(
+    _warn_config(
         "CHAT_RATE_WINDOW_SEC=%s 超出合理上限，按 %s 秒（约 1 年）处理",
         _window_sec,
         _MAX_WINDOW_SEC,
     )
     RATE_LIMIT_CONFIG["window_sec"] = _window_sec = _MAX_WINDOW_SEC
 if _window_sec != 60:
-    logger.warning(
+    _warn_config(
         "CHAT_RATE_WINDOW_SEC=%s 同时作用于全部限流桶（对话 / IP / 知识库 / "
         "导入 / 天气 / 读 / 写）：各桶额度按每窗口计，等效每分钟额度 = N×60/%s；"
         "如只想调整对话窗口请改用独立部署或显式核对各桶额度",
@@ -646,7 +684,7 @@ for _limit_key, _limit_env in (
 ):
     _limit_value = int(_rate_limits[_limit_key])
     if _limit_value < 1:
-        logger.warning(
+        _warn_config(
             "%s=%s 非法（需 >= 1），按每窗口 1 次处理；如需放宽请设置更大值",
             _limit_env,
             _limit_value,
@@ -655,7 +693,7 @@ for _limit_key, _limit_env in (
     elif _limit_value > 1_000_000:
         # 超大额度时进程内单键的 deque 可增长到 limit 个时间戳：只告警，
         # 不硬钳（有意的大额度配置需要保留语义）
-        logger.warning(
+        _warn_config(
             "%s=%s 过大：进程内限流器为每个键最多保存 limit 个时间戳，"
             "内存上界为 max_keys×limit；请确认确有必要",
             _limit_env,
@@ -666,7 +704,7 @@ for _limit_key, _limit_env in (
 # 上界过大。越界时钳制并告警（防止 0 / 负数把限流器变成永远满表的拒绝器）
 _max_keys_value = int(RATE_LIMIT_CONFIG["max_keys"])
 if _max_keys_value < 100 or _max_keys_value > 1_000_000:
-    logger.warning(
+    _warn_config(
         "RATE_LIMIT_MAX_KEYS=%s 越界（100..1000000），按最近边界处理",
         _max_keys_value,
     )
@@ -676,7 +714,7 @@ if _max_keys_value < 100 or _max_keys_value > 1_000_000:
 # 再切细）没有聚合语义，按默认 /64 处理
 _prefix_value = int(RATE_LIMIT_CONFIG["ipv6_prefix_len"])
 if not 32 <= _prefix_value <= 64:
-    logger.warning(
+    _warn_config(
         "RATE_IPV6_PREFIX_LEN=%s 非法（需 32..64），按 64 处理",
         _prefix_value,
     )
@@ -686,7 +724,7 @@ if not 32 <= _prefix_value <= 64:
 # 按 1 处理（等价旧行为：只取 XFF 末跳）
 _hops_value = int(RATE_LIMIT_CONFIG["trust_proxy_hops"])
 if not 1 <= _hops_value <= 8:
-    logger.warning(
+    _warn_config(
         "TRUST_PROXY_HOPS=%s 非法（需 1..8），按 1 处理", _hops_value
     )
     RATE_LIMIT_CONFIG["trust_proxy_hops"] = 1
@@ -703,7 +741,7 @@ for _cidr_item in str(RATE_LIMIT_CONFIG["trusted_proxy_cidrs"]).split(","):
     try:
         _cidr_network = ipaddress.ip_network(_cidr_item, strict=False)
     except ValueError:
-        logger.warning("TRUSTED_PROXY_CIDRS 项 %r 非法，已忽略", _cidr_item)
+        _warn_config("TRUSTED_PROXY_CIDRS 项 %r 非法，已忽略", _cidr_item)
     else:
         _trusted_cidr_valid += 1
         if RATE_LIMIT_CONFIG["trust_proxy_headers"]:
@@ -719,7 +757,7 @@ for _cidr_item in str(RATE_LIMIT_CONFIG["trusted_proxy_cidrs"]).split(","):
                     is not None
                 )
             if _trusts_all:
-                logger.warning(
+                _warn_config(
                     "TRUSTED_PROXY_CIDRS 项 %r 信任所有对端：任何能直连服务"
                     "的客户端都可伪造 X-Forwarded-For，绕过按 IP / 用户限流"
                     "与同来源导入并发上限；仅当服务在网络层只能经代理访问"
@@ -727,7 +765,7 @@ for _cidr_item in str(RATE_LIMIT_CONFIG["trusted_proxy_cidrs"]).split(","):
                     _cidr_item,
                 )
 if RATE_LIMIT_CONFIG["trust_proxy_headers"] and _trusted_cidr_valid == 0:
-    logger.warning(
+    _warn_config(
         "TRUST_PROXY_HEADERS 已开启但 TRUSTED_PROXY_CIDRS 没有有效网段："
         "X-Forwarded-For 将被整体忽略，所有客户端共用 TCP 对端（代理）"
         "地址的限流桶，少量请求即可让整批用户 429；请配置代理来源网段"
@@ -736,7 +774,7 @@ if (
     RATE_LIMIT_CONFIG["trust_proxy_unix_socket"]
     and not RATE_LIMIT_CONFIG["trust_proxy_headers"]
 ):
-    logger.warning(
+    _warn_config(
         "TRUST_PROXY_UNIX_SOCKET=1 仅在 TRUST_PROXY_HEADERS=1 时生效；"
         "当前 X-Forwarded-For 仍不会被采信"
     )
