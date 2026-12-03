@@ -607,6 +607,95 @@ def test_session_delete_failure_revokes_cli_tombstone(monkeypatch):
     print("✓ 删除失败撤销 CLI 墓碑")
 
 
+def test_session_delete_commit_ack_lost_keeps_tombstone(monkeypatch):
+    """PG 已在服务端提交、仅 COMMIT 确认丢失：保留墓碑并继续清理。
+
+    无条件撤墓碑会让已删会话失去删除保护，在途 / 后续回合把内容写回
+    「已删除」的会话；与 Web DELETE 一致，失败后重查存在性再决定。
+    """
+    from utils.errors import MemoryPersistenceError
+
+    fake = _sessions_store()
+
+    def commit_lost(session_id):
+        # 服务端已删除，响应阶段连接断开
+        fake.messages = [
+            message
+            for message in fake.messages
+            if message.get("session_id") != session_id
+        ]
+        raise MemoryPersistenceError("PostgreSQL 操作失败：connection reset")
+
+    fake.delete_chat_session = commit_lost
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
+    cleared = []
+    monkeypatch.setattr(
+        storage,
+        "clear_short_term_session",
+        lambda sid, uid="": cleared.append((sid, uid)),
+    )
+
+    from utils import tombstones
+
+    calls = []
+    monkeypatch.setattr(
+        tombstones,
+        "mark_session_deleted",
+        lambda uid, sid, **kwargs: (calls.append("mark"), True)[1],
+    )
+    monkeypatch.setattr(
+        tombstones,
+        "unmark_session_deleted",
+        lambda uid, sid, **kwargs: (calls.append("unmark"), True)[1],
+    )
+    code, out = _run_delete("u1", "s-active")
+    assert code == 1 and "可能已删除" in out and "删除保护" in out, out
+    assert calls == ["mark"], (
+        "已确认不存在时必须保留删除保护，不能撤墓碑"
+    )
+    assert cleared == [("s-active", "u1")], (
+        "已删除（结果未知但确认不存在）仍要清理短期记忆"
+    )
+    print("✓ 提交确认丢失时保留墓碑并继续清理")
+
+
+def test_session_delete_recheck_failure_keeps_tombstone(monkeypatch):
+    """删除失败且重查本身也失败：保守保留墓碑、不做清理。"""
+    fake = _sessions_store()
+
+    def boom(session_id):
+        fake.fail_history = True
+        raise RuntimeError("db down")
+
+    fake.delete_chat_session = boom
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
+    cleared = []
+    monkeypatch.setattr(
+        storage,
+        "clear_short_term_session",
+        lambda sid, uid="": cleared.append((sid, uid)),
+    )
+
+    from utils import tombstones
+
+    calls = []
+    monkeypatch.setattr(
+        tombstones,
+        "mark_session_deleted",
+        lambda uid, sid, **kwargs: (calls.append("mark"), True)[1],
+    )
+    monkeypatch.setattr(
+        tombstones,
+        "unmark_session_deleted",
+        lambda uid, sid, **kwargs: (calls.append("unmark"), True)[1],
+    )
+    code, out = _run_delete("u1", "s-active")
+    assert code == 1 and "删除会话失败" in out, out
+    assert calls == ["mark"], "结果未知时保守保留墓碑"
+    assert cleared == [], "结果未知时不能清理短期上下文"
+    print("✓ 删除失败且重查失败时保留墓碑")
+
+
 @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])
 def test_session_delete_interrupt_revokes_cli_tombstone(monkeypatch, exc_type):
     """Ctrl-C / 进程终止时删除未完成：撤销本进程墓碑，不能残留 1 小时。"""

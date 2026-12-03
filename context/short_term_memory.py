@@ -622,8 +622,12 @@ if tombq and redis.call('LLEN', tombq) == 0
 end
 for i = first_id, last_id do
   -- SADD 返回 1 才入队：队列与集合一一对应，淘汰队列项时不会误删后来
-  -- 重新加入的同指纹成员
+  -- 重新加入的同指纹成员。先 LREM 同指纹旧队列项：解禁用非事务
+  -- pipeline 部分执行（SREM 已落、LREM 未落）会留下「集合没有、队列
+  -- 还有」的孤儿项，重新删除时若直接 RPUSH 会出现重复项，后续裁剪
+  -- 弹出旧副本时会把仍在生效的集合成员误删
   if redis.call('SADD', tomb, ARGV[i]) == 1 and tombq then
+    redis.call('LREM', tombq, 0, ARGV[i])
     redis.call('RPUSH', tombq, ARGV[i])
   end
 end
@@ -641,7 +645,11 @@ if tombq then
       local tomb_evicted = redis.call('LRANGE', tombq, 0, tomb_excess - 1)
       redis.call('LTRIM', tombq, tomb_excess, -1)
       for _, hash in ipairs(tomb_evicted) do
-        redis.call('SREM', tomb, hash)
+        -- 队列里仍存在同指纹副本（中断解禁遗留的重复项）时不能 SREM：
+        -- 被裁掉的只是旧副本，集合成员仍由新副本代表、墓碑仍在生效
+        if not redis.call('LPOS', tombq, hash) then
+          redis.call('SREM', tomb, hash)
+        end
       end
     end
   end

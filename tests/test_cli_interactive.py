@@ -926,6 +926,22 @@ def test_process_query_defers_memory_until_persisted():
     print("✓ CLI 延迟记忆只在落库成功后提交")
 
 
+def test_process_query_passes_explicit_user_query():
+    """CLI 同样把本轮原话显式交给编排器（与 Web ConversationRuntime 一致）。"""
+    agent, _events = _make_cli_stub()
+    seen = {}
+
+    class _Recording:
+        async def reply(self, intention, on_event=None, user_query=None):
+            seen["query"] = user_query
+            return _TextMessage(json.dumps({"results": []}))
+
+    agent.orchestrator = _Recording()
+    asyncio.run(agent.process_query("本轮原话"))
+    assert seen.get("query") == "本轮原话", seen
+    print("✓ CLI 编排器收到显式 user_query")
+
+
 def test_pending_cancel_does_not_kill_next_command(monkeypatch):
     """同步命令期间 Ctrl-C 后，下一条异步命令正常执行（取消已就地消化）。"""
     import signal as signal_module
@@ -2099,6 +2115,7 @@ if __name__ == "__main__":
     except (OSError, ValueError):
         pass
     test_eof_at_user_prompt_exits_cleanly()
+    test_process_query_passes_explicit_user_query()
     _mp = pytest.MonkeyPatch()
     try:
         test_eof_at_main_prompt_breaks_loop(_mp)

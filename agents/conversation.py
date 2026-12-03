@@ -16,6 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterable
+from datetime import datetime, timezone
 from typing import Any
 
 from agentscope.message import Msg
@@ -49,7 +50,13 @@ from utils.result_formatter import (
     preference_label,
     result_to_markdown,
 )
-from utils.turn_meta import attach_turn_meta, build_turn_meta, strip_turn_meta
+from utils.timestamps import to_aware
+from utils.turn_meta import (
+    attach_turn_meta,
+    build_turn_meta,
+    extract_turn_meta,
+    strip_turn_meta,
+)
 from utils.usage import add_usage
 
 logger = logging.getLogger(__name__)
@@ -381,7 +388,11 @@ class ConversationRuntime:
                     {"client_turn_id": turn_id} if turn_id else None,
                 )
             )
-            await asyncio.shield(stage_future)
+            # 暂存写入返回的发送时间戳随回合显式传给落库：不能依赖
+            # persist_turn 里按内容「取最近一次」暂存条目——drain 超时后
+            # 上一轮写线程会 pop 到下一轮同文提问的时间戳
+            staged_ts = await asyncio.shield(stage_future)
+            staged_user_ts = staged_ts if isinstance(staged_ts, str) and staged_ts else None
             # 用清洗后的意图数据重建 Msg 再交给编排器：原始 Msg 仍可能带
             # 孤立代理项，会进入编排 prompt / _update_memory 落库路径
             sanitized_intention = Msg(
@@ -443,7 +454,25 @@ class ConversationRuntime:
             # 重试跳过首轮已成功的智能体（一次 429/5xx 曾让同批已完成的
             # 智能体重复调用模型、放大账单与耗时）
             orchestration_retry_cache: dict[str, dict[str, Any]] = {}
+            # 本轮原话显式交给编排器：_prepare_context 缺省时从共享短期窗口
+            # 取最后一条 user 消息推导 user_query，短期写失败回退影子 / 多实例
+            # 并发暂存时可能拿到别的回合的提问（子智能体按他人问题作答、
+            # 落库却按本轮 user_input）。本请求已知的原话不依赖任何持久化
+            # 结果，显式传入即可消除该脆弱点。
+            user_query_supported = False
+            try:
+                user_query_supported = any(
+                    parameter.name == "user_query"
+                    or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in inspect.signature(
+                        self.orchestrator.reply
+                    ).parameters.values()
+                )
+            except (TypeError, ValueError):
+                user_query_supported = False
             reply_options: dict[str, Any] = {}
+            if user_query_supported:
+                reply_options["user_query"] = user_input
             if defer_supported:
                 reply_options["defer_memory"] = True
                 if defer_epoch_supported:
@@ -522,12 +551,28 @@ class ConversationRuntime:
             assistant_payload = json.dumps(
                 attach_turn_meta(result_data, meta), ensure_ascii=False
             )
+            # 暂存时间戳显式传入落库（签名探测兼容测试 / 自定义记忆替身）
+            persist_supports_ts = False
+            try:
+                persist_supports_ts = any(
+                    parameter.name == "user_timestamp"
+                    or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in inspect.signature(
+                        self.memory.persist_turn
+                    ).parameters.values()
+                )
+            except (TypeError, ValueError):
+                persist_supports_ts = False
+            persist_kwargs: dict[str, Any] = {}
+            if persist_supports_ts and staged_user_ts:
+                persist_kwargs["user_timestamp"] = staged_user_ts
             pending = asyncio.ensure_future(
                 asyncio.to_thread(
                     self.memory.persist_turn,
                     user_input,
                     assistant_payload,
                     should_commit=commit_guard,
+                    **persist_kwargs,
                 )
             )
             self._pending_persist = pending
@@ -1372,6 +1417,132 @@ class ConversationRuntime:
         messages.append(Msg(name="user", content=user_input, role="user"))
         return messages
 
+    # 硬崩溃对账的年龄门槛：窗口末条提问超过整轮重试预算（且至少 10
+    # 分钟）仍「短期有提问、长期无对应助手」才判定为孤儿，避免误删
+    # 另一实例仍在途的合法回合
+    _RECONCILE_MIN_AGE_SEC = 600.0
+
+    def _reconcile_crashed_turn(
+        self, recent: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """读时对账：收敛硬崩溃（SIGKILL / 断电）造成的两层记忆不一致。
+
+        一轮问答分三步提交（暂存提问 → 长期整轮 → 助手副本），之间没有
+        事务：崩溃后短期窗口可能留下「无回答的孤儿提问」，而长期回填只在
+        窗口为空时触发，非空窗口永远无法自愈——孤儿此后每轮进入意图与
+        子智能体上下文，用户重试同问还会在窗口出现两条。这里按回合 id +
+        年龄门槛识别并收敛：
+        - 长期也没有该回合 → 删掉孤儿提问（remove_turn 写删除墓碑，
+          故障重放不会复活）并移出本轮上下文；
+        - 长期已有完整回合（助手副本未装回）→ 把缺失的助手消息补进窗口。
+        只处理窗口末条是带 ``client_turn_id`` 的 user 消息的情况（Web
+        回合必带）；任何读取失败都按「未知」保留原状。
+        """
+        if not recent:
+            return recent
+        last = recent[-1]
+        if not isinstance(last, dict) or last.get("role") != "user":
+            return recent
+        metadata = last.get("metadata")
+        turn_id = (
+            str(metadata.get("client_turn_id") or "")
+            if isinstance(metadata, dict)
+            else ""
+        )
+        if not turn_id:
+            return recent
+        sent = to_aware(last.get("timestamp"))
+        if sent is None:
+            return recent
+        budget = float(
+            RESILIENCE_CONFIG.get("turn_retry_budget_sec", 300) or 300
+        )
+        age = (
+            datetime.now(timezone.utc) - sent.astimezone(timezone.utc)
+        ).total_seconds()
+        if age < max(budget, self._RECONCILE_MIN_AGE_SEC):
+            return recent
+        try:
+            tail = self.memory.long_term.get_chat_history(
+                limit=8, session_id=self.session_id
+            )
+        except Exception as exc:  # noqa: BLE001 - 读失败保留现状
+            logger.debug(
+                "崩溃回合对账读取长期记忆失败，保留现状：%s",
+                redacted_exc_text(exc),
+            )
+            return recent
+        assistant_message = None
+        for message in tail:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            turn_meta = extract_turn_meta(message.get("content") or "")
+            if (
+                isinstance(turn_meta, dict)
+                and str(turn_meta.get("client_turn_id") or "") == turn_id
+            ):
+                assistant_message = message
+                break
+        content = last.get("content")
+        if assistant_message is None:
+            # 长期没有该回合：孤儿提问。精确删除（写删除墓碑），失败保留
+            removed = 0
+            try:
+                remove_turn = getattr(
+                    self.memory.short_term, "remove_turn", None
+                )
+                if callable(remove_turn):
+                    removed = int(remove_turn(content, turn_id) or 0)
+                if removed <= 0:
+                    truncate = getattr(
+                        self.memory.short_term, "truncate_last_turn", None
+                    )
+                    if callable(truncate):
+                        removed = int(
+                            truncate(expect=content, turn_id=turn_id) or 0
+                        )
+            except Exception as exc:  # noqa: BLE001 - 清理失败保留现状
+                logger.warning(
+                    "清理崩溃遗留的孤儿提问失败（会话 %s）：%s",
+                    self.session_id,
+                    redacted_exc_text(exc),
+                )
+                return recent
+            if removed <= 0:
+                return recent
+            logger.warning(
+                "已清理硬崩溃遗留的无回答提问（会话 %s）", self.session_id
+            )
+            return recent[:-1]
+        # 长期已有完整回合：助手副本未装回短期，补进窗口供本轮上下文使用
+        entry: dict[str, Any] = {
+            "role": "assistant",
+            "content": assistant_message.get("content"),
+            "timestamp": assistant_message.get("timestamp"),
+            "metadata": {},
+        }
+        try:
+            redis_degraded = False
+            if isinstance(self.memory.short_term, RedisShortTermMemory):
+                # 降级窗口内写回会登记故障重放，恢复后重复追加；只放进
+                # 本轮上下文，不写库
+                redis_degraded = (
+                    not redis_short_term_available()
+                    or getattr(self.memory.short_term, "client", None) is None
+                )
+            seed = getattr(
+                self.memory.short_term, "seed_fallback_context", None
+            )
+            if callable(seed) and not redis_degraded:
+                seed([entry])
+        except Exception as exc:  # noqa: BLE001 - 写回失败只用上下文兜底
+            logger.debug(
+                "补装崩溃回合的助手副本失败：%s", redacted_exc_text(exc)
+            )
+        if isinstance(entry["content"], str) and entry["content"]:
+            return recent + [entry]
+        return recent
+
     def _memory_snapshot(
         self,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
@@ -1389,6 +1560,7 @@ class ConversationRuntime:
             else self.memory.long_term.get_preference()
         )
         recent = list(self.memory.short_term.get_recent_context(n_turns=5))
+        recent = self._reconcile_crashed_turn(recent)
         if not recent:
             # 进程重启 / 会话被 LRU 淘汰后短期记忆为空，而长期总结又排除了
             # 当前会话：从长期记忆补回本会话最近几轮，否则用户刷新页面看到

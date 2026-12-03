@@ -7180,6 +7180,58 @@ def test_pg_batch_save_reports_partial_progress(monkeypatch=None):
     print("✓ PG 批量保存失败携带已提交条数")
 
 
+def test_pg_batch_save_reserves_counter_before_writes():
+    """编号水位在写入循环之前预留：中途失败也不会在清理残留行后复用旧号。"""
+    import contextlib
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+    from utils.errors import PartialImportError
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-pg-reserve"
+    store._conn = object()
+    store._advisory_lock = lambda name: contextlib.nullcontext()
+    store._fetchall = lambda sql, params=None: []
+    inserts = {"count": 0}
+
+    def fake_fetchone(sql, params=None, **kwargs):
+        if "INSERT INTO aligo_trips" in sql:
+            inserts["count"] += 1
+            if inserts["count"] == 2:
+                raise RuntimeError("connection lost")
+            return (10,)
+        return None
+
+    executed: list[tuple[str, tuple | None]] = []
+    store._fetchone = fake_fetchone
+    store._execute = lambda sql, params=None, **kwargs: executed.append(
+        (" ".join(sql.split()), params)
+    )
+    trips = [
+        {"destination": "上海", "start_date": "2026-01-01"},
+        {"destination": "杭州", "start_date": "2026-01-02"},
+    ]
+    with pytest.raises(PartialImportError) as info:
+        store.save_trip_histories(trips)
+    assert info.value.created == 1
+    counters = [
+        params
+        for sql, params in executed
+        if sql.startswith("INSERT INTO aligo_trip_counters")
+    ]
+    assert counters == [("u-pg-reserve", 2)], (
+        "水位必须在本批任何行写入前按规划上界预留："
+        f"失败批次后清掉残留行也不会复用 trip_1（实际 {counters}）"
+    )
+    earlier = [
+        index
+        for index, (sql, _params) in enumerate(executed)
+        if sql.startswith("INSERT INTO aligo_trip_counters")
+    ]
+    assert earlier, executed
+    print("✓ PG 批量保存先预留编号水位再写行")
+
+
 def test_pg_delete_operations_are_not_replayed():
     """删除会话 / 偏好的计数不能重放：提交后断连重放会返回 0 造成假象。"""
     import contextlib
@@ -8247,8 +8299,11 @@ def test_pg_batch_aborts_when_connection_reconnects():
                 }
             ]
         )
-    assert not any("aligo_trip_counters" in sql for sql in executed), (
-        "连接重建后不能再用过期编号水位写计数器"
+    assert len(
+        [sql for sql in executed if "aligo_trip_counters" in sql]
+    ) == 1, (
+        "编号水位在写入前预留（重连中止后不再二次写）："
+        f"已预留的值只可能留下编号空洞，不会复用 trip_id（实际 {executed}）"
     )
     print("✓ PG 批量保存连接重建时中止")
 
@@ -9149,6 +9204,99 @@ def test_pg_save_preference_reclaims_shadow_in_same_lock(monkeypatch):
     assert inserts, executed
     assert executed.index(deletes[0]) < executed.index(inserts[0])
     print("✓ PG 影子偏好名额与 UPSERT 同锁块回收")
+
+
+def test_pg_save_preference_delete_and_upsert_share_transaction(monkeypatch):
+    """影子行删除与 UPSERT 必须同一事务：UPSERT 失败时 DELETE 要能回滚。
+
+    自动提交连接上拆成两条语句时，DELETE 先落库、UPSERT 因连接重置失败，
+    该偏好的唯一副本（影子行）消失且接口只报「可重试」。
+    """
+    import contextlib
+
+    import utils.user_import as ui_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+    from utils.errors import MemoryPersistenceError
+
+    class _FakeTxnConnection:
+        def __init__(self, fail_on=None):
+            self.events = []
+            self.fail_on = fail_on or ""
+
+        def transaction(self):
+            conn = self
+
+            class _Txn:
+                def __enter__(self):
+                    conn.events.append(("begin", None))
+
+                def __exit__(self, exc_type, exc, tb):
+                    conn.events.append(
+                        ("rollback" if exc_type else "commit", None)
+                    )
+                    return False
+
+            return _Txn()
+
+        def cursor(self):
+            conn = self
+
+            class _Cursor:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def execute(self, sql, params=None):
+                    text = " ".join(sql.split())
+                    conn.events.append(("exec", text, params))
+                    if conn.fail_on and conn.fail_on in text:
+                        raise OSError("connection reset")
+
+            return _Cursor()
+
+    def _make_store(connection):
+        store = object.__new__(PostgresLongTermMemory)
+        store.user_id = "u-pg-txn"
+        store._conn = connection
+        store._conn_generation = 0
+        store._json = lambda value: value
+        store._fetchone = lambda sql, params=None, **kwargs: None
+        store._fetchall = lambda sql, params=None: [
+            ("airlines", ["国航"]),
+            (" home_location", "旧值"),
+        ]
+        store._preference_lock = lambda pref_type: contextlib.nullcontext()
+        store._preference_cap_lock = lambda: contextlib.nullcontext()
+        store._bump_shared_preference_version = lambda: None
+        return store
+
+    monkeypatch.setattr(ui_module, "_MAX_PREFERENCES", 2)
+    connection = _FakeTxnConnection()
+    store = _make_store(connection)
+    store.save_preference("home_location", "上海")
+    kinds = [event[0] for event in connection.events]
+    sqls = [
+        event[1]
+        for event in connection.events
+        if event[0] == "exec"
+    ]
+    assert kinds[0] == "begin" and kinds[-1] == "commit", connection.events
+    assert any(sql.startswith("DELETE FROM aligo_preferences") for sql in sqls)
+    assert any(sql.startswith("INSERT INTO aligo_preferences") for sql in sqls)
+    assert kinds.count("begin") == 1, "两条语句必须在同一事务里"
+
+    failing = _FakeTxnConnection(fail_on="INSERT INTO aligo_preferences")
+    failing_store = _make_store(failing)
+    failing_store._retry_errors = (OSError,)
+    with pytest.raises(MemoryPersistenceError):
+        failing_store.save_preference("home_location", "上海")
+    failing_kinds = [event[0] for event in failing.events]
+    assert "rollback" in failing_kinds and "commit" not in failing_kinds, (
+        "UPSERT 失败必须回滚整事务（影子行删除不能已提交）"
+    )
+    print("✓ PG 影子行删除与 UPSERT 同一事务（失败整体回滚）")
 
 
 def test_pg_save_preference_expected_value_guards_lost_update():

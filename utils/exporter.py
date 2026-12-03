@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from utils.atomic_write import (
+    cleanup_incomplete_export_placeholders,
     cleanup_legacy_export_temp_files,
     cleanup_orphan_temp_files,
     write_bytes_atomic,
@@ -219,6 +220,11 @@ def safe_export_user(user_id: str) -> str:
     return safe_export_component(user_id, "user")
 
 
+def _export_user_prefix(data: dict[str, Any]) -> str:
+    """导出正式名 / 残留占位的用户前缀（与 :func:`_export_stem` 同口径）。"""
+    return safe_export_user(str(data.get("user_id", "user")) or "user")
+
+
 def _export_stem(data: dict[str, Any]) -> str:
     """导出文件名主干：用户清洗名 + 导出时间（去分隔符）。
 
@@ -230,8 +236,7 @@ def _export_stem(data: dict[str, Any]) -> str:
         .replace(":", "")
         .replace("-", "")[:21]
     )
-    user = safe_export_user(str(data.get("user_id", "user")) or "user")
-    return f"{user}_{timestamp or 'export'}"
+    return f"{_export_user_prefix(data)}_{timestamp or 'export'}"
 
 
 def _unlink_quiet(path: Path) -> None:
@@ -335,6 +340,13 @@ def write_export_files(
     # 升级前旧前缀留下的同类残留（导出目标名一次性，同名前缀清理命不中）
     cleanup_legacy_export_temp_files(out)
     if stem is None:
+        # 上次导出被硬杀（SIGKILL / 断电）会在正式名上留下占名阶段的
+        # 0 字节占位：except 清理不会执行，后续导出也命中不到（名字带
+        # 时间戳、每次不同），备份脚本会把它当成成功备份。只清理本用户
+        # 过期 0 字节空文件，保护并发导出刚建立的新鲜占位
+        cleanup_incomplete_export_placeholders(
+            out, _export_user_prefix(cleaned)
+        )
         json_path, md_path = _claim_export_paths(out, _export_stem(cleaned))
         try:
             write_bytes_atomic(json_path, json_bytes)

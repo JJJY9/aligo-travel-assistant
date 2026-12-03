@@ -573,6 +573,55 @@ def test_tomb_queue_bounded_and_pruned(monkeypatch):
     print("✓ 墓碑集合按队列修剪且有界")
 
 
+def test_tomb_queue_dedupes_stale_entries_on_readd():
+    """中断解禁遗留的孤儿队列项在同指纹重新删除时被清理。
+
+    discard 的 pipeline 非事务：SREM 已执行、LREM 未执行时队列留下
+    「集合没有、队列还有」的旧项；重新删除若直接 RPUSH 会出现重复项。
+    """
+    from context.short_term_memory import RedisShortTermMemory, tomb_queue_key
+
+    client = fakeredis.FakeRedis(decode_responses=True)
+    memory = RedisShortTermMemory(
+        client, "s1", max_turns=5, ttl_sec=3600, user_id="u1"
+    )
+    tomb = tomb_key(memory.key)
+    tombq = tomb_queue_key(memory.key)
+    # 模拟部分执行后的状态：集合已删、队列仍残留旧指纹
+    client.rpush(tombq, "h-stale")
+    memory._write_tombstones(["h-stale"], [])
+    assert client.lrange(tombq, 0, -1) == ["h-stale"], (
+        "重新加入墓碑必须清理同指纹旧队列项，不能出现重复副本"
+    )
+    assert client.scard(tomb) == 1 and client.llen(tombq) == 1
+    print("✓ 墓碑重新加入时去重旧队列项")
+
+
+def test_tomb_queue_duplicate_eviction_keeps_live_member(monkeypatch):
+    """裁剪弹出旧重复副本时不能 SREM 仍在队列里的同指纹墓碑。"""
+    from context import short_term_memory as stm
+    from context.short_term_memory import RedisShortTermMemory, tomb_queue_key
+
+    monkeypatch.setattr(stm, "_TOMB_QUEUE_MIN", 8)
+    client = fakeredis.FakeRedis(decode_responses=True)
+    memory = RedisShortTermMemory(
+        client, "s1", max_turns=1, ttl_sec=3600, user_id="u1"
+    )
+    tomb = tomb_key(memory.key)
+    tombq = tomb_queue_key(memory.key)
+    # 集合里 h 仍生效；队列里有一份旧副本（头部）和一份新副本（尾部）
+    client.sadd(tomb, "h-live")
+    client.rpush(tombq, "h-live", "h-live")
+    cap = max(stm._TOMB_QUEUE_MIN, memory.max_turns * 2 * 128)
+    memory._write_tombstones([f"n{index}" for index in range(cap - 1)], [])
+    # 队列 len = 2 + cap - 1 > cap：头部旧副本被弹出，但尾部新副本仍在
+    assert client.llen(tombq) == cap
+    assert client.sismember(tomb, "h-live"), (
+        "队列仍有同指纹新副本时，弹出旧副本不能删掉仍生效的墓碑"
+    )
+    print("✓ 墓碑裁剪不误删仍有队列副本的墓碑")
+
+
 def test_tomb_queue_adopts_legacy_members():
     """升级前的墓碑集合没有配套队列：首次写入时一次性接管现有成员。"""
     from context.short_term_memory import RedisShortTermMemory, tomb_queue_key
@@ -635,6 +684,12 @@ if __name__ == "__main__":
     mp = _pytest.MonkeyPatch()
     try:
         test_tomb_queue_bounded_and_pruned(mp)
+        test_tomb_queue_dedupes_stale_entries_on_readd()
+    finally:
+        mp.undo()
+    mp = _pytest.MonkeyPatch()
+    try:
+        test_tomb_queue_duplicate_eviction_keeps_live_member(mp)
     finally:
         mp.undo()
     print("\n全部通过")

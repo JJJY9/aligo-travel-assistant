@@ -121,6 +121,35 @@ def test_persist_turn_reuses_staged_timestamps():
     print("✓ 落库沿用暂存时间戳（短期/长期内容指纹一致）")
 
 
+def test_persist_turn_uses_explicit_user_timestamp():
+    """显式传入的暂存时间戳只消耗自己那一对条目。
+
+    drain 超时后上一轮写线程晚到，按内容「取最近一次」会 pop 到下一轮
+    同文提问的时间戳，两轮时间戳互换；显式值必须原样落库，且不误删
+    另一轮仍在列表中的条目。
+    """
+    manager = MemoryManager("u-ts-explicit", "s1", storage_path=tempfile.mkdtemp())
+    first_ts = manager.stage_message("user", "同文问题")
+    import time as _time
+
+    _time.sleep(0.002)
+    second_ts = manager.stage_message("user", "同文问题")
+    assert first_ts and second_ts and first_ts != second_ts
+
+    manager.persist_turn("同文问题", "回答", user_timestamp=second_ts)
+
+    history = manager.long_term.get_chat_history(session_id="s1")
+    assert [m["role"] for m in history] == ["user", "assistant"], history
+    assert history[0]["timestamp"] == second_ts, (
+        "落库必须使用本回合显式时间戳，而不是按内容取到的下一轮时间戳"
+    )
+    assert ("同文问题", first_ts) in manager._staged_user_timestamps, (
+        "不能顺手消耗另一轮的暂存条目"
+    )
+    assert ("同文问题", second_ts) not in manager._staged_user_timestamps
+    print("✓ persist_turn 使用显式暂存时间戳（不误取同文条目）")
+
+
 def test_persist_turn_reports_backend_clamped_timestamp(monkeypatch):
     """后端钳平助手时间戳后，上报值与短期副本必须等于真实落库值。
 
@@ -654,6 +683,7 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_persist_turn_reuses_staged_timestamps()
+    test_persist_turn_uses_explicit_user_timestamp()
     _mp = pytest.MonkeyPatch()
     try:
         test_persist_turn_reports_backend_clamped_timestamp(_mp)

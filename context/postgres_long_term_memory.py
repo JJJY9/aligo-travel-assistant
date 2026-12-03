@@ -1205,28 +1205,61 @@ class PostgresLongTermMemory:
                     # 静默覆盖并发修改并返回 200，违背 expect 的 409 契约
                     # （append_preference 的读-合并-写同为此模式）
                     self._abort_if_generation_changed(snapshot_generation)
-                if isinstance(shadow_keys, list) and shadow_keys:
-                    # 名额回收与 UPSERT 同一锁块、且在代次校验之后：重连
-                    # 中止不会先删掉影子行留下数据丢失。调用方随后的
-                    # best-effort 删除变为 no-op，失败也不再留下 cap+1
+                shadow_delete = (
+                    list(shadow_keys)
+                    if isinstance(shadow_keys, list) and shadow_keys
+                    else None
+                )
+
+                def run() -> None:
+                    # 影子行删除与 UPSERT 必须同一事务：连接是自动提交的，
+                    # 拆成两条语句时 DELETE 先落库、UPSERT 因连接重置 /
+                    # 磁盘满 / 语句错误失败，该偏好的唯一副本（影子行）
+                    # 消失且接口只报「可重试」，重试前偏好凭空丢失
+                    with self._conn.transaction(), self._conn.cursor() as cursor:
+                        if shadow_delete:
+                            cursor.execute(
+                                "DELETE FROM aligo_preferences"
+                                " WHERE user_id = %s AND pref_type = ANY(%s)",
+                                (self.user_id, shadow_delete),
+                            )
+                        cursor.execute(
+                            """
+                            INSERT INTO aligo_preferences (user_id, pref_type, value)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (user_id, pref_type)
+                            DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+                            """,
+                            (self.user_id, pref_type, self._json(value)),
+                        )
+
+                # 偏好 UPSERT 一律禁止重放：重连空档里类型可能被删 / 被
+                # 补位，重放会变成未经过上限复核的新增行
+                connection = getattr(self, "_conn", None)
+                if hasattr(connection, "transaction") and hasattr(
+                    connection, "cursor"
+                ):
+                    self._run_with_retry(run, replay_safe=False)
+                else:
+                    # 测试替身 / 部分构造实例没有 psycopg 连接，无法开启
+                    # 显式事务：退回逐条执行（真实连接始终具备 transaction）
+                    if shadow_delete:
+                        self._execute(
+                            "DELETE FROM aligo_preferences"
+                            " WHERE user_id = %s AND pref_type = ANY(%s)",
+                            (self.user_id, shadow_delete),
+                            replay_safe=False,
+                        )
                     self._execute(
-                        "DELETE FROM aligo_preferences"
-                        " WHERE user_id = %s AND pref_type = ANY(%s)",
-                        (self.user_id, shadow_keys),
+                        """
+                        INSERT INTO aligo_preferences (user_id, pref_type, value)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (user_id, pref_type)
+                        DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+                        """,
+                        (self.user_id, pref_type, self._json(value)),
                         replay_safe=False,
                     )
-                self._execute(
-                    """
-                    INSERT INTO aligo_preferences (user_id, pref_type, value)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (user_id, pref_type)
-                    DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-                    """,
-                    (self.user_id, pref_type, self._json(value)),
-                    # 偏好 UPSERT 一律禁止重放：重连空档里类型可能被删 / 被
-                    # 补位，重放会变成未经过上限复核的新增行
-                    replay_safe=False,
-                )
         # 提交成功后再推进版本：其它实例的快照缓存据此立即失效
         self._bump_shared_preference_version()
 
@@ -2519,8 +2552,55 @@ class PostgresLongTermMemory:
 
             created = 0
             updated = 0
+            # 编号规划 pass：写入前先把本批新增行的最终编号算定并预写水位。
+            # 逐行自动提交下「先写行、循环结束才写 aligo_trip_counters」，
+            # 循环中途失败会留下已提交的行而水位未推进——用户清掉残留行后
+            # 编号回落到 trip_1，与旧面板 / 导出里引用的历史 trip_id 冲突
+            # （update/delete 按 trip_id 命中会错改错删）。预写水位只可能
+            # 留下编号空洞，与「删除后的编号不复用」的承诺一致。
+            planned_ids: list[str | None] = []
+            planned_max = max_number
+            planning_used = set(used_trip_ids)
+            planned_index = set(index)
+            for trip in trips:
+                key = _key(
+                    trip.get("destination"),
+                    trip.get("origin"),
+                    trip.get("start_date"),
+                    trip.get("end_date") or trip.get("start_date"),
+                )
+                if key is not None and key in planned_index:
+                    # 同批重复 / 已存在的路线+日期：写入时走更新分支
+                    planned_ids.append(None)
+                    continue
+                if key is not None:
+                    planned_index.add(key)
+                planned_max += 1
+                requested_id = str(trip.get("trip_id") or "")
+                requested_number = trip_id_number(requested_id)
+                if (
+                    requested_number is not None
+                    and requested_id not in planning_used
+                ):
+                    planned_candidate = requested_id
+                    planned_max = max(planned_max, requested_number)
+                else:
+                    planned_candidate = f"trip_{planned_max}"
+                planning_used.add(planned_candidate)
+                planned_ids.append(planned_candidate)
+            if any(item is not None for item in planned_ids):
+                # 先预留编号水位（GREATEST 幂等）：即使写入循环中途失败，
+                # 已提交行的编号也已包含在水位里，删除残留后不会复用
+                _abort_if_reconnected()
+                self._execute(
+                    "INSERT INTO aligo_trip_counters (user_id, last_number) "
+                    "VALUES (%s, %s) "
+                    "ON CONFLICT (user_id) DO UPDATE SET last_number = GREATEST("
+                    "aligo_trip_counters.last_number, EXCLUDED.last_number)",
+                    (self.user_id, planned_max),
+                )
             try:
-                for trip in trips:
+                for position, trip in enumerate(trips):
                     destination = trip.get("destination")
                     start_date = str(trip.get("start_date") or "")
                     origin = trip.get("origin")
@@ -2600,18 +2680,15 @@ class PostgresLongTermMemory:
                         _abort_if_reconnected()
                         updated += 1
                         continue
-                    max_number += 1
-                    # 备份恢复的行可能自带 trip_id / timestamp：未被占用时
-                    # 沿用（与 JSON 批量保存、user_import 的承诺一致——恢复
-                    # 后编号与创建时间与备份相同）；冲突 / 非法时按水位重新
-                    # 编号、按恢复时间落库
-                    requested_id = str(trip.get("trip_id") or "")
-                    requested_number = trip_id_number(requested_id)
-                    if requested_number is not None and requested_id not in used_trip_ids:
-                        trip_id = requested_id
-                        max_number = max(max_number, requested_number)
-                    else:
-                        trip_id = f"trip_{max_number}"
+                    # 编号已在规划 pass 算定（水位也已预写）：这里只取用，
+                    # 不再在循环里推进 max_number
+                    planned_trip_id: str | None = planned_ids[position]
+                    if planned_trip_id is None:
+                        # 规划后索引不会变化（同一用户级锁内单线程写），
+                        # 兜底仍按水位临时编号，避免产生 None trip_id
+                        planned_max += 1
+                        planned_trip_id = f"trip_{planned_max}"
+                    trip_id = planned_trip_id
                     used_trip_ids.add(trip_id)
                     created_timestamp = trip.get("timestamp")
                     created_at = (
@@ -2663,15 +2740,6 @@ class PostgresLongTermMemory:
                     if key is not None and inserted is not None:
                         index[key] = int(inserted[0])
                     created += 1
-                if created:
-                    _abort_if_reconnected()
-                    self._execute(
-                        "INSERT INTO aligo_trip_counters (user_id, last_number) "
-                        "VALUES (%s, %s) "
-                        "ON CONFLICT (user_id) DO UPDATE SET last_number = GREATEST("
-                        "aligo_trip_counters.last_number, EXCLUDED.last_number)",
-                        (self.user_id, max_number),
-                    )
             except Exception as exc:  # noqa: BLE001 - 已提交部分要如实上报
                 raise PartialImportError(
                     f"批量保存在第 {created + updated} 条后失败：{exc}",

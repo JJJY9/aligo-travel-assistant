@@ -864,6 +864,7 @@ class AligoCLI:
             defer_supported = False
             retry_cache_supported = False
             retry_deadline_supported = False
+            user_query_supported = False
             try:
                 parameters = inspect.signature(
                     self.orchestrator.reply
@@ -873,6 +874,12 @@ class AligoCLI:
                     for item in parameters.values()
                 )
                 defer_supported = "defer_memory" in parameters or accepts_var_kwargs
+                # 本轮原话显式交给编排器（与 ConversationRuntime 一致）：
+                # 缺省时编排器从短期窗口推导 user_query，共享 Redis 并发 /
+                # 写失败回退影子时可能拿到别的回合提问
+                user_query_supported = (
+                    "user_query" in parameters or accepts_var_kwargs
+                )
                 # 整轮重试复用首轮已成功的子智能体结果（与 ConversationRuntime
                 # 一致）：一次 429/5xx 不再把所有子智能体全部重跑、重复计费
                 retry_cache_supported = (
@@ -886,6 +893,7 @@ class AligoCLI:
                 defer_supported = False
                 retry_cache_supported = False
                 retry_deadline_supported = False
+                user_query_supported = False
             orchestration_retry_cache: dict[str, dict[str, Any]] = {}
             try:
                 with self.console.status("正在调度智能体…", spinner="dots") as orchestration_status:
@@ -897,6 +905,8 @@ class AligoCLI:
 
                     def _reply_once():
                         options: dict[str, Any] = {"on_event": on_progress}
+                        if user_query_supported:
+                            options["user_query"] = user_input
                         if defer_supported:
                             options["defer_memory"] = True
                         if retry_cache_supported:
@@ -5446,6 +5456,12 @@ def run_knowledge_update_standalone(
     except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
         print(f"更新失败：{exc}")
         return 1
+    except KeyboardInterrupt:
+        # 中断可能落在整组替换中途：update_document 已在 BaseException
+        # 分支尽力回滚新分片（旧片保留 / 新版完整时清旧片），这里明确
+        # 提示状态，而不是静默以 130 退出让用户无从判断
+        print("更新被中断，未完成的整组替换已尽力回滚；如仍有残留请重试或检查知识库")
+        return 130
     parts = int(result.get("parts") or 1)
     suffix = f"，拆分为 {parts} 片" if parts > 1 else ""
     print(f"已更新知识片段 #{doc_id}{suffix}")
@@ -6592,6 +6608,29 @@ def run_session_delete_standalone(
         tombstone_token = f"cli-{uuid.uuid4().hex}"
         delete_completed = False
         shared_tombstone = False
+        delete_uncertain = False
+        delete_error: Exception | None = None
+        removed = 0
+
+        def _still_exists() -> bool:
+            """删除失败后复核会话是否仍在（读失败向外抛，按结果未知处理）。"""
+            if bool(store.get_chat_history(session_id=session_id)):
+                return True
+            if any(
+                trip.get("session_id") is not None
+                and str(trip.get("session_id")) == session_id
+                for trip in store.get_trip_history(limit=None)
+            ):
+                return True
+            titles = store.get_session_titles() or {}
+            pinned = store.get_pinned_sessions() or []
+            archived = store.get_archived_sessions() or []
+            return (
+                session_id in titles
+                or any(str(item).strip() == session_id for item in pinned)
+                or any(str(item).strip() == session_id for item in archived)
+            )
+
         try:
             shared_tombstone = mark_session_deleted(
                 user_id, session_id, source=tombstone_token, force=True
@@ -6599,13 +6638,26 @@ def run_session_delete_standalone(
             removed = store.delete_chat_session(session_id)
             delete_completed = True
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
-            if shared_tombstone:
-                # 删除失败、会话仍在：撤销本进程写的墓碑恢复可写
-                # （其它实例 / 进程写的墓碑值不是本 token，不会被误删）
-                unmark_session_deleted(
-                    user_id, session_id, source=tombstone_token, force=True
-                )
-            return _fail(f"删除会话失败：{exc}")
+            # 删除抛错不等于删除未发生：PG 后端的 DELETE 用 replay_safe=False，
+            # COMMIT 响应阶段断连时已在服务端提交、却按持久化失败上报。
+            # 无条件撤墓碑会把已删会话的删除保护一起撤掉——重查存在性，
+            # 与 Web DELETE 同一口径（仍存在才撤墓碑；已不存在保留保护并
+            # 继续清理短期记忆 / 检查点；重查失败保守保留墓碑）
+            try:
+                still_exists = _still_exists()
+            except Exception:  # noqa: BLE001 - 结果未知：保守保留墓碑
+                return _fail(f"删除会话失败：{exc}")
+            if still_exists:
+                if shared_tombstone:
+                    # 删除失败、会话仍在：撤销本进程写的墓碑恢复可写
+                    # （其它实例 / 进程写的墓碑值不是本 token，不会被误删）
+                    unmark_session_deleted(
+                        user_id, session_id, source=tombstone_token, force=True
+                    )
+                return _fail(f"删除会话失败：{exc}")
+            # 服务端已删除、仅提交确认丢失：保留删除保护，继续走收尾清理
+            delete_uncertain = True
+            delete_error = exc
         except BaseException:
             # Ctrl-C / SystemExit 等：删除未完成，撤销本进程墓碑。否则
             # 共享墓碑会保留 1 小时，其它实例把仍存在的会话当成已删除，
@@ -6660,6 +6712,13 @@ def run_session_delete_standalone(
         )
     except Exception:  # noqa: BLE001 - 版本推进失败不影响删除结果
         pass
+    if delete_uncertain:
+        # 会话已在服务端删除、仅提交确认丢失：删除保护与收尾清理都已完成，
+        # 但按失败上报（退出码 1 + 明确文案），避免调用方把「结果未知」
+        # 当成确定失败而放心继续写入旧会话
+        return _fail(
+            f"删除会话失败（服务端可能已删除，已保留删除保护）：{delete_error}"
+        )
     if as_json:
         print(
             json.dumps(

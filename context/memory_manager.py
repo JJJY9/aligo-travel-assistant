@@ -521,6 +521,7 @@ class MemoryManager:
         user_content: str,
         assistant_content: str,
         should_commit: Callable[[], bool] | None = None,
+        user_timestamp: str | None = None,
     ) -> bool:
         """一次性提交整轮问答（用户 + 助手）到长期记忆。
 
@@ -551,8 +552,19 @@ class MemoryManager:
                     self.user_id, self.session_id, force=True, create=False
                 )
         # 共用短期暂存已生成的消息时间戳：内容指纹（角色+内容+时间戳）
-        # 才能在长期记忆回填 / 故障重放与实时副本之间对齐
-        user_ts = self._pop_staged_user_timestamp(user_content)
+        # 才能在长期记忆回填 / 故障重放与实时副本之间对齐。运行层把
+        # stage_message 返回的时间戳随回合显式传入：drain 超时后旧写线程
+        # 晚到时按内容「取最近一次」会 pop 到下一轮同文提问的条目，两轮
+        # 时间戳互换、短期/长期指纹失配；显式值只清理自己那一对条目
+        user_ts: str | None
+        if user_timestamp is not None:
+            user_ts = user_timestamp
+            try:
+                self._staged_user_timestamps.remove((user_content, user_timestamp))
+            except ValueError:
+                pass
+        else:
+            user_ts = self._pop_staged_user_timestamp(user_content)
         assistant_ts = datetime.now().isoformat()
         # 后端在「用户暂存时间戳晚于助手时间戳」（回合中墙钟回拨 / 参数
         # 颠倒）时会把助手钳到用户再落库；这里先按同一口径钳平，保证
