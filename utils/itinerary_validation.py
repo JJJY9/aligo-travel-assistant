@@ -22,7 +22,16 @@ _MUST_SEE_TRIGGERS = (
 )
 # 后置触发词里不重复 _MUST_SEE_TRIGGERS 已覆盖的「必须去 / 一定要去 /
 # 不能错过 / 非去不可」：这些在捕获的终止 lookahead 里已有分支
-_MUST_SEE_SUFFIX_TRIGGERS = "必须都要去|都必须去|都要去|都得去|都去"
+_MUST_SEE_SUFFIX_TRIGGERS = (
+    "必须都要去|都必须去|都要去|都得去|都去"
+    # 「灵隐寺也要去 / 都想去 / 还得去」：不带「都」的「也/还」口语变体
+    "|也要去|也想去|还想去|都想去|也得去|还得去"
+)
+# 必去项条目边界：括注（括弧 / 冒号 / 方括号 / 破折号）同样是边界，
+# 否则「想去西湖（杭州）」在标点处既不能终止也不能被捕获，整项静默丢失
+_MUST_SEE_BOUND = r"[。！？；;\n（()：:【】—–]"
+_MUST_SEE_LEFT_BOUND = r"[。！？；;\n，,（(：:【】]"
+_MUST_SEE_RIGHT_BOUND = r"[。！？；;\n，,）)：:】]"
 _BUDGET_RE = re.compile(
     r"(?P<kind>预算|总预算|花费|费用)"
     # 冒号后必须紧跟金额（「费用：交通500」是分项不是总预算）；
@@ -44,8 +53,8 @@ _BUDGET_RE = re.compile(
     r"\s*(?P<unit2>万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
     r"(?:(?<=[万千kKwW])(?P<tail2>[0-9])(?P<tail_unit2>千|百)?(?![0-9]))?"
     r")?"
-    # 「花费2小时」「预算3天」不是金额
-    r"(?!\s*(?:个?(?:半)?(?:小时|钟头)|分钟|天|日|周|月))"
+    # 「花费2小时」「预算3天」「预算一个月」不是金额
+    r"(?!\s*(?:个?(?:半)?(?:小时|钟头)|分钟|天|日|个?周|个?(?:星期|礼拜|月)))"
 )
 # 分项开销不是整趟预算：被这些名词修饰的「花费 / 费用」只参与分项费用
 # 复核，不能当作总预算上限——否则正常行程会被误判 budget_exceeded 并触发
@@ -63,7 +72,10 @@ _ITEM_COST_PREFIX_RE = re.compile(
 # 人均口径：金额后的「/人、每人、一人」与夹在预算与金额之间的「每人」
 # 都不是整趟总预算（与前置「人均预算800」同口径按分项处理）
 _BUDGET_PER_PERSON_SUFFIX_RE = re.compile(
-    r"\s*(?:左右|上下|以内)?\s*(?:[/／]\s*(?:人|位)|每个人|每位|每人|一人|人均)"
+    r"\s*(?:左右|上下|以内)?\s*(?:[/／]\s*(?:人|位)|每个人|每位|每人|一人|人均|一位"
+    # 「一人500 / 一位500 / 一个人500」：人/位 后紧跟另一笔金额时按人均
+    # 口径跳过（要求后随数字，避免「预算一千人民币」被「人」误伤）
+    r"|个?(?:人|位)(?=\s*(?:\d|[一二两三四五六七八九十百千万零])))"
 )
 _BUDGET_PER_PERSON_MIDDLE_RE = re.compile(r"(?:每个人|每人|每位|人均|一人)")
 _MUST_SEE_RE = re.compile(
@@ -77,9 +89,9 @@ _MUST_SEE_RE = re.compile(
     r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,200}?"
     r"(?=(?:也不|也都|还|也|就|再|顺便|然后|接着)?"
     r"(?:(?:" + _MUST_SEE_SUFFIX_TRIGGERS + r")|"
-    r"(?:" + _MUST_SEE_TRIGGERS + r"))|[。！？；;\n]|$)"
+    r"(?:" + _MUST_SEE_TRIGGERS + r"))|" + _MUST_SEE_BOUND + r"|$)"
     r"|"
-    r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,24}(?=[、，,；;/ ]|$)"
+    r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,24}(?=[、，,；;/ ]|" + _MUST_SEE_BOUND + r"|$)"
     r")"
 )
 # 24 字兜底在枚举分隔符处截断后，继续取同一枚举的剩余项到句末 / 下一个
@@ -88,14 +100,16 @@ _MUST_SEE_ENUM_TAIL_RE = re.compile(
     r"[一-鿿A-Za-z0-9·、，,；;/ ]{2,}?"
     r"(?=(?:也不|也都|还|也|就|再|顺便|然后|接着)?"
     r"(?:(?:" + _MUST_SEE_SUFFIX_TRIGGERS + r")|"
-    r"(?:" + _MUST_SEE_TRIGGERS + r"))|[。！？；;\n]|$)"
+    r"(?:" + _MUST_SEE_TRIGGERS + r"))|" + _MUST_SEE_BOUND + r"|$)"
 )
 # 后置触发词：「西湖、灵隐寺都要去 / 故宫必须去 / 外滩不能错过」
 _MUST_SEE_SUFFIX_RE = re.compile(
-    r"(?:^|[。！？；;\n，,])\s*([一-鿿A-Za-z0-9·、；;/ ]{2,48}?)"
+    r"(?:^|" + _MUST_SEE_LEFT_BOUND + r")\s*([一-鿿A-Za-z0-9·、；;/ ]{2,48}?)"
     r"\s*(?:必须都要去|都必须去|必须去|必打卡|必去|都要去|都得去|都去"
-    r"|一定要去|不能错过|非去不可)"
-    r"(?=[。！？；;\n，,]|$)"
+    r"|一定要去|不能错过|非去不可"
+    r"|也要去|也想去|还想去|都想去|也得去|还得去)"
+    r"(?:看看|逛逛|玩)?"
+    r"(?=" + _MUST_SEE_RIGHT_BOUND + r"|$)"
 )
 # 否定语境（不想去 / 不太想去 / 不一定要去 / 不必去 / 无需去）：触发词
 # 前 6 个字里出现否定词、且否定词与触发词之间最多隔 2 个字时不算必去项。
@@ -108,6 +122,9 @@ _MUST_SEE_NEGATION_RE = re.compile(
     r"|(?<![特分个告级类性别派区识])别(?!人|的|处))"
     r"[^，。！？；\n]{0,2}$"
 )
+# 「不得不 / 不得已 / 迫不得已」是肯定复合词：先在否定窗口里整体剔除，
+# 否则「我不得不」会把紧邻触发词前的「不」判成否定
+_MUST_SEE_AFFIRMATIVE_RE = re.compile(r"(?:迫不得已|不得已|不得不)")
 # 费用字段的数值：千分位组（逗号后恰好三位）整体匹配，支持万 / 千 / k / w
 # 单位与科学计数法（5e3 元）
 _NUMBER_RE = re.compile(
@@ -119,11 +136,11 @@ _ADMIN_SUFFIXES = ("特别行政区", "自治区", "自治州", "地区", "市",
 # 「3月4日」里的「4日」是日期不是行程天数：匹配后再看数字前是否紧邻「月」
 # 小数天数（1.5 天）整体捕获，不能只取小数点后的尾数
 _DURATION_RE = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十]+)\s*(?:天|日)"
+    r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)\s*(?:天|日)"
 )
 # 「一周 / 两周 / 3 个星期」：周单位换算成 7 天
 _WEEK_DURATION_RE = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十]+)\s*(?:周|个?星期|个?礼拜)"
+    r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)\s*(?:周|个?星期|个?礼拜)"
 )
 # 裸「N日」消歧（20日左右出发 / 我5日出发 vs 去杭州5日 / 往返5日）：
 # 前缀剥掉代词与计划类填充词后落在句首 / 句读边界、后缀剥掉模糊词后以
@@ -351,6 +368,8 @@ def _clean_must_see(value: str) -> list[str]:
         "都要去",
         "都得去",
         "都去",
+        # 「X也是必去」经后缀触发时捕获段以「也是」结尾
+        "也是",
         # 枚举收尾词（「必去西湖、灵隐寺等」）：不是地名的一部分。
         # 「等」放最后，先剥「等等 / 等地 / 等著名」再剥裸「等」
         "等等",
@@ -493,7 +512,12 @@ def _date_range_days(requirements: dict[str, Any]) -> int | None:
 
 
 def _duration_number(raw: str) -> int | None:
-    """天数数值：小数天数向上取整（1.5 天跨两个日历日）。"""
+    """天数数值：小数天数向上取整（1.5 天跨两个日历日）。
+
+    无单位的中文数字连写（两三天 / 一两天 / 三五天）是概数，按首位取，
+    与编排层 ``_trip_duration_days`` 的口径一致；含 十/百/千/万 的结构化
+    数字（十二 / 二十 / 一百二十三 / 三百六十五）仍按位值解析。
+    """
     text = str(raw or "").strip()
     if len(text) > _MAX_NUMBER_TEXT:
         return None
@@ -502,6 +526,8 @@ def _duration_number(raw: str) -> int | None:
             return math.ceil(float(text))
         except (ValueError, OverflowError):
             return None
+    if len(text) > 1 and all(char in _CN_DIGITS for char in text):
+        return _CN_DIGITS[text[0]]
     return _cn_number(text)
 
 
@@ -747,7 +773,9 @@ def extract_requirements(
         pos = match.end()
         # 「不想去 / 不太想去 / 不一定要去 / 不必去」里的地点不是必去项
         negated = text[max(0, match.start() - 6) : match.start()]
-        if _MUST_SEE_NEGATION_RE.search(negated):
+        if _MUST_SEE_NEGATION_RE.search(
+            _MUST_SEE_AFFIRMATIVE_RE.sub("", negated)
+        ):
             continue
         captured = match.group(1)
         # 24 字兜底在分隔符处截断（第一分支的边界不含分隔符，停在分隔符

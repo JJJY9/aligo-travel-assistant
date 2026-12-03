@@ -6835,6 +6835,43 @@ def test_rerank_recovers_when_shared_model_loaded(monkeypatch):
     print("✓ 精排失败标记在共享模型就绪后解除")
 
 
+def test_weather_city_extraction_regex_hardening():
+    """裸「查 / 会」不再吃掉真实地名；长数字 / 尾缀串保持线性。"""
+    import time
+
+    agent = _load_skill("query-info", "InformationQueryAgent")(model=_FakeModel())
+    cases = {
+        "查东京天气": "东京",
+        "查纽约天气": "纽约",
+        "查三亚天气": "三亚",
+        "查尔斯顿天气": "查尔斯顿",
+        "查干湖天气": "查干湖",
+        "查亚峰天气": "查亚峰",
+        "查塔努加天气": "查塔努加",
+        "查谟天气": "查谟",
+        "四会天气": "四会",
+        "四会的天气": "四会",
+        "四会下雨吗": "四会",
+        "从北京去四会，天气怎么样": "四会",
+        "从北京去查尔斯顿的天气": "查尔斯顿",
+        "四会市天气怎么样": "四会市",
+        "查一下北京天气": "北京",
+        "查询杭州天气": "杭州",
+        "东京明天会下雨吗": "东京",
+        "三天后纽约天气": "纽约",
+        "12345天后东京天气": "东京",
+        "一两天后伦敦天气": "伦敦",
+        "当天气怎么样": "",
+    }
+    for query, expected in cases.items():
+        assert agent._extract_city_from_query(query) == expected, query
+    started = time.perf_counter()
+    assert agent._extract_city_from_query("天气" + "1" * 10000) == ""
+    assert agent._extract_city_from_query("天气" + "的" * 9999 + "X")
+    assert time.perf_counter() - started < 1.0
+    print("✓ 天气城市提取：真实地名不被削字，长输入线性")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理

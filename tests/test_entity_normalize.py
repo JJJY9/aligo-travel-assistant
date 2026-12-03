@@ -306,6 +306,39 @@ def test_date_accepts_fullwidth_separators():
     print("✓ 全角日期分隔符与半角同口径")
 
 
+def test_dot_dates_and_long_time_suffix_guard():
+    """带年份的点号日期与无年份点号区间；超长 T/空白串不再 O(n²)。"""
+    import time
+
+    from utils.entity_normalize import normalize_event_range, strip_clock_suffix
+
+    base = date(2026, 12, 3)
+    assert normalize_date("2026.3.4", base) == "2026-03-04"
+    assert normalize_date("2026.03.04", base) == "2026-03-04"
+    assert normalize_date("2026.3.12 09:00", base) == "2026-03-12"
+    assert normalize_date("2026.13.40", base) is None
+    assert normalize_date("2026.2.30", base) is None
+    # 混合年份区间：显式年份侧与无年份点号侧都要锚定到同一年
+    assert normalize_event_range(
+        "2026.3.4", "3.6", date(2026, 11, 30)
+    ) == ("2026-03-04", "2026-03-06")
+    assert normalize_event_range(
+        "3.4", "2026.3.6", date(2026, 11, 30)
+    ) == ("2026-03-04", "2026-03-06")
+    assert normalize_event_data(
+        {"start_date": "2026.3.4", "end_date": "3.6"}, date(2026, 11, 30)
+    ) == {"start_date": "2026-03-04", "end_date": "2026-03-06"}
+    # 合法时间后缀剥离语义不变
+    assert strip_clock_suffix("2026-12-1 09:00") == "2026-12-1"
+    assert strip_clock_suffix("2026-12-1T09:00") == "2026-12-1"
+    # 超长值直接原样返回：旧实现 20000 个 T 约 2-3 秒
+    started = time.perf_counter()
+    assert strip_clock_suffix("T" * 20000) == "T" * 20000
+    assert normalize_date("T" * 20000, base) is None
+    assert time.perf_counter() - started < 0.5
+    print("✓ 点号日期归一与超长时间后缀护栏")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -327,4 +360,5 @@ if __name__ == "__main__":
     test_truncated_iso_dates_are_rejected_not_folded()
     test_normalize_date_defaults_to_request_clock()
     test_date_accepts_fullwidth_separators()
+    test_dot_dates_and_long_time_suffix_guard()
     print("\n全部通过")

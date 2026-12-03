@@ -25,6 +25,7 @@ from utils.invisible_text import strip_invisible_format
 from utils.knowledge_paths import COLLECTION_NAME, knowledge_db_path
 from utils.milvus_client import get_milvus_client
 from utils.text_chunker import split_text
+from utils.text_search import nfkc_cannot_create_cjk_match
 
 logger = logging.getLogger(__name__)
 
@@ -486,6 +487,8 @@ def _search_hit(needle: str, text: object) -> bool:
     stripped_folded = strip_invisible_format(folded)
     if stripped_needle and stripped_needle in stripped_folded:
         return True
+    if nfkc_cannot_create_cjk_match(folded, needle):
+        return False
     if unicodedata.is_normalized("NFKC", needle) and unicodedata.is_normalized(
         "NFKC", folded
     ):

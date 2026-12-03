@@ -34,6 +34,11 @@ _SIMPLE_SKILL_RESULT_KEYS = (
 )
 
 _FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,})(.*)$")
+# 与 utils/session_markdown._MAX_BODY_LINES 同一口径（不能直接 import：
+# session_markdown → stored_message → result_formatter 循环依赖）。导入的
+# 50MB 级消息可能含数千万行：逐行 split + 正则会物化上千万个字符串
+# （800 万行实测约 1s、峰值约 500MB），超过行数上限时原样返回。
+_MAX_FENCE_SCAN_LINES = 200_000
 
 
 def _balance_code_fences(text: str) -> str:
@@ -44,6 +49,8 @@ def _balance_code_fences(text: str) -> str:
     补齐后各块自闭合，也不改变任何公开契约。围栏行按 CommonMark 允许
     最多 3 个空格缩进。
     """
+    if text.count("\n") > _MAX_FENCE_SCAN_LINES:
+        return text
     open_ticks = 0
     for line in text.split("\n"):
         match = _FENCE_OPEN_RE.match(line)

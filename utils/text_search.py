@@ -38,15 +38,54 @@ def ci_find(haystack: str, needle: str) -> int:
             return index
         # casefold 逐字符展开（ß→ss、İ→i+组合点），宽度和不变；命中的折叠
         # 下标落在哪个原字符的展开区间内就返回该字符的原文下标。
-        position = 0
-        for original_index, char in enumerate(haystack):
-            width = len(char.casefold())
-            if position + width > index:
-                return original_index
-            position += width
+        return _folded_index_to_original(haystack, index)
+    if len(haystack) > _NFKC_HAYSTACK_LIMIT:
+        # re.IGNORECASE 兜底要逐起点做大小写折叠比较：45MB 单条消息是数十秒
+        # 级开销。超长消息放弃这一兜底（İ/ı 等正则专属折叠属有界退化），
+        # 与会话搜索对 >2MB 消息的其它兜底同一口径。
         return -1
     match = re.search(re.escape(needle), haystack, re.IGNORECASE)
     return match.start() if match else -1
+
+
+def _folded_index_to_original(haystack: str, index: int) -> int:
+    """把 casefold 串上的下标映射回原文下标。
+
+    只有会展开的字符（ß/İ/连字等）需要偏移；用 C 层正则一次定位全部展开
+    字符，避免对每个命中下标都从串首逐字符 ``casefold()``（含一个 ß 的
+    2MB 消息每次命中约 180ms）。
+    """
+    expanding = [char for char in set(haystack) if len(char.casefold()) != 1]
+    if not expanding:
+        return index
+    pattern = re.compile("|".join(re.escape(char) for char in expanding))
+    extra = 0
+    for match in pattern.finditer(haystack):
+        start = match.start()
+        width = len(match.group().casefold())
+        if index < start + extra:
+            return index - extra
+        if index < start + extra + width:
+            return start
+        extra += width - 1
+    return index - extra
+
+
+def ci_contains(haystack: str, needle: str) -> bool:
+    """只判存在性的大小写不敏感查找（与 ``ci_find(...) >= 0`` 等价）。
+
+    布尔调用方拿不到也不需要一个原文下标，跳过 casefold 宽度映射这段
+    按命中位置线性增长的 Python 扫描。
+    """
+    if not needle:
+        return False
+    if needle == needle.lower() == needle.upper():
+        return needle in haystack
+    if needle.casefold() in haystack.casefold():
+        return True
+    if len(haystack) > _NFKC_HAYSTACK_LIMIT:
+        return False
+    return re.search(re.escape(needle), haystack, re.IGNORECASE) is not None
 
 
 # 空白折叠的分块大小（测试会临时调小以覆盖块边界）：只在空白边界切块，
@@ -99,6 +138,47 @@ _MARKDOWN_TABLE_SEPARATOR = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 _NFKC_HAYSTACK_LIMIT = 2 * 1024 * 1024
 # 可见文本兜底最多探测的「首词」命中位置数：防止单条消息里首词高频出现
 _VISIBLE_PROBE_LIMIT = 8
+# NFKC 快速跳过（#1081）：纯 CJK 查询（本身 NFKC 稳定）且正文不含任何
+# 「NFKC 会产出新 CJK 表意文字 / 会被片段清洗删除的记号字符」的兼容源时，
+# 整段 NFKC 不可能产生新命中（含全角标点的正文不再逐条重排）。范围由
+# 全码点枚举生成，tests/test_webapp.py 以完备性断言防漂移。
+_STABLE_CJK_RE = re.compile(
+    r"[㐀-䶿一-鿿﨎﨏﨑﨓-﨔"
+    r"﨟﨡﨣-﨤﨧-﨩"
+    r"\U00020000-\U0002A6DF\U0002A700-\U0002B73F\U0002B740-\U0002B81F"
+    r"\U0002B820-\U0002CEAF\U0002CEB0-\U0002EBEF\U00030000-\U0003134F]+"
+)
+_NFKC_SENSITIVE_RE = re.compile(
+    r"[`‼⁈-⁉⁽-⁾₍-₎⑴-⒇"
+    r"⒜-⒵⺟⻳⼀-⿕〸-〺㆒-㆟"
+    r"㈀-㉇㊀-㊰㋀-㋋㋿㍘-㍰"
+    r"㍻-㍿㏠-㏾豈-嗀塚晴凞-羽"
+    r"蘒諸逸-都飯-舘並-龎︕"
+    r"︳-︶﹇-﹈﹍-﹏﹗﹙-﹚﹡"
+    r"！（-＊［］＿-｀～"
+    r"\U0001F110-\U0001F129\U0001F210-\U0001F212\U0001F214-\U0001F23B"
+    r"\U0001F240-\U0001F248\U0001F250-\U0001F251\U0002F800-\U0002FA1D]"
+)
+
+
+def _nfkc_fast_path_possible(haystack: str, needle: str, norm_needle: str) -> bool:
+    """纯 CJK 查询 + 正文无 NFKC 敏感源时，正文侧重排不可能带来新命中。"""
+    return (
+        norm_needle == needle
+        and _STABLE_CJK_RE.fullmatch(needle) is not None
+        and _NFKC_SENSITIVE_RE.search(haystack) is None
+    )
+
+
+def nfkc_cannot_create_cjk_match(haystack: str, needle: str) -> bool:
+    """NFKC 是否不可能让纯 CJK 查询在正文中产生新命中（快速跳过用）。
+
+    知识面板等「查询与正文各自 NFKC 后比较」的调用方可在精确 / 不可见
+    字符路径均未命中后用它跳过整段 normalize；范围与 ``_nfkc_match_snippet``
+    的门控同源（敏感源集合更宽，只会更保守）。
+    """
+    norm_needle = " ".join(unicodedata.normalize("NFKC", needle).split())
+    return _nfkc_fast_path_possible(haystack, needle, norm_needle)
 
 
 def strip_markdown_links(text: str) -> str:
@@ -212,11 +292,19 @@ def _probe_anchor(haystack: str, needle: str) -> str:
     first = needle.split(" ", 1)[0]
     if not first:
         return ""
-    if ci_find(haystack, first) >= 0:
+    if ci_contains(haystack, first):
         return first
+    # 24 个前缀探测只 casefold 一次：逐前缀 ci_find 会对整条消息重复
+    # casefold / 正则回退（一次未命中消息最多 25 次全量扫描）
+    folded = haystack.casefold()
+    bounded = len(haystack) <= _NFKC_HAYSTACK_LIMIT
     for size in range(min(len(first), 24), 0, -1):
         prefix = first[:size].strip()
-        if prefix and ci_find(haystack, prefix) >= 0:
+        if not prefix:
+            continue
+        if prefix.casefold() in folded:
+            return prefix
+        if bounded and ci_find(haystack, prefix) >= 0:
             return prefix
     return ""
 
@@ -234,6 +322,9 @@ def _visible_match_snippet(haystack: str, needle: str, radius: int) -> str:
     if not first:
         return ""
     probe = ci_find(haystack, first)
+    folded = haystack.casefold()
+    folded_first = first.casefold()
+    lengths_equal = len(folded) == len(haystack)
     probes = 0
     span = radius * 4 + len(needle)
     while probe >= 0 and probes < _VISIBLE_PROBE_LIMIT:
@@ -254,8 +345,15 @@ def _visible_match_snippet(haystack: str, needle: str, radius: int) -> str:
         next_from = probe + 1
         if next_from >= len(haystack):
             break
-        found = ci_find(haystack[next_from:], first)
-        probe = next_from + found if found >= 0 else -1
+        if lengths_equal:
+            # 折叠前后长度一致时折叠下标即原文下标，直接按 offset 递进，
+            # 不再对剩余全文做 haystack[next_from:] 切片（大消息会复制整段）
+            probe = folded.find(folded_first, next_from)
+        elif len(haystack) <= _NFKC_HAYSTACK_LIMIT:
+            found = ci_find(haystack[next_from:], first)
+            probe = next_from + found if found >= 0 else -1
+        else:
+            probe = -1
     return ""
 
 
@@ -273,8 +371,10 @@ def _nfkc_match_snippet(haystack: str, needle: str, radius: int) -> str:
     candidates: list[tuple[str, str]] = []
     if norm_needle != needle:
         candidates.append((haystack, norm_needle))
-    if len(haystack) <= _NFKC_HAYSTACK_LIMIT and not unicodedata.is_normalized(
-        "NFKC", haystack
+    if (
+        len(haystack) <= _NFKC_HAYSTACK_LIMIT
+        and not unicodedata.is_normalized("NFKC", haystack)
+        and not _nfkc_fast_path_possible(haystack, needle, norm_needle)
     ):
         norm_hay = " ".join(
             unicodedata.normalize("NFKC", collapsed_whitespace(haystack)).split()
@@ -344,16 +444,16 @@ def title_matches_query(title: object, needle: str) -> bool:
     collapsed = " ".join(str(title or "").split())
     if not needle:
         return True
-    if ci_find(collapsed, needle) >= 0:
+    if ci_contains(collapsed, needle):
         return True
     norm_title = " ".join(unicodedata.normalize("NFKC", collapsed).split())
     norm_needle = " ".join(unicodedata.normalize("NFKC", needle).split())
-    if ci_find(norm_title, norm_needle) >= 0:
+    if ci_contains(norm_title, norm_needle):
         return True
     stripped_title = strip_invisible_format(norm_title)
     stripped_needle = strip_invisible_format(norm_needle)
     if stripped_needle and (
         stripped_title != norm_title or stripped_needle != norm_needle
     ):
-        return ci_find(stripped_title, stripped_needle) >= 0
+        return ci_contains(stripped_title, stripped_needle)
     return False

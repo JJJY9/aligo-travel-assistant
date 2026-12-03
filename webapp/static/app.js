@@ -385,7 +385,13 @@ function hasValidIdShape(value) {
   // length 判断会把 33 个星形字母这类合法 ID 误拒
   if (!text || Array.from(text).length > 64) return false;
   try {
-    return /^[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d-]+$/u.test(text);
+    // 属性转义写在正则字面量里是解析期 early error，try / catch 捕获不到：
+    // 不支持的引擎会让整份 app.js 解析失败（白屏），fallback 永远执行不到。
+    // 改走 RegExp 构造函数，SyntaxError 在运行期抛出、可捕获
+    return new RegExp(
+      "^[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\u200c\\u200d-]+$",
+      "u",
+    ).test(text);
   } catch {
     return /^[A-Za-z0-9_一-龥-]{1,64}$/.test(text);
   }
@@ -675,6 +681,26 @@ function queryTokenPattern(query) {
   return tokens.join("\\s+");
 }
 
+function nfkcIndexView(text) {
+  // NFKC 会改变长度（㎏→kg、㈱→(株)、全角→半角）：逐 UTF-16 码元记录
+  // 归一文本每个单元对应原文字元的起止下标，命中后按原文精确切高亮 /
+  // 窗口，不能直接拿归一文本的下标去切原文
+  const starts = [];
+  const ends = [];
+  let folded = "";
+  let offset = 0;
+  for (const char of String(text ?? "")) {
+    const piece = char.normalize("NFKC");
+    for (let i = 0; i < piece.length; i += 1) {
+      starts.push(offset);
+      ends.push(offset + char.length);
+    }
+    folded += piece;
+    offset += char.length;
+  }
+  return { folded, starts, ends };
+}
+
 function highlightSnippet(text, query) {
   const source = String(text ?? "");
   const needle = String(query || "").trim();
@@ -683,27 +709,46 @@ function highlightSnippet(text, query) {
   // 大小写不敏感匹配直接在原文上做：toLowerCase 可能改变字符串长度
   // （如 İ → i̇ 变成两个码点），用它算出的下标去切原文会错位
   let pattern = new RegExp(queryTokenPattern(needle), "gi");
+  let target = source;
+  let indexStarts = null;
+  let indexEnds = null;
   if (!pattern.test(source)) {
     // 全角 / 半角兼容字符（输入法全角模式）：会话搜索与知识面板列表的
     // 服务端匹配都有 NFKC 兜底，前端按 NFKC 归一后的查询重试，避免
     // 「命中却没有高亮」
     const normalized = needle.normalize("NFKC");
-    if (normalized === needle) return escapeHtml(source);
-    pattern = new RegExp(queryTokenPattern(normalized), "gi");
+    if (normalized !== needle) {
+      pattern = new RegExp(queryTokenPattern(normalized), "gi");
+    }
+    if (!pattern.test(source)) {
+      // 反向：正文是全角 / 兼容字符、查询是半角（服务端 _search_hit 双向
+      // 归一命中）。基于归一的正文视图再试一次，命中后按下标映射回原文
+      const view = nfkcIndexView(source);
+      if (view.folded === source) return escapeHtml(source);
+      pattern = new RegExp(queryTokenPattern(normalized), "gi");
+      if (!pattern.test(view.folded)) return escapeHtml(source);
+      target = view.folded;
+      indexStarts = view.starts;
+      indexEnds = view.ends;
+    }
   }
   pattern.lastIndex = 0;
   const parts = [];
   let cursor = 0;
-  let match = pattern.exec(source);
+  let match = pattern.exec(target);
   if (!match) return escapeHtml(source);
   while (match) {
     const found = match.index;
-    parts.push(escapeHtml(source.slice(cursor, found)));
-    parts.push(
-      `<mark>${escapeHtml(source.slice(found, found + match[0].length))}</mark>`,
-    );
-    cursor = found + match[0].length;
-    match = pattern.exec(source);
+    let start = found;
+    let end = found + match[0].length;
+    if (indexStarts) {
+      start = indexStarts[found];
+      end = indexEnds[found + match[0].length - 1];
+    }
+    parts.push(escapeHtml(source.slice(cursor, start)));
+    parts.push(`<mark>${escapeHtml(source.slice(start, end))}</mark>`);
+    cursor = end;
+    match = pattern.exec(target);
   }
   parts.push(escapeHtml(source.slice(cursor)));
   return parts.join("");
@@ -8010,18 +8055,31 @@ function knowledgePreview(content, query) {
   // 空白按词拆分匹配，覆盖服务端的空白折叠命中）
   const pattern = queryTokenPattern(needle);
   let match = new RegExp(pattern, "i").exec(text);
+  let index = match ? match.index : -1;
   if (!match) {
     // 全角 / 半角兼容字符（输入法全角模式）：服务端列表搜索有 NFKC 兜底
     // 命中，预览窗口也要按归一后的查询重试，否则「命中却没有关键词窗口」
     const normalized = needle.normalize("NFKC");
     if (normalized !== needle) {
       match = new RegExp(queryTokenPattern(normalized), "i").exec(text);
+      if (match) index = match.index;
     }
     if (!match) {
-      return sliceCodePoints(text, 140);
+      // 反向：正文是全角 / 兼容字符、查询是半角。服务端双向归一判定命中，
+      // 预览按正文的归一视图定位，再映射回原文下标切窗口
+      const view = nfkcIndexView(text);
+      if (view.folded === text) {
+        return sliceCodePoints(text, 140);
+      }
+      const bodyMatch = new RegExp(queryTokenPattern(normalized), "i").exec(
+        view.folded,
+      );
+      if (!bodyMatch) {
+        return sliceCodePoints(text, 140);
+      }
+      index = view.starts[bodyMatch.index];
     }
   }
-  const index = match.index;
   // UTF-16 下标换算成码点下标，避免窗口边界劈开 emoji 代理对
   const startIndex = Math.max(0, Array.from(text.slice(0, index)).length - 48);
   const end = Math.min(chars.length, startIndex + 140);

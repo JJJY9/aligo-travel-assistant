@@ -252,9 +252,12 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
     for start, value, end, looks in iter_json_object_spans_with_repair(stripped):
         if value is not None and end is not None:
             candidates.append((start, stripped[start:end]))
-        elif looks or _envelope_key_in_window(stripped[start:], result_key):
+        elif looks or _envelope_key_in_window(
+            stripped[start : start + 2000], result_key
+        ):
             # 只有片段本身像结果信封、或位于文本开头时才按 max_tokens 截断：
             # 散文里夹带的 JSON 示例（{"time": "23:00"}）不是本技能的答案
+            # （窗口判定只读前 2000 字符，不再整段复制剩余文本）
             if _looks_like_own_envelope(stripped, start, result_key):
                 truncated_result = True
     candidates.append((0, stripped))

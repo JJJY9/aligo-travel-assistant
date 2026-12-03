@@ -521,6 +521,75 @@ def test_overflowing_number_literals_rejected():
 _DIRECT_RUN_SKIP: dict[str, str] = {
 }
 
+def test_brace_scan_is_linear_and_equivalent():
+    """成串未配平花括号不再 O(n²)，且 span 语义与逐点扫描一致。"""
+    import json
+    import time
+
+    from utils import json_parser
+
+    def _reference_spans(text):
+        index = 0
+        decoder = json.JSONDecoder(
+            parse_constant=json_parser.reject_json_constant,
+            parse_float=json_parser.reject_non_finite_float,
+        )
+        out = []
+        while True:
+            index = text.find("{", index)
+            if index < 0:
+                return out
+            end = json_parser._object_span_end(text, index, "{", "}")
+            fragment = text[index:end] if end is not None else text[index:]
+            value = None
+            if end is not None:
+                try:
+                    parsed, _ = decoder.raw_decode(fragment, 0)
+                except (json.JSONDecodeError, ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    value = parsed
+                else:
+                    value = json_parser._repair_object_fragment(fragment)
+            if value is not None:
+                out.append((index, value, end, False))
+                index = end if end is not None else index + 1
+                continue
+            looks = json_parser._looks_like_result_object(
+                fragment, unclosed=end is None
+            )
+            if not json_parser._starts_json_object(text, index):
+                out.append((index, None, end, looks))
+                index += 1
+                continue
+            out.append((index, None, end, looks))
+            index = end if end is not None else len(text)
+
+    samples = [
+        "{" * 20,
+        "{" * 20 + "}",
+        "{{}}",
+        '{"a":{"b":1}}',
+        'x "{ }',
+        '{"a": 1',
+        "注：例如 {城市：杭州",
+        '{"a":"}"}',
+        '{"a":"\\\\"}"}',
+        '{"results": [{"x": 1}]}',
+        "}{}",
+        '{"a": "b"} 尾注 {x',
+    ]
+    for text in samples:
+        assert list(json_parser._iter_object_spans(text)) == _reference_spans(
+            text
+        ), text
+    started = time.perf_counter()
+    spans = list(json_parser._iter_object_spans("{" * 8000))
+    assert len(spans) == 8000
+    assert time.perf_counter() - started < 1.0
+    print("✓ 花括号扫描线性化且语义等价")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -587,6 +656,7 @@ if __name__ == "__main__":
         test_parse_failure_log_redacts_credentials(_shim)
     finally:
         _shim.close()
+    test_brace_scan_is_linear_and_equivalent()
     print("\n全部通过")
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")

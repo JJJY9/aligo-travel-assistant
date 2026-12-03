@@ -193,7 +193,10 @@ def _normalize_trip_date(value: str) -> str:
     day = int(match.group(3))
     if not (1 <= month <= 12 and 1 <= day <= 31):
         return value
-    return f"{match.group(1)}-{month:02d}-{day:02d}"
+    # 年份同样 int() 归一：\d 接受全部 Unicode Nd（阿拉伯-印度 / 全角等），
+    # 原样拼回会得到「٢٠٢٦-03-12」这类混合脚本串，既不是原文也不是规范
+    # ISO，与 normalize_identity_date 口径不一致
+    return f"{int(match.group(1)):04d}-{month:02d}-{day:02d}"
 
 
 _MAX_JSON_DEPTH = 256

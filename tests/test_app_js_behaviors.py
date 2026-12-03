@@ -88,6 +88,19 @@ def test_knowledge_preview_locates_hits_in_original_text():
     print("✓ 知识库预览原文定位（İ / emoji / 元字符 / 空白折叠）")
 
 
+def test_id_shape_regex_is_runtime_catchable():
+    """\\p{...} 属性转义必须走 RegExp 构造函数。
+
+    写在正则字面量里是脚本解析期 early error：不支持该语法的旧引擎会让
+    整份 app.js 白屏，函数体内的 try / catch 永远执行不到。
+    """
+    source = open(APP_JS, encoding="utf-8").read()
+    assert "return /^[\\p{" not in source, (
+        "含属性转义的正则字面量在旧引擎上是解析期错误，fallback 不可达"
+    )
+    assert "new RegExp(" in source
+
+
 def test_frontend_render_helpers():
     """转义 / 高亮 / Markdown 渲染 / 截断 / 偏好格式化的回归基线。"""
     results = _run_harness("render")
@@ -108,6 +121,22 @@ def test_frontend_render_helpers():
     assert (
         results["highlight_fullwidth"] == "会议在<mark>2026</mark>年3月举行"
     ), "全角查询对半角正文命中时（服务端 NFKC 兜底）必须产生高亮"
+    # 反向：正文全角、查询半角（服务端 _search_hit 双向归一命中）同样要
+    # 高亮；NFKC 改变长度（㎏→kg）时按原文下标回切，不能错位
+    assert (
+        results["highlight_nfkc_body"] == "<mark>ＡＢＣ</mark> 航班"
+    ), results["highlight_nfkc_body"]
+    assert (
+        results["highlight_nfkc_body_digits"] == "<mark>２０２６</mark>年"
+    ), results["highlight_nfkc_body_digits"]
+    assert "ＡＢＣ" in results["highlight_nfkc_body_expand"], (
+        results["highlight_nfkc_body_expand"]
+    )
+    assert "㎏" in results["highlight_nfkc_body_expand"]
+    assert "前文" in results["preview_nfkc_body"], (
+        "全角正文 + 半角查询的命中要出现在预览窗口里（此前停在开头 140 字）"
+    )
+    assert "ＡＢＣ" in results["preview_nfkc_body"]
     # 斜杠日期与后端 trip_interval 的身份口径一致：徽标不能只在后端有
     assert results["date_unpadded"] == "2026-01-05", results["date_unpadded"]
     assert results["date_slash"] == "2026-03-12", results["date_slash"]
@@ -2815,6 +2844,7 @@ if __name__ == "__main__":
     test_session_request_race_guards()
     test_retired_thread_reset_on_open_session()
     test_knowledge_preview_locates_hits_in_original_text()
+    test_id_shape_regex_is_runtime_catchable()
     test_frontend_render_helpers()
     test_markdown_table_code_spans_and_bidi_display()
     test_frontend_detail_fixes()

@@ -7501,6 +7501,23 @@ def test_parse_user_export_warns_unknown_top_level_sections():
     assert clean_warnings == [], clean_warnings
     print("✓ 恢复端对未知顶层段给出跨版本提示")
 
+def test_normalize_trip_date_uses_ascii_year():
+    """非 ASCII Nd 年份归一为规范 ISO，与 normalize_identity_date 同口径。"""
+    from utils.user_import import _normalize_trip_date
+
+    for text in (
+        "٢٠٢٦-٣-١٢",  # 阿拉伯-印度数字 U+0660
+        "۲۰۲۶-۳-۱۲",  # 扩展阿拉伯-印度数字 U+06F0
+        "२०२६-३-१२",  # 天城文数字 U+0966
+        "２０２６-０３-１２",  # 全角数字
+    ):
+        assert _normalize_trip_date(text) == "2026-03-12", text
+    assert _normalize_trip_date("2026-3-12") == "2026-03-12"
+    assert _normalize_trip_date("2026-13-40") == "2026-13-40"
+    assert _normalize_trip_date("待定") == "待定"
+    print("✓ 行程日期年份按 ASCII 归一")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理
