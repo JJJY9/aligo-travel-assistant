@@ -255,6 +255,7 @@ def _read_literal_api_key(local_file: Path) -> str:
     except (OSError, UnicodeDecodeError, SyntaxError) as exc:
         raise RuntimeError(_config_local_problem(exc)) from None
     found = False
+    last_literal: str | None = None
     for node in tree.body:
         if isinstance(node, ast.Assign):
             targets, value = node.targets, node.value
@@ -270,11 +271,15 @@ def _read_literal_api_key(local_file: Path) -> str:
         except (ValueError, TypeError, SyntaxError):
             literal = None
         if isinstance(literal, str):
-            _warn_config(
-                "已从 %s 读取字面量 API_KEY（安装形态不执行 config_local.py 中的代码）",
-                local_file,
-            )
-            return literal
+            # 重复赋值按模块语义以最后一次为准（源码形态 import 即如此）：
+            # 换钥后残留旧 API_KEY 行时，安装形态不得继续用已吊销的旧密钥
+            last_literal = literal
+    if last_literal is not None:
+        _warn_config(
+            "已从 %s 读取字面量 API_KEY（安装形态不执行 config_local.py 中的代码）",
+            local_file,
+        )
+        return last_literal
     if found:
         raise RuntimeError(
             "config_local.py 的 API_KEY 必须是字符串字面量（形如 "
@@ -479,7 +484,11 @@ RAG_CONFIG: RAGConfig = {
     "hybrid_candidates": _clamp_warn(
         "RAG_HYBRID_CANDIDATES", _env_int("RAG_HYBRID_CANDIDATES", 20), 1, 200
     ),
-    "rrf_k": _clamp_warn("RAG_RRF_K", _env_int("RAG_RRF_K", 60), 1),
+    # 上限 10000：RRF 是平滑常数，数百以上已无检索语义；数百位的超大
+    # 整数会在融合时 1.0/(k+rank+1) 转 float 抛 OverflowError——每次知识
+    # 问答都退化为纯向量且只有运行期告警（与 LLM_REQUEST_TIMEOUT_SEC /
+    # CHAT_RATE_WINDOW_SEC 的超大值钳制同口径）
+    "rrf_k": _clamp_warn("RAG_RRF_K", _env_int("RAG_RRF_K", 60), 1, 10000),
     "rerank_model": _env_str("RAG_RERANK_MODEL", ""),
     "rerank_candidates": _clamp_warn(
         "RAG_RERANK_CANDIDATES", _env_int("RAG_RERANK_CANDIDATES", 20), 1, 200

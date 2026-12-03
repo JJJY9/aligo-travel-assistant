@@ -260,7 +260,9 @@ def rrf_fuse(
     同一 id 在多路出现时分数累加；返回按 RRF 分数降序的新列表，
     不改写输入文档。
     """
-    denominator = max(1, int(k))
+    # 配置侧已钳制到 1..10000，这里兜底直调方：数百位整数在
+    # 1.0/(denominator+rank+1) 转 float 会 OverflowError
+    denominator = max(1, min(int(k), 1_000_000))
     fused: dict[str, dict[str, Any]] = {}
     for ranked in ranked_lists:
         for rank, doc in enumerate(ranked):

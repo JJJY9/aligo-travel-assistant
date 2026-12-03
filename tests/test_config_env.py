@@ -206,6 +206,49 @@ def test_installed_form_accepts_utf8_bom_and_coding_cookie():
     print("✓ 安装形态 config_local.py 接受 UTF-8 BOM 与 coding cookie")
 
 
+def test_installed_form_last_literal_api_key_wins():
+    """重复赋值 API_KEY 时安装形态与源码 import 同口径：最后一次生效。
+
+    换钥后残留旧 ``API_KEY`` 行是常见写法：安装形态若取第一条字面量，
+    wheel 部署会继续用已吊销的旧密钥（401），源码启动却正常。
+    """
+    import runpy
+    import shutil
+
+    isolated = tempfile.mkdtemp(prefix="chailv_cfg_iso_last_")
+    shutil.copyfile(Path(project_root, "config.py"), Path(isolated, "config.py"))
+    run_dir = tempfile.mkdtemp(prefix="chailv_cfg_run_last_")
+    source = 'API_KEY = "sk-first"\nAPI_KEY = "sk-second"\n'
+    Path(run_dir, "config_local.py").write_text(source, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("LLM_API_KEY", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    script = (
+        "import sys;"
+        f"sys.path.insert(0, r'{isolated}');"
+        "import config;"
+        "print(repr(config.LLM_CONFIG['api_key']))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=run_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == repr("sk-second"), result.stdout
+    # 源码形态的模块语义（最后一次赋值）作为对照，锁定两形态一致
+    assert (
+        runpy.run_path(str(Path(run_dir, "config_local.py")))["API_KEY"]
+        == "sk-second"
+    )
+    print("✓ 安装形态重复 API_KEY 以最后一次为准")
+
+
 def test_empty_env_model_and_base_url_fall_back():
     script = (
         "import sys;"
@@ -416,6 +459,42 @@ def test_early_config_warnings_deferred_until_logging_configured():
         r"^\d{4}-\d{2}-\d{2} [\d:,]+ WARNING config ", warning_lines[0]
     ), warning_lines[0]
     print("✓ 导入期配置告警延后到日志配置完成（含 atexit 兜底）")
+
+
+def test_import_time_agent_timeout_warning_deferred():
+    """agents 导入期的超时上限告警同样不得裸写（LOG_FORMAT=json 逐行契约）。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import agents.orchestration_agent;"
+        "import logging, config;"
+        "logging.basicConfig(level=logging.WARNING, "
+        "format='%(asctime)s %(levelname)s %(name)s %(message)s');"
+        "config.flush_early_warnings()"
+    )
+    env = dict(os.environ)
+    env["LLM_REQUEST_TIMEOUT_SEC"] = "600"
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert lines, result.stderr
+    for line in lines:
+        # 每条都带时间 / 级别 / 来源：不再有 lastResort 的裸行
+        assert re.match(
+            r"^\d{4}-\d{2}-\d{2} [\d:,]+ WARNING ", line
+        ), line
+    assert any("LLM_REQUEST_TIMEOUT_SEC" in line for line in lines), lines
+    print("✓ 编排模块导入期告警延后到日志配置完成")
 
 
 def test_llm_request_timeout_env():
@@ -830,6 +909,41 @@ def test_oversized_redis_ttl_clamped():
     print("✓ 超大 Redis TTL 钳制到 10 年上限")
 
 
+def test_oversized_rrf_k_clamped():
+    """数百位的 RAG_RRF_K 被钳到上限：混合检索融合不再 OverflowError。"""
+    script = (
+        "import sys;"
+        f"sys.path.append(r'{project_root}');"
+        "import config;"
+        "from utils.hybrid_retrieval import rrf_fuse;"
+        "k = config.RAG_CONFIG['rrf_k'];"
+        "fused = rrf_fuse([[{'id': 'a'}]], k=k);"
+        "print(k);"
+        "print(len(fused));"
+        "print('OK')"
+    )
+    env = dict(os.environ)
+    env["RAG_RRF_K"] = "9" * 400
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.strip().split("\n")
+    assert lines[0] == "10000", lines
+    assert lines[1] == "1", lines
+    assert lines[2] == "OK", lines
+    assert "RAG_RRF_K" in result.stderr and "超出范围" in result.stderr, result.stderr
+    print("✓ 超大 RRF_K 钳制到上限且融合不崩溃")
+
+
 def test_system_config_only_has_consumed_keys():
     """SYSTEM_CONFIG 只保留真正被消费的键：死配置会让排障误判已生效。"""
     script = (
@@ -1127,6 +1241,7 @@ if __name__ == "__main__":
     test_broken_config_local_import_is_not_swallowed()
     test_installed_form_reads_literal_api_key_without_executing()
     test_installed_form_accepts_utf8_bom_and_coding_cookie()
+    test_installed_form_last_literal_api_key_wins()
     test_empty_env_model_and_base_url_fall_back()
     test_create_chat_model_max_retries_param()
     test_kb_import_rate_limit_env()
@@ -1142,6 +1257,7 @@ if __name__ == "__main__":
     test_oversized_timeout_clamped_and_factory_survives()
     test_oversized_rate_window_clamped()
     test_oversized_redis_ttl_clamped()
+    test_oversized_rrf_k_clamped()
     test_resolved_timeout_rejects_non_finite()
     test_rag_config_env_overrides()
     test_rag_numeric_config_out_of_range_warns()
@@ -1151,4 +1267,5 @@ if __name__ == "__main__":
     test_broken_config_local_syntax_error_does_not_echo_source()
     test_system_config_only_has_consumed_keys()
     test_early_config_warnings_deferred_until_logging_configured()
+    test_import_time_agent_timeout_warning_deferred()
     print("\n全部通过")

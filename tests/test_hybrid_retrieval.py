@@ -230,6 +230,14 @@ def test_rrf_equal_scores_tie_break_is_deterministic():
     print("✓ RRF 同分确定性排序")
 
 
+def test_rrf_survives_oversized_k_from_direct_caller():
+    """直调方传入数百位 k 时不得 OverflowError（配置侧另有 1..10000 钳制）。"""
+    fused = rrf_fuse([[{"id": "a"}, {"id": "b"}]], k=10**400)
+    assert [doc["id"] for doc in fused] == ["a", "b"]
+    assert all(doc["rrf_score"] > 0 for doc in fused)
+    print("✓ RRF 对超大 k 的直调兜底")
+
+
 def test_bm25_index_does_not_retain_token_lists():
     """索引只保留长度与 Counter，不长期保存完整 token 列表。"""
     index = BM25Index([{"id": 1, "content": "住宿标准"}])
@@ -292,6 +300,7 @@ if __name__ == "__main__":
     test_cross_word_bigrams_do_not_dilute_keyword_evidence()
     test_bm25_equal_scores_tie_break_by_document_id()
     test_rrf_equal_scores_tie_break_is_deterministic()
+    test_rrf_survives_oversized_k_from_direct_caller()
     test_bm25_index_does_not_retain_token_lists()
     test_question_word_only_matches_do_not_score_evidence()
     print("\n全部通过")

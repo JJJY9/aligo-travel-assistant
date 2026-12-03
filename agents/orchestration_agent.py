@@ -109,6 +109,25 @@ def _warn_agent_timeout_ceiling() -> None:
     except Exception:  # noqa: BLE001 - 配置异常由读取方负责报错
         pass
     if configured * attempts > _AGENT_TIMEOUT_SEC:
+        if not logging.getLogger().hasHandlers():
+            # 本函数在 import 期执行（早于 cli / webapp 配置日志 handler）：
+            # 直接 logger.warning 会落到 lastResort 的裸行，LOG_FORMAT=json
+            # 下破坏逐行契约。走 config 的暂存队列，入口配置日志后重放。
+            try:
+                from config import _warn_config
+            except Exception:  # noqa: BLE001 - config 异常时退回直接记录
+                pass
+            else:
+                _warn_config(
+                    "LLM_REQUEST_TIMEOUT_SEC=%s 秒：单智能体最多 %s 次尝试，"
+                    "最坏可达 %s 秒，超过逐智能体执行上限 %s 秒；"
+                    "长生成仍会在上限处被取消",
+                    configured,
+                    attempts,
+                    configured * attempts,
+                    _AGENT_TIMEOUT_SEC,
+                )
+                return
         logger.warning(
             "LLM_REQUEST_TIMEOUT_SEC=%s 秒：单智能体最多 %s 次尝试，最坏可达"
             " %s 秒，超过逐智能体执行上限 %s 秒；长生成仍会在上限处被取消",

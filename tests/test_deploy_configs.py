@@ -317,6 +317,22 @@ def test_static_check_target_matches_requires_python():
     print("✓ ruff / mypy / CI 矩阵与 requires-python 下限一致")
 
 
+def test_env_example_lists_supported_tuning_vars():
+    """README 指向的 .env.example 必须列出 RAG / 天气的可调项（防模板再漂移）。"""
+    text = _read(".env.example")
+    for name in (
+        "RAG_BM25_LOCK_WAIT_SEC",
+        "WEATHER_UPSTREAM_MAX_IN_FLIGHT",
+        "WEATHER_UPSTREAM_MAX_PER_MINUTE",
+    ):
+        assert name in text, f".env.example 缺少 {name}"
+    # 与代码默认值对照：模板注释里的示例值不得与之漂移
+    assert "RAG_BM25_LOCK_WAIT_SEC=2.0" in text
+    assert "WEATHER_UPSTREAM_MAX_IN_FLIGHT=5" in text
+    assert "WEATHER_UPSTREAM_MAX_PER_MINUTE=120" in text
+    print("✓ .env.example 覆盖 RAG / 天气调优项")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
