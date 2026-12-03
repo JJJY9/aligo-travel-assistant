@@ -219,7 +219,7 @@ python -m webapp.server           # Web 界面：http://127.0.0.1:8000
 python -m webapp.server --version # 显示 Web 版本后退出
 ```
 
-Web 默认只监听本机，可用 `--host` / `--port` 调整，或 `--uds /run/aligo.sock` 监听 Unix socket（仅 POSIX）。使用非环回地址启动会输出安全警告（请经反向代理提供认证与 HTTPS，见 [SECURITY.md](SECURITY.md)）。服务端默认只接受回环地址 / `*.localhost` / IP 字面量形式的 `Host`，经域名访问需设置 `ALIGO_ALLOWED_HOSTS=aligo.example.com,*.example.com`（未列入一律 400，防 DNS rebinding）。
+Web 默认只监听本机，可用 `--host` / `--port` 调整，或 `--uds /run/aligo.sock` 监听 Unix socket（仅 POSIX，供反向代理经 socket 转发；设置后忽略 `--host` / `--port`）。使用非环回地址启动会输出安全警告（请经反向代理提供认证与 HTTPS，见 [SECURITY.md](SECURITY.md)）。服务端默认只接受回环地址 / `*.localhost` / IP 字面量形式的 `Host`，经域名访问需设置 `ALIGO_ALLOWED_HOSTS=aligo.example.com,*.example.com`（未列入一律 400，防 DNS rebinding）。
 
 ---
 
@@ -249,24 +249,24 @@ python cli.py
 
 ### 一次性命令（不进入交互）
 
-以下命令都支持 `--json`（退出码与文本模式一致），可直接接入脚本 / 监控：
+以下命令**大部分支持 `--json`**（退出码与文本模式一致），可直接接入脚本 / 监控；导出类命令（`kb-export` / `session-export` / `sessions-export` / `trips-export` / `trip-calendar` / `user-export`）与 `kb-add` / `kb-update` / `kb-delete` 不接受 `--json`，脚本请解析 stderr 或改用 Web 响应的 `X-Aligo-Export-*` / `X-Trips-Skipped` 等响应头：
 
-- **健康与自检**：`python cli.py health` 返回 `OK` / `FAIL`（退出码 0/1，`--json` 输出 `{ok, message}`）；`python cli.py doctor [--json] [--offline]` 逐项检查并给出修复提示（`--offline` 只跳过 LLM 连通性检查）；`python cli.py skills [--json]` 列出技能目录与可加载技能
+- **健康与自检**：`python cli.py health` 返回 `OK` / `FAIL`（退出码 0/1，`--json` 输出 `{ok, message}`）；`python cli.py doctor [--json] [--offline|--no-network]` 逐项检查并给出修复提示，存在必须处理的问题时退出码 1（`--offline` 只跳过 LLM 连通性检查）；`python cli.py skills [--json]` 列出技能目录与可加载技能
 - **知识库状态**：`python cli.py kb [--json]` 输出集合名 / 片段数 / 数据库路径，退出码 0/1；维度不一致、空库（0 片段）、显式配置的模型缺失都按不可用返回 1（`--json` 分别带 `dimension_mismatch` / `empty` / `model_unavailable`），无法推断维度时 stderr 警告且退出码 0
-- **检索评测**：`python cli.py eval` 用 30 个问题离线计算 hit@1/3/5 与 MRR（纯向量口径，不调用大模型；`--min-hit5` 默认 0.8，知识库未初始化时提示跳过）；`eval-cases` 确定性生成 500 条分层评测用例（JSONL）；`eval-agent` 调用真实意图模型按标准智能体集合计 Pass@1
-- **知识维护**：`kb-list [关键词]`、`kb-categories`、`kb-search <关键词> [--top-k N]`、`kb-show <id>`、`kb-add <file>` / `kb-update <id> <file>`（长内容自动拆分、整组替换；单篇上限 20000 字）、`kb-delete <id> [--group]`、`kb-duplicates [limit]`（只读查重）、`kb-dedupe [--dry-run]`（每组保留最小 id）、`kb-export [path] [--stdout]` / `kb-import <file> [--dry-run]`（CLI 不限条数；空库时导出失败与 `cli kb` 同口径）
+- **检索评测**：`python cli.py eval [--min-hit5 0..1] [--json]` 用 30 个问题离线计算 hit@1/3/5 与 MRR（纯向量口径，不调用大模型；默认阈值 0.8，低于时退出码 1；知识库未初始化时提示跳过）；`eval-cases [--count 500] [--seed 7] [--out cases.jsonl] [--force] [--json]` 确定性生成分层评测用例（目标已存在默认拒绝覆盖，`--force` 才覆盖）；`eval-agent [--count 20] [--seed 7] [--min-pass 0.0] [--json]` 调用真实意图模型按标准智能体集合计 Pass@1（默认 `--min-pass 0.0` 仅生成报告、不作为门禁；CI / 回归须显式设阈值，未配密钥或低于阈值退出码 1）
+- **知识维护**：`kb-list [关键词]`、`kb-categories`、`kb-search <关键词> [--top-k N]`、`kb-show <id>`、`kb-add <file> [--category X] [--title Y]` / `kb-update <id> <file> [--category X] [--title Y]`（长内容自动拆分、整组替换；单篇上限 20000 字）、`kb-delete <id> [--group]`、`kb-duplicates [limit]`（只读查重）、`kb-dedupe [--dry-run]`（每组保留最小 id）、`kb-export [path] [--stdout] [--force]`（默认 `exports/knowledge-export.json`） / `kb-import <file> [--dry-run] [--json]`（单次不限条数，但受全局 5 万条知识片段上限约束——知识管理导入 / `kb-import` / 面板添加写入前预检，越限拒绝；空库时导出失败与 `cli kb` 同口径）
 - **偏好**：`preferences <user_id>`（列表值用「、」拼接）、`pref-set <user_id> <类型> <值> [--json-value]`（序列化上限 10000 字符，`--json-value` 写带类型值）、`pref-delete <user_id> <类型>`（只做精确删除，未设置返回 1）
-- **行程**：`trips <user_id> [--query 关键词] [--status active|upcoming|past] [--today YYYY-MM-DD]` 按出发日期新→旧列出（带状态徽标与日期重叠提示）；`trip-add`（日期严格 `YYYY-MM-DD`，与面板同一存储路径，自动去重）、`trip-update`（只改提供的字段，`--end ""` 改回单日）、`trip-delete`（同 id 多条时拒绝并提示先 `trips-dedupe`）
-- **行程去重**：`trips-dedupe <user_id> [--dry-run]` 删除同路线 + 同起止日期的重复行程（保留最早一条；身份折叠首尾空白与大小写与行政后缀；歧义 id 拒绝并提示人工处理）
-- **行程导出**：`trips-export <user_id> [path] [--stdout] [--force] [--ics|--html] [--query 关键词] [--status ...] [--today ...]` 导出 CSV（UTF-8 BOM）/ iCalendar / 可打印 HTML 台账，与 Web 同一实现；导出后用真实导入解析器做回导自检，提示会被跳过 / 按单日导出 / 重复 UID / 超过导入上限的条目（导出本身仍成功）。无法解析的原始返程日期经 `X-ALIGO-TRIP-END` 属性保真回导；日历 UID 为每条行程一次发放、永不改写（ICS 导入的行程复用文件里的完整 UID，换机 / 重建库后重导不产生新事件；升级前历史行程保持旧公式，直到下一次真正改动日期 / 路线）
-- **行程导入**：`trips-import <user_id> <path> [--ics] [--dry-run] [--json]` 读取 CSV / iCalendar（自动识别；RFC 5545 折行 / 转义、排他 DTEND、`DURATION`、时区换算），同路线 + 同起止日期沿用去重；单次最多 5000 行，非法行 / 事件列出并跳过，`--json` 输出 `{ok, format, rows, created, updated, skipped, skipped_total, warnings, warnings_total}`；写入与备份恢复共用导入互斥并复核 50MB 导出体积
-- **单条行程日历**：`trip-calendar <user_id> <trip_id> [path] [--stdout] [--force]` 与 Web 同一渲染口径（含前一天提醒）；同 id 多条时拒绝，缺出发日期返回 1
-- **会话**：`sessions <user_id> [--archived|--all] [--query 关键词] [--json]` 列表（置顶优先、命中片段）；`session-show` / `session-title`（上限 60 字，`--reset` 恢复自动标题）/ `session-pin [--off]` / `session-archive [--restore]` / `session-delete`（删除消息与元数据、清理短期记忆与行程链接，不可恢复）/ `session-export [--html]`（单会话 Markdown / 独立 HTML）；配置 PostgreSQL 但连接失败时拒绝执行
-- **全量会话导出**：`sessions-export <user_id> [path] [--stdout] [--force] [--html]` 按最近更新导出全部会话；无会话 ID 的历史消息不含在内（提示「另有 N 条无会话归属」，完整归档请用 `user-export`）
-- **全量数据导出 / 恢复**：`user-export <user_id> [dir] [--with-knowledge]` 导出偏好 / 行程 / 会话元数据 / 统计 / 全部对话为 JSON + Markdown（`--with-knowledge` 一体化备份知识库）；`user-import <user_id> <json_path> [--dry-run] [--skip-knowledge] [--json]` 幂等恢复（单份 50MB 上限、BOM 识别 UTF-8/16/32、时间戳归一、墓碑期会话跳过、重跑补齐）；同一账号并发导入互斥
+- **行程**：`trips <user_id> [--query 关键词] [--status active|upcoming|past] [--today YYYY-MM-DD] [--json]` 按出发日期新→旧列出（带状态徽标与日期重叠提示）；`trip-add <user_id> --destination X --start YYYY-MM-DD [--origin X] [--end X] [--purpose X] [--json]`（日期严格 `YYYY-MM-DD`，与面板同一存储路径，自动去重）；`trip-update <user_id> <trip_id> [--origin X] [--destination X] [--start X] [--end X] [--purpose X] [--json]`（只改提供的字段，`--origin ""` / `--purpose ""` / `--end ""` 可清空，`--end ""` 把多日行程改回单日）；`trip-delete <user_id> <trip_id> [--json]`（同 id 多条时拒绝并提示先 `trips-dedupe`）
+- **行程去重**：`trips-dedupe <user_id> [--dry-run] [--json]` 删除同路线 + 同起止日期的重复行程（保留最早一条；身份折叠首尾空白与大小写与行政后缀；歧义 id 拒绝并提示人工处理，`--dry-run` 与正式执行同样以退出码 1 结束）
+- **行程导出**：`trips-export <user_id> [path] [--stdout] [--force] [--ics|--html] [--query 关键词] [--status ...] [--today ...]` 导出 CSV（UTF-8 BOM）/ iCalendar / 可打印 HTML 台账，与 Web 同一实现（默认 `exports/aligo_<用户>_trips.csv|.ics|.html`，已存在需 `--force`）；导出后用真实导入解析器做回导自检，提示会被跳过 / 按单日导出 / 重复 UID / 超过导入上限的条目（导出本身仍成功）。无法解析的原始返程日期经 `X-ALIGO-TRIP-END` 属性保真回导；日历 UID 为每条行程一次发放、永不改写（ICS 导入的行程复用文件里的完整 UID，换机 / 重建库后重导不产生新事件；升级前历史行程保持旧公式，直到下一次真正改动日期 / 路线）
+- **行程导入**：`trips-import <user_id> <path> [--ics] [--dry-run] [--json]` 读取 CSV / iCalendar（自动识别；RFC 5545 折行 / 转义、排他 DTEND、`DURATION`、时区换算），同路线 + 同起止日期沿用去重；单次最多 5000 行，非法行 / 事件列出并跳过，`--json` 输出 `{ok, format, rows, created, updated, skipped, skipped_total, warnings, warnings_total}`；写入与备份恢复共用导入互斥并复核 50MB 导出体积；没有可导入项时退出码 1
+- **单条行程日历**：`trip-calendar <user_id> <trip_id> [path] [--stdout] [--force]` 与 Web 同一渲染口径（含前一天提醒；默认 `exports/aligo_<用户>_<trip_id>.ics`）；同 id 多条时拒绝，缺出发日期返回 1
+- **会话**：`sessions <user_id> [--archived|--all] [--query 关键词] [--json]` 列表（置顶优先、命中片段）；`session-show <user_id> <session_id> [--json]` / `session-title <user_id> <session_id> <标题|--reset> [--json]`（上限 60 字，`--reset` 恢复自动标题）/ `session-pin <user_id> <session_id> [--off] [--json]` / `session-archive <user_id> <session_id> [--restore] [--json]` / `session-delete <user_id> <session_id> [--json]`（删除消息与元数据、清理短期记忆与行程链接，不可恢复）/ `session-export <user_id> <session_id> [path] [--stdout] [--force] [--html]`（单会话 Markdown / 独立 HTML，默认 `exports/aligo_<用户>_<会话>.md`）；配置 PostgreSQL 但连接失败时拒绝执行
+- **全量会话导出**：`sessions-export <user_id> [path] [--stdout] [--force] [--html]` 按最近更新导出全部会话（默认 `exports/aligo_sessions_<user>.md`，无会话返回 1）；无会话 ID 的历史消息不含在内（提示「另有 N 条无会话归属」，完整归档请用 `user-export`）
+- **全量数据导出 / 恢复**：`user-export <user_id> [dir] [--with-knowledge]` 导出偏好 / 行程 / 会话元数据 / 统计 / 全部对话为 JSON + Markdown（默认 `exports/`；`--with-knowledge` 一体化备份知识库；不支持 `--json` 与 `--stdout`，脚本请解析 stderr 或改用 Web 响应头）；`user-import <user_id> <json_path> [--dry-run] [--skip-knowledge] [--json]` 幂等恢复（单份 50MB 上限、BOM 识别 UTF-8/16/32、时间戳归一、墓碑期会话跳过、重跑补齐；没有任何可恢复数据时退出码 1）；同一账号并发导入互斥
 - **概览与天气**：`stats <user_id> [--json] [--today YYYY-MM-DD]` 汇总偏好 / 行程 / 会话统计（与面板同口径）；`weather <城市> [--json]` 当前天气与预报（Open-Meteo，无需 Key）
 
-所有导出命令（`kb-export` / `session-export` / `sessions-export` / `trips-export` / `trip-calendar` / `user-export`）的 `--stdout` 模式 stdout 只含导出内容、失败提示走 stderr；显式空路径按用法错误处理；选项可出现在位置参数前后、大小写不敏感；用户 / 会话 / 行程 ID 未通过字符集校验统一退出码 2。
+带 `--stdout` 的导出命令（`kb-export` / `session-export` / `sessions-export` / `trips-export` / `trip-calendar`）在 `--stdout` 模式下 stdout 只含导出内容、失败提示走 stderr；所有带 `[path]` 的导出命令省略路径时写入 `exports/`（默认名见各命令），已存在需 `--force` 覆盖；显式空路径按用法错误处理；选项可出现在位置参数前后、大小写不敏感；用户 / 会话 / 行程 ID 未通过字符集校验统一退出码 2；用法错误（含不支持的选项）统一退出码 2，运行期失败（数据不存在、无可导出 / 可恢复数据等）退出码 1。
 
 ### 脚本与监控示例
 
@@ -311,7 +311,8 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 - 所有 `/api/` 响应带 `X-Request-ID`（透传清洗后的请求头值，缺失时自动生成）；访问日志默认单行文本，`LOG_FORMAT=json` 时输出合法 JSON；异常 traceback 统一脱敏压成单行
 - gzip（≥1KB，SSE 不压缩）；`GET /api/metrics` 进程内请求指标（计数 / 状态 / Top 路径 / 平均、最大、P50、P95 / 熔断器 / 限流后端），`GET /metrics` 提供 Prometheus 文本端点（多实例分别采集）
 - 限流：对话默认单用户 30 次 / 分 + 单 IP 120 次 / 分（`CHAT_RATE_LIMIT` / `CHAT_RATE_LIMIT_IP` / `CHAT_RATE_WINDOW_SEC`）；知识库操作 60 次 / 分（`KB_RATE_LIMIT`）、导入 1200 次 / 分（`KB_IMPORT_RATE_LIMIT`，行程导入共用）、天气 30 次 / 分（`WEATHER_RATE_LIMIT`）、面板读 600 次 / 分（`READ_RATE_LIMIT`）、写 240 次 / 分（`WRITE_RATE_LIMIT`）；配置 `REDIS_URL` 后多实例共享额度，故障自动回退并在 60 秒后重试。429 带 `Retry-After`（剩余秒数）与 `X-RateLimit-*` 头
-- 反向代理后设 `TRUST_PROXY_HEADERS=1` 按 `X-Forwarded-For` 最后一跳取客户端 IP（只信任 `TRUSTED_PROXY_CIDRS`，多层代理设 `TRUST_PROXY_HOPS`）；IPv6 默认按 `/64` 聚合（`RATE_IPV6_PREFIX_LEN`）
+- 高开销只读接口（`/api/doctor`、知识库搜索 / 评测、`/api/weather`）与全量读取 / 导出类接口要求**同源客户端标记**：面板自动携带 `X-Aligo-Client: web`，脚本调用同样需要携带该头（或提供 `Sec-Fetch-Site: same-origin`），否则返回 403
+- 反向代理后设 `TRUST_PROXY_HEADERS=1` 按 `X-Forwarded-For` 最后一跳取客户端 IP（只信任 `TRUSTED_PROXY_CIDRS`，多层代理设 `TRUST_PROXY_HOPS`）；Unix socket 反代需另设 `TRUST_PROXY_UNIX_SOCKET=1` 才会采信 XFF（否则所有客户端合入同一 `unknown` 限流桶并告警）；IPv6 默认按 `/64` 聚合（`RATE_IPV6_PREFIX_LEN`）
 - 安全响应头：CSP（仅同源脚本）、`nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；`/docs` / `/redoc` / `/openapi.json` 默认关闭（`ALIGO_ENABLE_DOCS=1` 开启）；`/api/` 一律 `Cache-Control: no-store`
 - 探活：`/`、`/api/health`、`/api/metrics`、`/metrics` 支持 `HEAD`；`/api/health` 的 **HTTP 状态恒为 200**，降级信息在 body 的 `status` 字段（`ok` / `degraded`）——就绪探针请只看 `skills.ok` / `has_api_key` 等静态条件，body 的 `status` 含熔断状态，直接当就绪探针会把 OPEN 实例推进 HALF_OPEN 后永久摘除；HSTS 由 TLS 反代下发（应用侧默认关闭，`ALIGO_HSTS_MAX_AGE` 可开）
 - `SECURITY.md` 提供漏洞报告方式与对外部署注意事项（反向代理超时、请求体时限等）
@@ -339,7 +340,7 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 | GET | `/api/knowledge/categories` | 分类统计（面板筛选下拉框） |
 | GET | `/api/knowledge/search` | 语义检索（`q` / `top_k`，返回相似度） |
 | GET | `/api/knowledge/eval` | 离线检索评测（30 个问题，hit@1/3/5 与 MRR，不调用大模型） |
-| GET | `/api/knowledge/duplicates` | 内容完全相同的独立片段组（与 `kb-duplicates` 同一实现；`limit=0` 全部） |
+| GET | `/api/knowledge/duplicates` | 内容完全相同的独立片段组（与 `kb-duplicates` 同一实现；`limit=0` 最多返回 2000 组并带 `truncated` 标记，无上限审计请用 CLI `kb-duplicates 0`） |
 | POST | `/api/knowledge/duplicates/cleanup` | 清理重复片段（默认 dry-run；必须 JSON body） |
 | GET | `/api/knowledge/export` | 导出全部知识片段为 JSON（空库 503；超过 50MB 面板导入上限 413） |
 | POST | `/api/knowledge/import` | 批量导入知识片段（单次 ≤20000 条；`dry_run=1` 预览；写锁忙快速 503） |
@@ -353,17 +354,17 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 | GET | `/api/sessions/export` | 全部会话导出（Markdown / HTML；无会话归属消息经 `X-Aligo-Export-Skipped-Unassigned` 计数） |
 | DELETE | `/api/sessions/{id}` | 删除会话与元数据（行程保留、链接清空） |
 | DELETE | `/api/sessions/{id}/last-turn` | 删除最后一轮（`expect` / `turn_id` 精确匹配；长回合占用 409）；同路径 POST 走 JSON body |
-| GET | `/api/export` | 导出长期记忆（JSON / MD；`with_knowledge=1` 带知识库，知识轴超限时省略知识段并带 `X-Knowledge-Omitted`） |
-| POST | `/api/import?user_id=` | 从备份恢复（幂等；50MB 上限；`dry_run=1` 预览；墓碑期会话跳过；实际未恢复返回 200 + `ok:false`） |
+| GET | `/api/export` | 导出长期记忆（JSON / MD；`with_knowledge=1` 带知识库，知识轴超限时省略知识段并带 `X-Knowledge-Omitted`；恢复时会被跳过的行经 `X-Trips-Skipped` / `X-Preferences-Skipped` / `X-Knowledge-Skipped` 计数头预先提示，CLI `user-export` 走 stderr） |
+| POST | `/api/import?user_id=` | 从备份恢复（仅 JSON，body `{backup: <导出 JSON>}`；幂等；50MB 上限；`dry_run=1` 预览；墓碑期会话跳过；实际未恢复返回 200 + `ok:false`） |
 | POST | `/api/trips` | 手动添加行程（同路线 + 同日期自动去重，返回 `trip_id` / `created` / `conflicts`） |
 | GET | `/api/trips` | 历史行程列表（分页 / `order` / `q` / `status` / `today`，附日期重叠信息） |
-| PUT | `/api/trips/{id}` | 更新行程（完全重复 409 并返回 `conflicts`） |
+| PUT | `/api/trips/{id}` | 更新行程（完全重复返回 409，响应体只有 `detail`；成功响应附日期重叠的 `conflicts`） |
 | DELETE | `/api/trips/{id}` | 删除行程（同步统计与常去目的地） |
 | GET | `/api/trips/{id}/calendar` | 单条行程日历导出（含前一天提醒；`X-Aligo-Export-Truncated-End` / `Unimportable` 头） |
 | GET | `/api/trips/calendar` | 全量行程日历导出（`X-Aligo-Export-Skipped` / `Truncated-End` / `Unimportable` / `Over-Limit` 头） |
 | GET | `/api/trips/export` | 导出 CSV / HTML 台账 / ICS 合集（`format=ics` 或 `format=html`；`q` / `status` / `today` 过滤；回导自检 `X-Aligo-Export-*` 头） |
-| POST | `/api/trips/dedupe` | 清理重复行程（`dry_run` 默认 `true` 只预览；同 id 多行程列入 `ambiguous_ids`） |
-| POST | `/api/trips/import` | 行程导入（≤5000 行、50 万字符；`dry_run=1` 预览；与 `trips-import` 同一解析与去重语义） |
+| POST | `/api/trips/dedupe` | 清理重复行程（JSON body `{user_id, dry_run}`，`dry_run` 默认 `true` 只预览；同 id 多行程列入 `ambiguous_ids`） |
+| POST | `/api/trips/import` | 行程导入（JSON body `{content, timezone?, dry_run?}`；≤5000 行、50 万字符；`dry_run=1` 预览；与 `trips-import` 同一解析与去重语义） |
 
 > 错误约定：4xx/5xx 响应体统一 `{"detail": "..."}`。`409` 通过 `X-Aligo-Error-Code` 区分 `capacity`（容量上限）与 `document_conflict`（并发编辑）；批量导入 / 恢复 / 去重部分完成时返回 `503` + `X-Aligo-Partial: 1` 与 `X-Aligo-Created` / `X-Aligo-Updated` / `X-Aligo-Removed` 计数头。可重试 `503` 带 `Retry-After: 5`，并发编辑 `409` 带 `Retry-After: 1`。
 
@@ -510,7 +511,7 @@ aligo-travel-assistant/
   python cli.py
   ```
 
-  `docker-compose.yml` 中 Redis 开启 AOF 并挂卷（删除墓碑 / 会话纪元跨重启仍有效，`docker compose down -v` 会清空）；PostgreSQL 的 `POSTGRES_*` 只在首次 initdb 生效，改过变量或复用旧卷后请重新初始化，否则应用连不上并静默回退 JSON。
+  `docker-compose.yml` 中 Redis 开启 AOF 并挂卷（删除墓碑 / 会话纪元跨重启仍有效，`docker compose down -v` 会清空）；PostgreSQL 的 `POSTGRES_*` 只在首次 initdb 生效，改过变量或复用旧卷后请 `docker compose down -v` 重新初始化，否则应用连不上并静默回退 JSON（回退期写入恢复后不合并）。
 
 ### 多实例部署（可选）
 

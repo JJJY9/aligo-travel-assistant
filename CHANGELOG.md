@@ -5,7 +5,7 @@
 ## [Unreleased]
 
 ### 变更
-- README 精简重写（约 198KB → 约 48KB）：合并重复的「v2.0 能力 / 核心亮点 / 核心功能 / 子智能体详解」章节，CLI 一次性命令改为要点式（保留全部命令、`--json` 与退出码约定），Web 接口表保留全部路径与关键参数并逐格缩短，已知限制收敛为用户可操作的摘要（逐项实现细节以本 CHANGELOG 为准）；被测试与代码注释锁定的口径（手动安装块钉版、`$env:` 部署写法、`docker compose up -d --wait`、wheel 版本示例、各已知限制条目名称）保持不变。
+- README 精简重写（约 198KB → 约 52KB）：合并重复的「v2.0 能力 / 核心亮点 / 核心功能 / 子智能体详解」章节，CLI 一次性命令改为要点式（保留全部命令、`--json` 与退出码约定），Web 接口表保留全部路径与关键参数并逐格缩短，已知限制收敛为用户可操作的摘要（逐项实现细节以本 CHANGELOG 为准）；被测试与代码注释锁定的口径（手动安装块钉版、`$env:` 部署写法、`docker compose up -d --wait`、wheel 版本示例、各已知限制条目名称）保持不变。
 
 ### 修复
 - 配置加载、优先级与默认值一致性专项复审修复（4 视角 16 条候选 → 去重 8 组全部实施，均含回归）：①`RAG_RRF_K` 只钳下限，数百位整数在 RRF 融合 `1.0/(k+rank+1)` 转 float 抛 OverflowError、混合检索每次静默退回纯向量——补 `1..10000` 上限钳制与启动告警，`rrf_fuse` 对直调方超大 k 兜底；②`agents/orchestration_agent` 导入期的超时上限告警绕过 config 暂存队列，`LOG_FORMAT=json` 启动即写裸行——无 handler 时改走 `_warn_config` 入队、入口日志配置后重放（保留已有 handler 场景的原 logger 名）；③`ALIGO_HSTS_MAX_AGE` 负值被 `max(0, …)` 静默归零——改走 `_clamp_warn` 告警；④`.env.example` 补 `RAG_BM25_LOCK_WAIT_SEC`、`WEATHER_UPSTREAM_MAX_IN_FLIGHT` / `WEATHER_UPSTREAM_MAX_PER_MINUTE` 并订正 `RAG_RRF_K` 范围；⑤安装形态 `config_local.py` 重复 `API_KEY` 只取第一条字面量，与源码 import「最后一次生效」不一致（换钥残留旧行会继续用已吊销密钥）——改为取最后一个字符串字面量；⑥CLI 入口不消费 `LOG_FORMAT=json`，重放的 config 告警仍是纯文本——与 Web 同口径安装 JsonLogFormatter；⑦`WEATHER_UPSTREAM_MAX_PER_MINUTE` 低于单次抓取最坏预扣 4 时中文 / 别名城市查询恒被本地额度拒绝且无提示——补启动告警与 README / 模板说明（额度本身不改）；⑧doctor 数据目录诊断回显未清洗的 `ALIGO_DATA_DIR`（引号 / BOM / 换行与生效值不一致、换行切行）——回显清洗后的单行截断值。
