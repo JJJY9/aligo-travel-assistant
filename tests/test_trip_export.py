@@ -499,7 +499,10 @@ def test_identity_projection_matches_export_cleaning():
     from utils.trip_export import normalize_identity_text
 
     sep = chr(0x2028)
-    assert normalize_identity_text("上" + sep + "海") == "上 海"
+    # U+2028 清洗成空格后，城市身份再折叠汉字之间的空白（与 normalize_city
+    # 同口径）：两种写法是同一身份
+    assert normalize_identity_text("上" + sep + "海") == "上海"
+    assert normalize_identity_text("上 海") == "上海"
     assert normalize_identity_text("上\x1b[31m海") == "上[31m海"
     assert normalize_identity_text("北京\r\n上海") == "北京\n上海"
     assert normalize_identity_text("北京 上海") != normalize_identity_text(

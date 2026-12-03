@@ -4395,6 +4395,72 @@ def test_update_memory_backfills_end_date_instead_of_duplicate():
     print("✓ 补出返程日期更新既有行程而非重复落库")
 
 
+def test_trip_end_identity_folds_9999_placeholder():
+    """返程身份把 9999-12-31「返程未定」占位折叠成出发日（与存储去重同口径）。"""
+    from agents.orchestration_agent import _trip_end_identity
+
+    assert (
+        _trip_end_identity(
+            {"start_date": "2026-03-10", "end_date": "9999-12-31"}
+        )
+        == "2026-03-10"
+    )
+    assert (
+        _trip_end_identity({"start_date": "2026-03-10", "end_date": None})
+        == "2026-03-10"
+    )
+    assert (
+        _trip_end_identity(
+            {"start_date": "2026/03/10", "end_date": "2026-03-14"}
+        )
+        == "2026-03-14"
+    )
+    print("✓ 返程身份折叠 9999 占位")
+
+
+def test_update_memory_backfills_end_date_over_9999_placeholder():
+    """历史行返程是 9999 占位时，补返程更新旧行程而不是新增第二条。"""
+    memory = _StubMemory()
+    memory.long_term.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-03-10",
+            "end_date": "9999-12-31",
+        }
+    )
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "success",
+                "data": {
+                    "origin": "北京",
+                    "destination": "上海",
+                    "start_date": "2026-03-10",
+                    "end_date": "2026-03-14",
+                },
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {
+                "status": "success",
+                "data": {"itinerary": {"title": "上海出差"}},
+            },
+        },
+    ]
+    orchestrator._update_memory({}, results)
+    trips = memory.long_term.get_trip_history(limit=None)
+    assert len(trips) == 1, f"9999 占位返程应命中补返程：{trips}"
+    assert trips[0]["end_date"] == "2026-03-14"
+    assert memory.long_term.get_statistics()["total_trips"] == 1
+    print("✓ 9999 占位返程按出发日身份补返程（不重复建档）")
+
+
 def test_update_memory_backfills_origin_and_end_together():
     """同一轮既补出发地又补返程日期时，两字段一起写入旧行程，不重复建档。"""
     memory = _StubMemory()

@@ -8,10 +8,101 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date, timedelta
 from typing import Any
 
+from utils.console import strip_terminal_controls
+
 _CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
+
+# 省级全称前缀：城市身份按「浙江省杭州市 → 杭州」折叠省名，与「杭州」同一
+# 身份（对话 / 导入常给全称，面板与历史多为简称）。按长度降序排列，避免
+# 「广西」之类短名抢先匹配到更长的自治区全称。
+_PROVINCE_PREFIXES = (
+    "新疆维吾尔自治区",
+    "广西壮族自治区",
+    "宁夏回族自治区",
+    "香港特别行政区",
+    "澳门特别行政区",
+    "内蒙古自治区",
+    "西藏自治区",
+    "黑龙江省",
+    "河北省",
+    "山西省",
+    "辽宁省",
+    "吉林省",
+    "江苏省",
+    "浙江省",
+    "安徽省",
+    "福建省",
+    "江西省",
+    "山东省",
+    "河南省",
+    "湖北省",
+    "湖南省",
+    "广东省",
+    "海南省",
+    "四川省",
+    "贵州省",
+    "云南省",
+    "陕西省",
+    "甘肃省",
+    "青海省",
+    "台湾省",
+    "北京市",
+    "天津市",
+    "上海市",
+    "重庆市",
+)
+_PROVINCE_PREFIX_RE = re.compile(
+    r"^(?:" + "|".join(map(re.escape, _PROVINCE_PREFIXES)) + r")(.{2,})$",
+    re.S,
+)
+
+# 自治区全称剥掉「自治区」后仍残留民族名（「广西壮族」/「新疆维吾尔」/
+# 「宁夏回族」），与简称不是同一身份；自治州 / 地区按显式白名单折叠，
+# 不做通用「X族」剥离（克孜勒苏柯尔克孜、巴音郭楞蒙古这类名字没有「族」
+# 字，通用规则反而会截错）。
+_CITY_ALIASES = {
+    "新疆维吾尔": "新疆",
+    "广西壮族": "广西",
+    "宁夏回族": "宁夏",
+    "恩施土家族苗族自治州": "恩施",
+    "延边朝鲜族自治州": "延边",
+    "大理白族自治州": "大理",
+    "阿里地区": "阿里",
+}
+
+# 常见地名的繁体字 → 简体字（只收无歧义的地名用字）。不引入完整繁简
+# 转换：字符级逐字映射足以覆盖「香港特別行政區」「臺北」「烏魯木齊」。
+_TRAD_FROM = "臺灣區別門東廣寧縣蓮義園興陽慶貴雲陝遼蘇贛閩粵瓊濟島莊爾齊鶴崗嶽蘭銀烏魯鄭開漢長廈龍濱連瀋內"
+_TRAD_TO = "台湾区别门东广宁县莲义园兴阳庆贵云陕辽苏赣闽粤琼济岛庄尔齐鹤岗岳兰银乌鲁郑开汉长厦龙滨连沈内"
+_TRAD_TO_SIMP = str.maketrans(_TRAD_FROM, _TRAD_TO)
+
+# CJK 汉字之间的空白（普通空格、制表符、NBSP、全角空格与 U+2000 区）在
+# 城市身份里折叠：「上 海」「上　海」与「上海」是同一城市；拉丁词之间的
+# 空格必须保留（New York）。SQL 投影用同一字符类镜像。
+_CJK_CLASS = "㐀-䶿一-鿿豈-﫿"
+_CJK_SPACE_CLASS = " \t 　 - "
+_CJK_GAP_RE = re.compile(
+    "([" + _CJK_CLASS + "])[" + _CJK_SPACE_CLASS + "]+([" + _CJK_CLASS + "])"
+)
+
+
+def _collapse_cjk_spaces(text: str) -> str:
+    """折叠 CJK 之间的空白；循环到稳定覆盖「上 海 市」这类连续间隙。
+
+    与 PG SQL 投影的全局 regexp_replace 同语义（SQL 不支持后行断言，需要
+    多遍）：每遍替换不重叠的「汉字 空白 汉字」，最多城市名长度几遍即稳定。
+    """
+    while True:
+        collapsed = _CJK_GAP_RE.sub(r"\1\2", text)
+        if collapsed == text:
+            return text
+        text = collapsed
+
+
 _CN_WEEKDAYS = {
     "一": 0,
     "二": 1,
@@ -40,21 +131,58 @@ _WEEK_PREFIX_OFFSET = {
 }
 
 
-def normalize_city(value: object) -> str:
-    """去掉城市名常见行政后缀与首尾空白（「杭州市」→「杭州」）。
+def _city_projection(text: str) -> str:
+    """城市身份的文本投影：与行程身份层（utils/trip_export）同序清洗。
 
-    剥后缀后至少保留两个字：「芒市」「津市」「沙市」这类市名本身含
-    「市」的合法地名不能被归一成单字（与 utils/weather.py 的城名变体
-    守卫同一口径）。
+    CRLF / CR → LF、U+2028 / U+2029 → 空格、剥终端控制字符与 BOM。身份层
+    先做同一投影再调本模块；统计 / 展示侧直接调用本函数时也要同口径，
+    否则「上海\\x01」这类控制符变体在同一面板会被算成两座城市。
     """
-    text = str(value or "").replace("﻿", "").strip()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace(" ", " ").replace(" ", " ")
+    return strip_terminal_controls(text).replace("﻿", "")
+
+
+def normalize_city(value: object) -> str:
+    """把城市名归一为身份/统计键（「浙江省杭州市」「杭州市」→「杭州」）。
+
+    处理顺序：控制符投影 → 繁简 → CJK 内部空白 → 省级全称前缀 → 单层
+    行政后缀 → 自治区 / 自治州别名。剥后缀后至少保留两个字：「芒市」
+    「津市」「沙市」这类市名本身含「市」的合法地名不能被归一成单字（与
+    utils/weather.py 的城名变体守卫同一口径）。
+
+    该结果是存储去重、行程身份与统计键的共用口径（utils/trip_export
+    ``normalize_identity_text`` 直接委托本函数）；任何改动都必须与
+    ``context/postgres_long_term_memory`` 的 SQL 投影保持同口径。
+    """
+    text = _city_projection(str(value or "")).strip()
     if not text:
         return ""
+    text = text.translate(_TRAD_TO_SIMP)
+    text = _collapse_cjk_spaces(text)
+    # 省级前缀先折叠再剥后缀：「云南省芒市」先变「芒市」才能保住两字守卫
+    # （先剥后缀会得到「云南省芒」）；「浙江省杭州市」→「杭州市」→「杭州」
+    text = _PROVINCE_PREFIX_RE.sub(r"\1", text)
     for suffix in _CITY_SUFFIXES:
         if text.endswith(suffix) and len(text) - len(suffix) >= 2:
             text = text[: -len(suffix)]
             break
+    text = text.strip()
+    text = _CITY_ALIASES.get(text, text)
     return text.strip()
+
+
+def normalize_city_display(value: object) -> str:
+    """展示层城市键：在身份归一之上再做 NFKC 与不可见格式符剥离。
+
+    全角 / 兼容字符（``Ｔｏｋｙｏ``）与零宽字符变体不参与存储身份（PG 的
+    SQL 投影无法复刻 NFKC，改身份会破坏双后端候选匹配），但面板的到访
+    城市与常去目的地按展示键聚合，避免同一城市显示成两个 chip。
+    """
+    from utils.invisible_text import strip_invisible_format
+
+    text = unicodedata.normalize("NFKC", strip_invisible_format(str(value or "")))
+    return normalize_city(text)
 
 
 _CLOCK_SUFFIX_RE = re.compile(
@@ -81,6 +209,11 @@ def strip_clock_suffix(text: str) -> str:
 
 def _parse_iso(text: str) -> str | None:
     text = strip_clock_suffix(text)
+    # 未补零数字分隔日期带「日 / 号」尾注时整串不足 10 字符（``2026/3/4号``
+    # 只有 9 字），text[:10] 会把尾注带上而失配；补零形态却能通过。先剥
+    # 一个尾注再走原有的「多一位日号」守卫（2026-11-100日 仍被拒绝）。
+    if text.endswith(("日", "号")):
+        text = text[:-1].rstrip()
     # 末尾紧跟数字的串（2026-11-100）是写错位的日期，不能盲截前 10 位
     # 当成合法日期：那会把「100 日」静默改写成 10 号。
     if len(text) > 10 and text[10].isdigit():
@@ -129,7 +262,7 @@ def normalize_date(
 
     # 年份省略的点号 / 斜杠月日（prompt 明确允许「2.27」「3/5」）：与
     # 「N月N日」同口径，已过去则顺延到明年
-    match = re.fullmatch(r"(\d{1,2})[./．／](\d{1,2})", text)
+    match = re.fullmatch(r"(\d{1,2})\s*[./．／]\s*(\d{1,2})", text)
     if match:
         try:
             parsed = date(base.year, int(match.group(1)), int(match.group(2)))
@@ -146,7 +279,7 @@ def normalize_date(
         return (base + timedelta(days=_RELATIVE_DAYS[text])).isoformat()
 
     match = re.fullmatch(
-        r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]?", text
+        r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?", text
     )
     if match:
         explicit_year = match.group(1)
@@ -179,7 +312,7 @@ def normalize_date(
             target += timedelta(days=7)
         return target.isoformat()
 
-    match = re.fullmatch(r"下个?月(\d{1,2})[日号]?", text)
+    match = re.fullmatch(r"下个?月\s*(\d{1,2})\s*[日号]?", text)
     if match:
         if base.month == 12:
             year, month = base.year + 1, 1
@@ -318,7 +451,12 @@ def normalize_event_range(
     """
     if not isinstance(start, str) or not isinstance(end, str):
         return None
-    start_text, end_text = start.strip(), end.strip()
+    # 带时间的日期按日期参与区间整体解析（normalize_date 已确立的口径）：
+    # 不先剥时间段时，_MONTH_DAY_RE 失配，混合年份区间会逐侧独立滚年，
+    # 「2026年12月30日 – 1月2日 18:00」被算成 2027-01-02 或倒置。
+    start_text, end_text = strip_clock_suffix(start.strip()), strip_clock_suffix(
+        end.strip()
+    )
     if not start_text or not end_text:
         return None
     base = today

@@ -27,7 +27,15 @@ from utils.chat_import import (
     session_dedupe_key,
 )
 from utils.errors import MemoryPersistenceError, PartialImportError
-from utils.entity_normalize import normalize_city
+from utils.entity_normalize import (
+    _CITY_ALIASES,
+    _CJK_CLASS,
+    _CJK_SPACE_CLASS,
+    _PROVINCE_PREFIXES,
+    _TRAD_FROM,
+    _TRAD_TO,
+    normalize_city_display,
+)
 from utils.log_redact import redact_secret
 from utils.preference_values import (
     canonical_preference_value,
@@ -146,31 +154,82 @@ _TRIP_ROUTE_EDGE_SPACES_SQL = "||".join(
         0x3000,
     )
 )
-_TRIP_ROUTE_KEY_SQL_TEMPLATE = (
-    "btrim(regexp_replace("
-    "btrim(translate("
-    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({column}, "
-    "E'\\r\\n', E'\\n'), E'\\r', E'\\n'), chr(8232), ' '), chr(8233), "
-    "' '), chr(65279), ''), %s, ''), "
-    + _TRIP_ROUTE_EDGE_SPACES_SQL
-    + "), '^(.{{2,}})(特别行政区|自治区|省|市)$', '\\1'), "
-    + _TRIP_ROUTE_EDGE_SPACES_SQL
-    + ")"
-)
+# 后缀与省级前缀的折叠顺序必须与 utils.entity_normalize.normalize_city 一致
+_TRIP_CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
+_TRIP_CITY_SUFFIX_SQL_ALTERNATION = "|".join(_TRIP_CITY_SUFFIXES)
+_TRIP_PROVINCE_SQL_ALTERNATION = "|".join(_PROVINCE_PREFIXES)
+
+
+def _build_trip_route_key_sql_template() -> str:
+    """构造与 Python normalize_city 同口径的 SQL 投影（占位符 __COLUMN__）。"""
+    edge = _TRIP_ROUTE_EDGE_SPACES_SQL
+    expr = "translate(__COLUMN__, '" + _TRAD_FROM + "', '" + _TRAD_TO + "')"
+    expr = (
+        "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
+        + expr
+        + ", E'\\r\\n', E'\\n'), E'\\r', E'\\n'), chr(8232), ' '), chr(8233), "
+        "' '), chr(65279), '')"
+    )
+    expr = "translate(" + expr + ", %s, '')"
+    expr = "btrim(" + expr + ", " + edge + ")"
+    gap = (
+        "'(["
+        + _CJK_CLASS
+        + "])["
+        + _CJK_SPACE_CLASS
+        + "]+(["
+        + _CJK_CLASS
+        + "])'"
+    )
+    # SQL 不支持后行断言：同一「汉字 空白 汉字」规则多遍执行，覆盖连续
+    # 间隙（与 Python _collapse_cjk_spaces 的循环同语义）。
+    for _ in range(3):
+        expr = "regexp_replace(" + expr + ", " + gap + ", '\\1\\2', 'g')"
+    expr = "btrim(" + expr + ", " + edge + ")"
+    expr = (
+        "regexp_replace("
+        + expr
+        + ", '^(?:"
+        + _TRIP_PROVINCE_SQL_ALTERNATION
+        + ")(.{2,})$', '\\1', 's')"
+    )
+    expr = "btrim(" + expr + ", " + edge + ")"
+    expr = (
+        "regexp_replace("
+        + expr
+        + ", '^(.{2,})("
+        + _TRIP_CITY_SUFFIX_SQL_ALTERNATION
+        + ")$', '\\1', 's')"
+    )
+    expr = "btrim(" + expr + ", " + edge + ")"
+    for alias, short in _CITY_ALIASES.items():
+        expr = (
+            "regexp_replace("
+            + expr
+            + ", '^"
+            + alias
+            + "$', '"
+            + short
+            + "')"
+        )
+    return "btrim(" + expr + ", " + edge + ")"
+
+
+_TRIP_ROUTE_KEY_SQL_TEMPLATE = _build_trip_route_key_sql_template()
 
 
 def _trip_route_key_sql(column: str) -> str:
-    return _TRIP_ROUTE_KEY_SQL_TEMPLATE.format(column=column)
+    return _TRIP_ROUTE_KEY_SQL_TEMPLATE.replace("__COLUMN__", column)
 
 
-# SQL 投影与 Python 身份层（normalize_identity_text）完全同口径：BOM 剥离、
-# 首尾空白折叠、城市行政后缀只剥一次且保留至少两字。两边不一致会让
-# 「杭州 市」「﻿杭州」这类存量行在候选查询里永远命中不了，每次保存都
-# 重复插入（JSON 后端两侧都走 Python 归一，不受影响）。
+# SQL 投影与 Python 身份层（normalize_identity_text）完全同口径：控制符 /
+# BOM 剥离、繁简折叠、CJK 内部空白、首尾空白、行政后缀与省级前缀折叠、
+# 自治区别名。两边不一致会让「浙江省杭州市」「杭州 市」这类存量行在候选
+# 查询里永远命中不了，每次保存都重复插入（JSON 后端两侧都走 Python 归一，
+# 不受影响）。
 # 后缀剥离用 regexp_replace 的「至少两字 + 后缀锚定」形式表达 Python 的
 # ``len(text) - len(suffix) >= 2`` 守卫，避免在 SQL 里重复投影表达式
 # （重复会让 ``%s`` 占位符个数翻倍、破坏调用方参数契约）。
-_TRIP_CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
 
 
 def _trip_route_key_candidates(key: str) -> tuple[str, ...]:
@@ -3466,10 +3525,10 @@ class PostgresLongTermMemory:
                 continue
             if not _trip_start_is_valid(start_date):
                 continue
-            # 与 JSON 后端 / 到访城市同口径：按城市身份口径（strip +
-            # 行政后缀）计数，备份保真的 " 上海" 与「杭州市」合并成同一
-            # 目的地，避免面板出现两条同名 chip
-            key = normalize_city(destination)
+            # 与 JSON 后端 / 到访城市同口径：按城市展示键（身份归一 +
+            # NFKC / 零宽折叠）计数，备份保真的 " 上海"、「浙江省杭州市」
+            # 与「杭州」合并成同一目的地，避免面板出现两条同名 chip
+            key = normalize_city_display(destination)
             if not key:
                 continue
             counts[key] = counts.get(key, 0) + 1

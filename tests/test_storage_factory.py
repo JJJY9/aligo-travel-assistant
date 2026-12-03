@@ -3193,8 +3193,12 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     # BOM 剥离与行政后缀折叠也必须在 SQL 侧完成：Python 身份层两侧同口径
     assert "chr(65279)" in sql and "regexp_replace(" in sql
     assert "特别行政区|自治区|省|市" in sql
-    assert "REPLACE(REPLACE(destination" in sql
-    assert "REPLACE(REPLACE(COALESCE(origin" in sql
+    # 省级前缀 / 繁简 / 自治区民族名别名同样镜像 Python normalize_city
+    assert "新疆维吾尔自治区|广西壮族自治区|宁夏回族自治区" in sql
+    assert "'^新疆维吾尔$', '新疆'" in sql
+    assert "translate(destination, " in sql
+    assert "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(translate(destination" in sql
+    assert "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(translate(COALESCE(origin" in sql
     # 候选键与 SQL 投影完全同口径：5 个占位符传同一身份键即可
     assert "IN (%s, %s, %s, %s, %s)" in sql
     # 空键（未提供出发地）也必须凑满 5 个参数，与 SQL 占位符个数一致
@@ -3251,9 +3255,15 @@ def test_pg_trip_route_sql_projection_parity_with_python():
     import re
 
     from context.postgres_long_term_memory import (
+        _CITY_ALIASES,
+        _CJK_CLASS,
+        _CJK_SPACE_CLASS,
+        _TRAD_FROM,
+        _TRAD_TO,
         _TRIP_ROUTE_CONTROL_CHARS,
         _TRIP_ROUTE_EDGE_SPACES_SQL,
     )
+    from utils.entity_normalize import _PROVINCE_PREFIXES
     from utils.trip_export import normalize_identity_text
 
     edge_chars = "".join(
@@ -3261,19 +3271,37 @@ def test_pg_trip_route_sql_projection_parity_with_python():
         for code in re.findall(r"chr\((\d+)\)", _TRIP_ROUTE_EDGE_SPACES_SQL)
     )
     controls = set(_TRIP_ROUTE_CONTROL_CHARS)
+    trad = str.maketrans(_TRAD_FROM, _TRAD_TO)
+    gap_re = re.compile(
+        "([" + _CJK_CLASS + "])[" + _CJK_SPACE_CLASS + "]+([" + _CJK_CLASS + "])"
+    )
+    province_re = re.compile(
+        r"(?:" + "|".join(map(re.escape, _PROVINCE_PREFIXES)) + r")(.{2,})",
+        re.S,
+    )
 
     def sql_projection(value):
-        text = str(value or "")
+        text = str(value or "").translate(trad)
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         text = text.replace(" ", " ").replace(" ", " ")
         text = "".join(ch for ch in text if ch not in controls)
         text = text.replace("﻿", "")
+        text = text.strip(edge_chars)
+        # SQL 投影没有后行断言：同一规则执行 3 遍（与模板一致）
+        for _ in range(3):
+            text = gap_re.sub(r"\1\2", text)
+        text = text.strip(edge_chars)
+        match = province_re.fullmatch(text)
+        if match:
+            text = match.group(1)
         text = text.strip(edge_chars)
         match = re.fullmatch(
             r"(.{2,})(特别行政区|自治区|省|市)", text, re.S
         )
         if match:
             text = match.group(1)
+        text = text.strip(edge_chars)
+        text = _CITY_ALIASES.get(text, text)
         return text.strip(edge_chars)
 
     corpus = [
@@ -3304,6 +3332,25 @@ def test_pg_trip_route_sql_projection_parity_with_python():
         "",
         "   ",
         "北京\r\n西城",
+        # 省 + 市复合写法、自治区别名、繁简与 CJK 内部空白（本轮新增口径）
+        "浙江省杭州市",
+        "江苏省南京市",
+        "广西壮族自治区桂林市",
+        "浙江省杭州",
+        "浙江省\r\n杭州",
+        "云南省芒市",
+        "新疆维吾尔自治区",
+        "宁夏回族自治区",
+        "香港特別行政區",
+        "臺北",
+        "烏魯木齊",
+        "廈門",
+        "上 海",
+        "上　海",
+        "上\t海",
+        "New York",
+        "北京 上海",
+        "上海\x01",
     ]
     for value in corpus:
         assert sql_projection(value) == normalize_identity_text(value), value

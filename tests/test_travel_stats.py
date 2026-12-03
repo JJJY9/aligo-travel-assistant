@@ -123,6 +123,21 @@ def test_summarize_merges_city_suffix_variants():
     print("✓ 到访城市按身份口径合并后缀变体")
 
 
+def test_summarize_merges_display_variants():
+    """到访城市按展示键合并全角 / 零宽 / 省级前缀 / 控制符变体。"""
+    trips = [
+        {"destination": "浙江省杭州市", "start_date": "2099-01-01", "end_date": "2099-01-01"},
+        {"destination": "杭州", "start_date": "2099-01-02", "end_date": "2099-01-02"},
+        {"destination": "Ｔｏｋｙｏ", "start_date": "2099-02-01", "end_date": "2099-02-01"},
+        {"destination": "Tokyo", "start_date": "2099-02-02", "end_date": "2099-02-02"},
+        {"destination": "北​京", "start_date": "2099-03-01", "end_date": "2099-03-01"},
+        {"destination": "北京\x01", "start_date": "2099-03-02", "end_date": "2099-03-02"},
+    ]
+    summary = summarize_travel(trips, today=date(2026, 1, 1))
+    assert summary["cities"] == 3, summary
+    print("✓ 到访城市按展示键合并全角 / 零宽 / 省级前缀变体")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -136,4 +151,5 @@ if __name__ == "__main__":
     test_summarize_tolerates_date_max_end()
     test_summarize_reuses_precomputed_intervals()
     test_summarize_merges_city_suffix_variants()
+    test_summarize_merges_display_variants()
     print("\n全部通过")
