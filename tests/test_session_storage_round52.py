@@ -258,6 +258,12 @@ def test_user_export_markdown_recent_trips_uses_departure_order():
         section = text.split("## 最近行程", 1)[1].split("## 统计", 1)[0]
         assert "近期目的地" in section, section
         assert "旧0" not in section, "最旧的恢复行程不应占「最近行程」窗口"
+        # 输出方向与「最近会话」及 CSV/HTML/ICS、CLI user-export 一致：
+        # 新→旧，最上面是出发日期最新的一条
+        bullets = [line for line in section.splitlines() if line.startswith("- ")]
+        assert "2026-11-20" in bullets[0], bullets
+        dates = [line.split("（", 1)[1].split(" ~ ", 1)[0] for line in bullets]
+        assert dates == sorted(dates, reverse=True), dates
     finally:
         _cleanup(user)
     print("✓ 用户数据 Markdown 最近行程按出发日期取窗口")

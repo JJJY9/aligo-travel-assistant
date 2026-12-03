@@ -6741,7 +6741,9 @@ def _user_data_markdown(user_id: str, data: dict[str, Any]) -> str:
         (trip for trip in trips if isinstance(trip, dict)), key=trip_sort_key
     )[-10:]
     if recent_trips:
-        for trip in recent_trips:
+        # 与「最近会话」及 CLI user-export / CSV / HTML / ICS 同为新→旧；
+        # 窗口选择保持升序取尾部，输出时反转
+        for trip in reversed(recent_trips):
             route = (
                 f"{_md_inline(trip.get('origin') or '—')} → "
                 f"{_md_inline(trip.get('destination') or '—')}"
@@ -11183,10 +11185,11 @@ def create_app(model: Any = None) -> FastAPI:
         # 读完再确认：读取期间才开始（或已结束）的恢复同样让本次导出作废
         _reject_export_during_restore(request, user_id, entry_epoch)
         content = render_trips_ics(trips, user_id)
+        ics_events = count_ics_events(content)
         # 未生成事件的行程分两类：出发日期真缺失 / 存在但无法解析（备份
         # 恢复保真的 2026-02-30 之类），前端提示必须区分——既有的
         # Skipped 头只统计真缺失，新增 Bad-Start 头承载后者
-        unexported = max(0, len(trips) - count_ics_events(content))
+        unexported = max(0, len(trips) - ics_events)
         bad_start = sum(
             1 for trip in trips if trip_ics_start_unparsable(trip)
         )
@@ -11206,8 +11209,11 @@ def create_app(model: Any = None) -> FastAPI:
         # 拒绝），与 CLI trips-export 的告警同源
         unimportable, _ = trip_export_roundtrip_problems(content, is_ics=True)
         # 导出按合法数据渲染、不受导入上限约束：超过时导出仍成功，但回导
-        # 会被整份拒绝——响应头告知面板（"" 时省略；rows 覆盖 5000 条上限）
-        export_limit = trip_export_import_limit(content, rows=len(trips))
+        # 会被整份拒绝——响应头告知面板（"" 时省略；rows 覆盖 5000 条上限）。
+        # ICS 导入按解析后的事件行计（无/非法出发日期的行程不生成 VEVENT），
+        # 与 CLI trips-export --ics 同口径；按条数判会对同一份可回导文件
+        # 报假阳性
+        export_limit = trip_export_import_limit(content, rows=ics_events)
         safe_user = _safe_filename(user_id, "user")
         return Response(
             content=content,
@@ -11272,7 +11278,8 @@ def create_app(model: Any = None) -> FastAPI:
             # 与 CLI `trips-export --ics` 同一渲染：过滤后的行程合成一个
             # VCALENDAR（/api/trips/calendar 保留为不带筛选的旧入口）
             content = render_trips_ics(filtered, user_id)
-            unexported = max(0, len(filtered) - count_ics_events(content))
+            ics_events = count_ics_events(content)
+            unexported = max(0, len(filtered) - ics_events)
             bad_start = sum(
                 1 for trip in filtered if trip_ics_start_unparsable(trip)
             )
@@ -11288,7 +11295,7 @@ def create_app(model: Any = None) -> FastAPI:
                 content, is_ics=True
             )
             export_limit = trip_export_import_limit(
-                content, rows=len(filtered)
+                content, rows=ics_events
             )
             return Response(
                 content=content,

@@ -3656,6 +3656,9 @@ function historyRenderSignature() {
     archived: state.showArchived,
     total: state.sessionTotal,
     matches: state.archivedMatches,
+    // 空态文案含「已归档 N 条」：仅归档计数变化也要重建 / 播报，
+    // 否则侧栏空态与顶部归档 chip 计数分叉
+    archivedCount: Number(state.archivedCount || 0),
     sessions: state.sessions.map((session) => [
       session.session_id,
       session.title || "",
@@ -4119,6 +4122,7 @@ async function toggleArchive(session) {
 
 function updateArchivedToggle(count) {
   if (!els.archivedToggle) return;
+  const before = Number(state.archivedCount || 0);
   if (Number.isFinite(count)) state.archivedCount = count;
   const total = state.archivedCount || 0;
   els.archivedToggle.hidden = total <= 0 && !state.showArchived;
@@ -4126,6 +4130,18 @@ function updateArchivedToggle(count) {
   els.archivedLabel.textContent = state.showArchived
     ? "返回全部会话"
     : `已归档（${total}）`;
+  // /api/status 驱动的计数变化不经过 loadSessions 的签名比较：普通视图
+  // 恰好为空时（会话全部归档）空态文案含「已归档 N 条」，必须同步刷新，
+  // 不能只更新顶部 chip
+  const emptyShown =
+    !state.sessions.length && !state.showArchived && !state.searchQuery;
+  if (total !== before && emptyShown && els.history) {
+    const empty = els.history.querySelector(".history-empty");
+    if (empty) {
+      empty.textContent = historyEmptyText();
+      announceHistoryListSummary();
+    }
+  }
 }
 
 function leaveArchivedViewForNewConversation() {
@@ -8058,6 +8074,9 @@ async function loadMoreKnowledgeDocuments() {
   }
   // 自增序号：翻页与刷新互相作废对方响应，避免第一页被追加两次
   const seq = ++kbListSeq;
+  // 请求前后的 total 快照：并发新增 / 删除会让 offset 窗口整体后移，
+  // 按旧游标追加会漏项（见下方对账）
+  const totalBefore = state.kbTotal;
   // 焦点来源在禁用之前捕获：鼠标 Safari 点击不聚焦时自然不抢焦
   const moreHadFocus = document.activeElement === els.kbMore;
   els.kbMore.disabled = true;
@@ -8071,12 +8090,28 @@ async function loadMoreKnowledgeDocuments() {
     );
     // 语义检索可能在请求期间开始：不能再把关键词行追加进语义结果
     if (seq !== kbListSeq || state.kbSemanticMode) return;
-    state.kbTotal = Number(data.total || 0);
+    const totalNow = Number(data.total || 0);
+    if (totalNow !== totalBefore) {
+      // 其它标签页 / CLI 并发增删使分页窗口整体后移：继续追加会重复 +
+      // 跳过条目，并可能在 offset>=total 时隐藏按钮而列表仍缺项。与会话
+      // 列表 loadMoreSessions 同口径，整窗重取（保留已加载深度）
+      await refreshKnowledgeDocuments({ silentFailure: true });
+      return;
+    }
+    state.kbTotal = totalNow;
     // 游标按实际取回的条数前进（含被去重跳过的行），否则并发插入后
     // 每次仍以同一个 offset 请求，加载更多永远只返回同一窗口
     state.kbOffset += (data.items || []).length;
     renderKnowledgeDocuments(data.items || [], true);
     announceKbListSummary();
+    // total 不变的一增一删同样会让窗口后移：本页可能全被去重吞掉，
+    // 游标已到 total 而实际条目不足——整窗重取，不能静默隐藏按钮
+    if (
+      state.kbItems.length < state.kbTotal &&
+      state.kbOffset >= state.kbTotal
+    ) {
+      await refreshKnowledgeDocuments({ silentFailure: true });
+    }
   } catch (error) {
     if (seq === kbListSeq && !state.kbSemanticMode) toast(error.message);
   } finally {
@@ -8104,7 +8139,10 @@ function updateKnowledgeMore() {
     !state.kbListLoading &&
     state.kbQuery === state.kbLoadedQuery &&
     state.kbCategory === state.kbLoadedCategory;
-  els.kbMore.hidden = !aligned || state.kbOffset >= state.kbTotal;
+  els.kbMore.hidden =
+    !aligned ||
+    (state.kbOffset >= state.kbTotal &&
+      state.kbItems.length >= state.kbTotal);
 }
 
 function knowledgePreview(content, query) {
@@ -8694,6 +8732,10 @@ async function runKbDedupe() {
           state.kbTotal - dedupeDeletedIds.size,
         );
       }
+      // 已渲染行都来自服务端前缀：删掉 k 条后新列表已消费的前缀恰为
+      // items.length，游标必须同步回收，否则收尾刷新失败时下一次翻页会
+      // 跳过条目并最终在 offset>=total 时隐藏按钮而列表仍缺项
+      state.kbOffset = state.kbItems.length;
       const note = els.kbList.querySelector(".kb-note");
       if (note) {
         note.textContent = state.kbQuery
@@ -8915,6 +8957,9 @@ async function removeKnowledgeDocument(doc) {
     if (state.kbTotal > 0) {
       state.kbTotal = Math.max(state.kbItems.length, state.kbTotal - deletedCount);
     }
+    // 游标同样回收（与去重本地移除同口径）：已渲染行都在服务端前缀内，
+    // 删除 k 条后新前缀长度恰为 items.length，刷新失败时翻页才不会跳条
+    state.kbOffset = state.kbItems.length;
     const note = els.kbList.querySelector(".kb-note");
     if (note) {
       note.textContent = state.kbQuery
@@ -10397,7 +10442,20 @@ function bindEvents() {
           const duplicates = Array.isArray(result.duplicates)
             ? result.duplicates
             : [];
-          if (removedCount > 0 && duplicates.length === removedCount) {
+          // 同一 trip_id 可能出现多条计划条目（旧版本删除后按长度重算编号
+          // 产生的同内容副本）：按 id 本地移除会把服务端保留的那一行也抹掉，
+          // 且 tripsAllTotal 只按列表长度减一会少减。这种形态无法与
+          // prefer_last 逐行对齐，跳过本地移除交给刷新对账（与计划条数与
+          // removed 不一致时的既有策略同口径）
+          const duplicateIds = duplicates.map((item) =>
+            String((item && item.trip_id) || ""),
+          );
+          if (
+            removedCount > 0 &&
+            duplicates.length === removedCount &&
+            duplicateIds.every(Boolean) &&
+            new Set(duplicateIds).size === duplicateIds.length
+          ) {
             // 收尾刷新失败会按「保留旧数据」重绘：先按服务端计划把已删除
             // 的行从本地状态移除（与单条删除 / 知识去重同口径），否则已
             // 清理的重复行程仍显示在面板里，点击只会以 404 收场。
