@@ -21169,7 +21169,11 @@ def test_hsts_env_parsing_strips_injected_noise():
     assert invalid.returncode == 0, invalid.stderr
     assert invalid.stdout.strip() == "0", invalid.stdout
     assert "不是整数" in invalid.stderr, invalid.stderr
-    print("✓ ALIGO_HSTS_MAX_AGE 去 BOM / 引号，非法值告警归零")
+    negative = _run("-1")
+    assert negative.returncode == 0, negative.stderr
+    assert negative.stdout.strip() == "0", negative.stdout
+    assert "超出范围" in negative.stderr, negative.stderr
+    print("✓ ALIGO_HSTS_MAX_AGE 去 BOM / 引号，非法值与负值告警归零")
 
 
 def test_configure_app_logging_hides_httpx_request_lines():

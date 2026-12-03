@@ -50,6 +50,25 @@ def _positive_env_int(name: str, default: int) -> int:
 _UPSTREAM_MAX_PER_MINUTE = _positive_env_int(
     "WEATHER_UPSTREAM_MAX_PER_MINUTE", 120
 )
+# 单次 fetch_weather 最坏预扣的上界（中文非别名 3、别名城市 4，见
+# _max_upstream_requests）：额度低于该值时中文 / 别名城市查询会被本地
+# 闸门直接拒绝，按 README「按进程数下调」除到 3 以下时必须可见
+_MAX_FETCH_UNITS = 4
+if _UPSTREAM_MAX_PER_MINUTE < _MAX_FETCH_UNITS:
+    try:
+        # 模块导入早于入口日志配置：走 config 的暂存队列，配置日志后重放
+        from config import _warn_config
+    except Exception:  # noqa: BLE001 - 配置模块异常不阻断天气模块
+        pass
+    else:
+        _warn_config(
+            "WEATHER_UPSTREAM_MAX_PER_MINUTE=%s 低于单次抓取最坏预扣 %s："
+            "中文城市（≥3）与别名城市（4）天气查询会被本地额度直接拒绝；"
+            "建议不低于 %s",
+            _UPSTREAM_MAX_PER_MINUTE,
+            _MAX_FETCH_UNITS,
+            _MAX_FETCH_UNITS,
+        )
 _upstream_calls: deque[float] = deque()
 # Open-Meteo 免费 API 对同一客户端超过 5 个并发上游请求直接 429（排队中的
 # 也计入）：Web 线程池 8 worker 加技能侧每会话 4 worker，跨城市并发未命中

@@ -68,6 +68,7 @@ from config import (
     RATE_LIMIT_CONFIG,
     RESILIENCE_CONFIG,
     STORAGE_CONFIG,
+    _clamp_warn,
     _env_bool,
     _env_int,
 )
@@ -409,7 +410,7 @@ _BASE_SECURITY_HEADERS = [
 # 与 config.py 的数值型环境变量同口径：清洗 K8s / .env 注入的 BOM 与
 # 成对引号（``"31536000"`` / ``BOM31536000``），非法值回退 0 并告警——
 # 静默归零会让运维误以为 HSTS 已开启
-_HSTS_MAX_AGE = max(0, _env_int("ALIGO_HSTS_MAX_AGE", 0))
+_HSTS_MAX_AGE = _clamp_warn("ALIGO_HSTS_MAX_AGE", _env_int("ALIGO_HSTS_MAX_AGE", 0), 0)
 _SECURITY_HEADERS = _BASE_SECURITY_HEADERS + [
     (
         b"content-security-policy",

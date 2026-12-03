@@ -1167,10 +1167,10 @@ def probe_data_dir(target: Path | None = None) -> str | None:
     ``/api/health`` 用它把「ALIGO_DATA_DIR 不可用但监控全绿」变成可见的
     降级状态。失败原因只含脱敏后的路径与异常，不含用户数据。
     """
-    import os
     import tempfile
 
-    from utils.paths import default_data_root
+    from utils.access_log import _safe_log_text
+    from utils.paths import clean_env_path, default_data_root
 
     probe_target = Path(target) if target is not None else default_data_root() / "memory"
     try:
@@ -1180,7 +1180,11 @@ def probe_data_dir(target: Path | None = None) -> str | None:
         ):
             pass
     except Exception as exc:  # noqa: BLE001 - 可写性检查失败属于检查结果
-        configured = os.environ.get("ALIGO_DATA_DIR") or "未设置"
+        # 回显清洗后的生效值（与 default_data_root 同一口径）：原始 env 的
+        # BOM / 成对引号 / 换行会让显示值与实际路径不一致，换行还会把
+        # 单行日志 / doctor 输出切断
+        configured = clean_env_path("ALIGO_DATA_DIR") or "未设置"
+        configured = " ".join(_safe_log_text(configured).split())[:200]
         return (
             f"不可写：{probe_target}（ALIGO_DATA_DIR={configured}）："
             f"{_redact_secret(exc)[:120]}"

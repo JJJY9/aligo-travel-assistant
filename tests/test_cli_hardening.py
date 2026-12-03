@@ -235,6 +235,39 @@ def test_cli_logging_writes_formatted_warnings_to_stderr():
     print("✓ CLI 日志格式化写入 stderr")
 
 
+def test_cli_logging_json_mode_writes_json_lines(monkeypatch):
+    """LOG_FORMAT=json 时 CLI 根日志与重放的导入期告警都是合法 JSON 行。"""
+    import logging
+
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    for handler in saved_handlers:
+        root.removeHandler(handler)
+    err = io.StringIO()
+    old_stderr = sys.stderr
+    try:
+        sys.stderr = err
+        try:
+            monkeypatch.setenv("LOG_FORMAT", "json")
+            cli._configure_cli_logging()
+            logging.getLogger("utils.llm_resilience").warning("retry 1/2")
+        finally:
+            sys.stderr = old_stderr
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+    lines = [line for line in err.getvalue().splitlines() if line.strip()]
+    assert lines, err.getvalue()
+    payloads = [json.loads(line) for line in lines]
+    assert all(p.get("level") == "WARNING" for p in payloads), payloads
+    assert any("retry 1/2" in line for line in lines), lines
+    print("✓ CLI 日志 JSON 模式逐行合法")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -260,4 +293,9 @@ if __name__ == "__main__":
         finally:
             mp.undo()
     test_cli_logging_writes_formatted_warnings_to_stderr()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_cli_logging_json_mode_writes_json_lines(mp)
+    finally:
+        mp.undo()
     print("\n全部通过")

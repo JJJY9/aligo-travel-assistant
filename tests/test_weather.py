@@ -1750,7 +1750,26 @@ def test_upstream_limits_configurable_by_env(monkeypatch=None):
     invalid = dict(base_env)
     invalid["WEATHER_UPSTREAM_MAX_IN_FLIGHT"] = "-1"
     assert _limits(invalid) == "5 120", "非法（非正）值回退默认"
-    print("✓ 天气上游额度可通过环境变量按进程下调")
+
+    # 低于单次抓取最坏预扣（4）时额度仍按配置生效，但启动必须告警：
+    # 否则按 README 建议除到 3 以下会让中文 / 别名城市查询恒被本地拒绝
+    too_low = dict(base_env)
+    too_low["WEATHER_UPSTREAM_MAX_PER_MINUTE"] = "2"
+    too_low["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        env=too_low,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "5 2", result.stdout
+    assert "低于单次抓取最坏预扣" in result.stderr, result.stderr
+    print("✓ 天气上游额度可通过环境变量按进程下调（含过低告警）")
 
 
 if __name__ == "__main__":

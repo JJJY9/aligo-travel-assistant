@@ -820,6 +820,34 @@ def test_data_dir_writable_ok(monkeypatch, tmp_path):
     print("✓ doctor 数据目录可写 OK")
 
 
+def test_data_dir_problem_echoes_cleaned_env():
+    """不可写诊断回显清洗后的 ALIGO_DATA_DIR：无引号 / BOM / 换行。
+
+    原始 env 的成对引号与换行会让显示值与实际生效路径不一致，换行还会
+    把默认文本格式的单行日志 / doctor 输出切断。
+    """
+    from utils import doctor as doctor_module
+
+    old = os.environ.get("ALIGO_DATA_DIR")
+    with tempfile.TemporaryDirectory() as tmp:
+        blocker = Path(tmp, "blocker")
+        blocker.write_text("x", encoding="utf-8")
+        os.environ["ALIGO_DATA_DIR"] = '"Z:/nope\nline"'
+        try:
+            problem = doctor_module.probe_data_dir(target=blocker)
+        finally:
+            if old is None:
+                os.environ.pop("ALIGO_DATA_DIR", None)
+            else:
+                os.environ["ALIGO_DATA_DIR"] = old
+        assert problem, "目标是普通文件时应返回不可写原因"
+        assert "\n" not in problem and "\r" not in problem, problem
+        segment = problem.split("ALIGO_DATA_DIR=")[1].split("）")[0]
+        assert '"' not in segment, problem
+        assert "Z:/nope" in segment, problem
+    print("✓ doctor 数据目录诊断回显清洗后的配置值")
+
+
 def test_run_doctor_without_network():
     results = asyncio.run(run_doctor(include_network=False))
     names = [r.name for r in results]
@@ -1611,6 +1639,7 @@ if __name__ == "__main__":
     test_report_table_escapes_markup_and_controls()
     test_skills_check_reports_repo_skills()
     test_run_doctor_without_network()
+    test_data_dir_problem_echoes_cleaned_env()
     test_version_compare_normalizes_pep440()
     mp = pytest.MonkeyPatch()
     try:

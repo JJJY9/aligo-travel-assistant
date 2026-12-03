@@ -9282,12 +9282,22 @@ def _configure_cli_logging() -> None:
             pass
 
     handler = _StderrHandler()
+    # 与 Web 入口同口径：LOG_FORMAT=json 时根日志（含重放的导入期告警）
+    # 也必须是合法 JSON 行，按行采集的管道才能解析
+    from utils.access_log import JsonLogFormatter, access_log_format
+
+    json_mode = access_log_format(warn=False) == "json"
     handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        JsonLogFormatter()
+        if json_mode
+        else logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
     root.addHandler(handler)
     # 默认 WARNING：不把共享模块的 INFO 灌进 Rich 交互界面
     root.setLevel(logging.WARNING)
+    # 重新探测触发「LOG_FORMAT 非法」的一次性告警：此刻 handler 已装好，
+    # 告警带时间 / 级别 / 来源（JSON 模式下为合法 JSON 行）
+    access_log_format()
     # config 在导入期（handler 安装前）暂存的校验告警在此时重放
     flush_early_warnings()
 
