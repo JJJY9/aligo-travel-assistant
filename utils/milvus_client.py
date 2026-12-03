@@ -161,10 +161,17 @@ def _cached_error_locked(db_path: str) -> BaseException | None:
         _FAILED_UNTIL.pop(db_path, None)
         return None
     kind, message = _LAST_ERRORS.get(db_path, (RuntimeError, "知识库连接失败"))
+    # 关键字传 message：pymilvus 的 MilvusException 子类（典型如
+    # ConnectionConfigException）签名是 (code, message)，位置传参会把
+    # 描述文本塞进 code 字段、错误信息变成空串；不支持关键字 message
+    # 的自定义异常（RuntimeError 子类）回退为位置传参
     try:
-        return kind(message)
-    except Exception:  # noqa: BLE001 - 异常类型构造签名不兼容时退回通用类型
-        return RuntimeError(message)
+        return kind(message=message)  # type: ignore[call-arg]
+    except TypeError:
+        try:
+            return kind(message)
+        except Exception:  # noqa: BLE001 - 异常类型构造签名不兼容时退回通用类型
+            return RuntimeError(message)
 
 
 def _remember_failure_locked(
@@ -393,6 +400,17 @@ def reset_milvus_client(db_path: str) -> None:
             except Exception:  # noqa: BLE001 - 关闭失败不影响重连
                 pass
             _release_local_server(db_path)
+
+
+def has_cached_milvus_client(db_path: str) -> bool:
+    """该路径是否有缓存中的共享客户端（不含创建中 / 失败冷却中）。
+
+    连接从未成功过（典型是库被另一个进程占锁）时，重连路径不应 reset：
+    那会清掉失败冷却并作废在途创建，每次调用都重新付出连接超时，且与
+    真实原因（锁被占用）无关。
+    """
+    with _LOCK:
+        return db_path in _CLIENTS
 
 
 def shutdown_milvus_clients() -> None:

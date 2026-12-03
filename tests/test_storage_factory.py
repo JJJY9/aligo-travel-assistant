@@ -368,13 +368,17 @@ def test_describe_backends_probes_dead_pg_before_first_create(monkeypatch):
         assert backends["long_term"] == "json", backends
         assert backends["long_term_configured"] is True
         assert backends["long_term_degraded"] is True, backends
-        assert storage._failed_recently(f"postgres:{dsn}")
-        # 冷却期内不再发起连接：再次描述直接按回退上报
-        monkeypatch.setattr(
-            storage,
-            "_probe_postgres_backend",
-            lambda _dsn: (_ for _ in ()).throw(AssertionError("冷却期内不应探测")),
+        assert storage._failed_recently(f"postgres-probe:{dsn}")
+        assert not storage._failed_recently(f"postgres:{dsn}"), (
+            "健康探测不得把真实记忆写入推入冷却"
         )
+        # 冷却期内不再发起连接：再次描述直接按回退上报
+        import psycopg
+
+        def no_connect(*args, **kwargs):
+            raise AssertionError("探测冷却期内不应重新连接")
+
+        monkeypatch.setattr(psycopg, "connect", no_connect)
         assert storage.describe_backends(wait_for_create=False)["long_term"] == "json"
     finally:
         _set("postgres_dsn", "")
@@ -10254,6 +10258,43 @@ def test_pg_invalidate_clears_legacy_pref_marks_for_dsn():
         pg_module._LEGACY_PREF_WRAPPER_READY.discard((other, "u1"))
         pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop((store.dsn, "u3"), None)
     print("✓ PG 表结构失效按 DSN 清理包裹行迁移标记")
+
+
+def test_pg_health_probe_uses_separate_failure_key(monkeypatch):
+    """健康探测失败只进入探测自身的冷却，不把真实记忆写入一起推入冷却。"""
+    import psycopg
+
+    dsn = "postgresql://probe-only:secret@127.0.0.1:1/db"
+
+    def boom(*args, **kwargs):
+        raise psycopg.OperationalError("connection refused")
+
+    storage.reset_failure_cache()
+    monkeypatch.setattr(psycopg, "connect", boom)
+    try:
+        assert storage._probe_postgres_backend(dsn) is False
+        assert storage._failed_recently(f"postgres-probe:{dsn}")
+        assert not storage._failed_recently(f"postgres:{dsn}"), (
+            "探测失败不得让写入路径进入 60 秒冷却"
+        )
+    finally:
+        storage.reset_failure_cache()
+    print("✓ PG 健康探测使用独立失败冷却键")
+
+
+def test_redis_import_error_enters_failure_cooldown(monkeypatch):
+    """缺 redis 包时写失败冷却：否则每个回合反复 import 并打 WARNING。"""
+    url = "redis://127.0.0.1:6399/0"
+    storage.reset_failure_cache()
+    # sys.modules 中的 None 会让 `import redis` 抛 ImportError
+    monkeypatch.setitem(sys.modules, "redis", None)
+    try:
+        assert storage._get_redis_client(url) is None
+        assert storage._failed_recently(f"redis:{url}")
+    finally:
+        storage.reset_failure_cache()
+    print("✓ 缺 redis 包进入失败冷却")
+
 
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的

@@ -43,6 +43,7 @@ from utils.llm_resilience import (
 from utils.simple_skill import unwrap_answer_envelope
 from utils.milvus_client import (  # noqa: F401 - shutdown_milvus_clients 供外部清理
     get_milvus_client,
+    has_cached_milvus_client,
     next_entity_id,
     record_used_entity_id,
     reset_milvus_client,
@@ -498,8 +499,12 @@ class RAGKnowledgeAgent(AgentBase):
                 _safe_log_text(redact_paths(e)),
             )
             try:
-                # 丢弃并关闭旧共享客户端；属性会重新创建并取到新实例
-                reset_milvus_client(self._milvus_db_path)
+                # 只有确实持有缓存客户端时才按「坏客户端」复位：连接从未
+                # 成功过（例如库被另一个进程占锁 / 创建中）时 reset 会清掉
+                # 失败冷却、作废在途创建，让每次调用都重新付出连接超时
+                if has_cached_milvus_client(self._milvus_db_path):
+                    # 丢弃并关闭旧共享客户端；属性会重新创建并取到新实例
+                    reset_milvus_client(self._milvus_db_path)
                 self.milvus_client.has_collection(self.collection_name)
                 logger.info("Milvus client reconnected successfully")
             except Exception as reconnect_error:

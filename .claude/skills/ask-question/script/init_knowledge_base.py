@@ -905,7 +905,12 @@ def main(documents_dir: str | None = None) -> int:
                 return 1
 
         if not rag_agent.initialized:
-            print("❌ RAG Agent初始化失败")
+            # agent 的 init_error 区分「缺依赖 / 原生库损坏 / 空集合」等原因，
+            # 只报笼统的「初始化失败」会让用户无从下手
+            from utils.log_redact import redact_secret
+
+            init_error = getattr(rag_agent, "init_error", "") or "未知原因"
+            print(f"❌ RAG Agent初始化失败：{redact_secret(str(init_error))[:300]}")
             if discard_on_abort:
                 _discard_created_library(knowledge_base_path)
             return 1

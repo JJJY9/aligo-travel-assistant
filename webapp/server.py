@@ -297,18 +297,30 @@ _IMPORT_BOMS = (
 )
 
 
+def _cli_command_prefix() -> str:
+    """提示文案里的 CLI 命令前缀（源码 checkout 为 ``python cli.py``，
+    wheel 安装为 ``aligo``）。"""
+    from utils.skill_paths import cli_command_prefix
+
+    return cli_command_prefix()
+
+
 def _import_body_too_large_detail(prefix: bytes, limit: int) -> str:
     """413 文案：UTF-16/32 备份给出编码折算提示，其余保持通用文案。
 
     按 Content-Length 预检时还没有读取请求体（拿不到 BOM），只能给条件式
     提示；读了请求体的分块路径按 BOM 精确说明编码。
     """
+    # wheel 安装没有 `python cli.py` 入口，恢复提示必须给当前形态可执行的命令
+    from utils.skill_paths import cli_command_prefix
+
+    cli = cli_command_prefix()
     for bom, label in _IMPORT_BOMS:
         if prefix.startswith(bom):
             return (
                 f"请求体过大：{label} 备份超出 Web 请求体上限"
                 f"（{max(1, limit // (1024 * 1024))} MB），请改用 CLI "
-                "`python cli.py user-import` 恢复"
+                f"`{cli} user-import` 恢复"
                 "（CLI 按编码折算允许 2x/4x）"
             )
     if prefix:
@@ -316,7 +328,7 @@ def _import_body_too_large_detail(prefix: bytes, limit: int) -> str:
     return (
         f"请求体过大（上限 {limit // (1024 * 1024)} MB）："
         "若这是 UTF-16/UTF-32 编码的备份，请改用 CLI "
-        "`python cli.py user-import` 恢复（CLI 按编码折算允许 2x/4x）"
+        f"`{cli} user-import` 恢复（CLI 按编码折算允许 2x/4x）"
     )
 
 
@@ -10810,7 +10822,10 @@ def create_app(model: Any = None) -> FastAPI:
             if _ambiguous_trip_id(trips, trip_id):
                 raise HTTPException(
                     status_code=409,
-                    detail="该 trip_id 对应多条行程，请先运行 python cli.py trips-dedupe 清理",
+                    detail=(
+                        "该 trip_id 对应多条行程，请先运行 "
+                        f"{_cli_command_prefix()} trips-dedupe 清理"
+                    ),
                 )
             current = next(
                 (trip for trip in trips if str(trip.get("trip_id")) == trip_id),
@@ -11223,7 +11238,10 @@ def create_app(model: Any = None) -> FastAPI:
         if _ambiguous_trip_id(trips, trip_id):
             raise HTTPException(
                 status_code=409,
-                detail="该 trip_id 对应多条行程，请先运行 python cli.py trips-dedupe 清理",
+                detail=(
+                    "该 trip_id 对应多条行程，请先运行 "
+                    f"{_cli_command_prefix()} trips-dedupe 清理"
+                ),
             )
         trip = next(
             (item for item in trips if str(item.get("trip_id")) == trip_id),
@@ -11280,7 +11298,10 @@ def create_app(model: Any = None) -> FastAPI:
             if _ambiguous_trip_id(trips, trip_id):
                 raise HTTPException(
                     status_code=409,
-                    detail="该 trip_id 对应多条行程，请先运行 python cli.py trips-dedupe 清理",
+                    detail=(
+                        "该 trip_id 对应多条行程，请先运行 "
+                        f"{_cli_command_prefix()} trips-dedupe 清理"
+                    ),
                 )
             removed = store.delete_trip(trip_id)
         except HTTPException:
@@ -12305,7 +12326,7 @@ def main() -> None:
             )
         else:
             hint_lines.append(
-                "密钥已配置，请运行 python cli.py doctor 查看环境自检；"
+                f"密钥已配置，请运行 {_cli_command_prefix()} doctor 查看环境自检；"
                 "上面的错误不是密钥缺失"
             )
         if access_log_format() == "json":
