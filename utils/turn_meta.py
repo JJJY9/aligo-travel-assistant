@@ -102,7 +102,10 @@ def build_turn_meta(
             continue
         agents.append(
             {
-                "name": item.get("agent_name", ""),
+                # 与 schedule 同一归一：旧结果可能是技能目录名 / 混合
+                # 大小写（Plan-Trip），不归一会让历史执行路线按标准名
+                # 查不到状态，失败步骤被显示成成功
+                "name": _normalized_name(item.get("agent_name")),
                 "status": item.get("status", "unknown"),
                 "duration": item.get("duration"),
             }

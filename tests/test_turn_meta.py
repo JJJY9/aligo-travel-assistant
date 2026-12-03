@@ -91,6 +91,22 @@ def test_schedule_names_are_canonicalized():
     print("✓ 执行路线的调度名按标准名归一")
 
 
+def test_result_agent_names_are_canonicalized():
+    """results 里的技能目录名 / 混合大小写同样归一：旧备份的失败步骤不能显示成功。"""
+    results = {
+        "results": [
+            {"agent_name": "Plan-Trip", "status": "error", "duration": 1.0},
+            {"agent_name": "packing_list", "status": "success"},
+        ]
+    }
+    meta = build_turn_meta({}, results)
+    assert [item["name"] for item in meta["agents"]] == [
+        "itinerary_planning",
+        "packing-list",
+    ], meta["agents"]
+    print("✓ 执行路线结果名按标准名归一")
+
+
 def test_markdown_ignores_meta():
     payload = attach_turn_meta(_RESULT, build_turn_meta(_INTENTION, _RESULT))
     markdown = result_to_markdown(payload)
@@ -223,6 +239,7 @@ if __name__ == "__main__":
     test_markdown_ignores_meta()
     test_invalid_content()
     test_schedule_names_are_canonicalized()
+    test_result_agent_names_are_canonicalized()
     test_huge_integer_literal_tolerated()
     test_build_turn_meta_filters_unexecuted_schedule()
     test_build_turn_meta_tolerates_non_list_sources()

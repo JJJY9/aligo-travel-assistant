@@ -30,15 +30,49 @@ const AGENT_NAMES = {
   "trip-notes": "差旅贴士",
 };
 
+// 技能目录名 → 标准智能体名（与 utils/agent_names.py 同口径）：旧备份 /
+// 历史 _meta 可能保存 plan-trip 等目录名，不归一会让执行路线的状态匹配不到
+const AGENT_ALIASES = {
+  "plan-trip": "itinerary_planning",
+  "event-collection": "event_collection",
+  "ask-question": "rag_knowledge",
+  "memory-query": "memory_query",
+  "query-info": "information_query",
+};
+
 // 大小写不敏感：历史消息的 _meta 可能保存了 Trip-Budget / Packing-List 等
 // 模型输出的混合大小写变体，精确键查找会退化为显示英文目录名。
 // 必须按自有属性查找：constructor / __proto__ 等原型链成员会被当成真值，
 // 界面显示成函数源码或 [object Object]
+function canonicalAgentKey(name) {
+  const key = String(name ?? "").trim().toLowerCase();
+  const swapped = key.includes("_")
+    ? key.replace(/_/g, "-")
+    : key.replace(/-/g, "_");
+  // 与显示名同口径按自有属性查找：__proto__ / constructor 不是别名
+  if (Object.prototype.hasOwnProperty.call(AGENT_ALIASES, key)) {
+    return AGENT_ALIASES[key];
+  }
+  if (Object.prototype.hasOwnProperty.call(AGENT_ALIASES, swapped)) {
+    return AGENT_ALIASES[swapped];
+  }
+  return key;
+}
+
 function agentDisplayName(name) {
-  const key = String(name || "").trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(AGENT_NAMES, key)
-    ? AGENT_NAMES[key]
-    : name;
+  const key = canonicalAgentKey(name);
+  // 连字符 ↔ 下划线变体（trip_budget / trip-budget）与 Python 侧
+  // canonical_agent_name 同口径
+  const swapped = key.includes("_")
+    ? key.replace(/_/g, "-")
+    : key.replace(/-/g, "_");
+  if (Object.prototype.hasOwnProperty.call(AGENT_NAMES, key)) {
+    return AGENT_NAMES[key];
+  }
+  if (Object.prototype.hasOwnProperty.call(AGENT_NAMES, swapped)) {
+    return AGENT_NAMES[swapped];
+  }
+  return name;
 }
 
 const INTENT_NAMES = {
@@ -56,6 +90,18 @@ const INTENT_NAMES = {
   weather_query: "天气查询",
   greeting: "问候",
   chitchat: "闲聊",
+  "trip-budget": "预算建议",
+  "packing-list": "行李清单",
+  "travel-checklist": "行前检查清单",
+  "local-transport": "市内交通建议",
+  "safety-tips": "安全提醒",
+  "trip-notes": "差旅贴士",
+  trip_budget: "预算建议",
+  packing_list: "行李清单",
+  travel_checklist: "行前检查清单",
+  local_transport: "市内交通建议",
+  safety_tips: "安全提醒",
+  trip_notes: "差旅贴士",
 };
 
 const PREF_NAMES = {
@@ -65,6 +111,7 @@ const PREF_NAMES = {
   airlines: "航空公司偏好",
   seat_preference: "座位偏好",
   meal_preference: "餐食偏好",
+  food_preference: "美食偏好",
   budget_level: "预算等级",
 };
 
@@ -1220,7 +1267,9 @@ function renderMarkdown(text) {
     // result_formatter 为未闭合的缩进围栏补的是列 0 闭合行：这里不认
     // 缩进开围栏时，补出的闭合行反而会新开一个代码块吞掉后续结果。
     const fence = line.match(/^( {0,3})(`{3,})(.*)$/);
-    if (fence) {
+    // CommonMark 反引号围栏的 info string 不能包含反引号：
+    // 「```json``` 是示例」只是普通段落，按开围栏处理会吞掉后续内容
+    if (fence && !fence[3].includes("`")) {
       flushParagraph();
       const fenceLength = fence[2].length;
       // 闭围栏必须至少同样长：四反引号围栏里可以安全包含三反引号代码块
@@ -1680,9 +1729,13 @@ function renderHistoryTrace(meta) {
   const agentDurations = new Map();
   agents.forEach((agent) => {
     if (!agent || !agent.name) return;
-    agentStatuses.set(agent.name, agent.status);
+    // 旧备份的 _meta.agents.name 可能是混合大小写 / 技能目录名
+    // （Plan-Trip），而 schedule 已按标准名归一：用显示名做键，两种
+    // 写法落到同一项，失败步骤不会因为匹配不上而显示成功
+    const agentKey = agentDisplayName(agent.name);
+    agentStatuses.set(agentKey, agent.status);
     if (agent.duration !== null && agent.duration !== undefined) {
-      agentDurations.set(agent.name, agent.duration);
+      agentDurations.set(agentKey, agent.duration);
     }
   });
   const steps = schedule.length
@@ -1721,12 +1774,13 @@ function renderHistoryTrace(meta) {
   addStop("理解你的需求", intentText ? `识别为：${intentText}` : "", "done");
   steps.forEach((item) => {
     const name = item.agent_name || "";
-    const status = agentStatuses.get(name) === "error" ? "error" : "done";
+    const stepKey = agentDisplayName(name);
+    const status = agentStatuses.get(stepKey) === "error" ? "error" : "done";
     addStop(
       agentDisplayName(name),
       item.reason ? clampText(item.reason, 48) : "",
       status,
-      agentDurations.get(name),
+      agentDurations.get(stepKey),
     );
   });
 
@@ -3197,9 +3251,13 @@ async function _runUserBackupImport(file, targetUser) {
 // 与 prefDisplayName / agentDisplayName 同口径：意图名来自模型输出，
 // 原型链成员（constructor / __proto__）不能当映射值
 function intentDisplayName(key) {
-  return Object.prototype.hasOwnProperty.call(INTENT_NAMES, key)
-    ? INTENT_NAMES[key]
-    : key;
+  const text = String(key ?? "");
+  // 模型 / 历史 _meta 可能输出混合大小写或下划线变体：查表前统一归一，
+  // 未命中仍返回原值（constructor / __proto__ 等原型键不能变中文）
+  const lookup = text.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(INTENT_NAMES, lookup)
+    ? INTENT_NAMES[lookup]
+    : text;
 }
 
 function summarizeIntents(intents) {
@@ -3269,15 +3327,18 @@ function createTrace() {
 
   function setAgent(name, status, note = "", duration = null) {
     let stop = null;
+    // 计划里的名称可能是技能目录名 / 混合大小写，agent_done 回来的是
+    // 标准名：以显示名为键匹配，避免同一智能体出现两条执行记录
+    const displayKey = agentDisplayName(name);
     const entries = [...stops.entries()].reverse();
     for (const [key, candidate] of entries) {
-      if (key.startsWith(`agent:${name}:`)) {
+      if (key.startsWith(`agent:${displayKey}:`)) {
         stop = candidate;
         break;
       }
     }
     if (!stop) {
-      stop = upsertStop(`agent:${name}:extra`, agentDisplayName(name), note, status);
+      stop = upsertStop(`agent:${displayKey}:extra`, displayKey, note, status);
     }
     stop.li.className = `stop ${status}`;
     if (note) {
@@ -3316,7 +3377,7 @@ function createTrace() {
         const agentName = item.agent_name || "";
         const label = agentDisplayName(agentName);
         const note = item.reason ? clampText(item.reason, 48) : "";
-        upsertStop(`agent:${agentName}:${index}`, label, note, "pending");
+        upsertStop(`agent:${label}:${index}`, label, note, "pending");
       });
       titleEl.textContent = `正在执行 ${schedule.length} 个智能体`;
     },

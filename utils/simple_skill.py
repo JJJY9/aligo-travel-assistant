@@ -60,6 +60,18 @@ def _pick_envelope_value(
     占位上——按键序取第一个非空字符串会把占位文案当成答案。结构化
     （列表 / 对象）答案只取该字段值序列化后展示，不能把整个信封当正文。
     """
+    meta_keys = {
+        "status",
+        "skill",
+        "error",
+        "code",
+        "message",
+        "msg",
+        "type",
+        "success",
+        "request_id",
+        "trace_id",
+    }
     shaped = (
         not data
         or any(
@@ -69,6 +81,15 @@ def _pick_envelope_value(
         # 只有一层 data 包裹的信封（{"data": {"answer": …}}）同样按信封
         # 形状处理：缺少该分支时空 / 占位内层会原样当正文返回
         or isinstance(data.get("data"), dict)
+        # 裸元信息对象（{"message": ...}）没有任何正文键：按空信封处理，
+        # 交给既有重试 / 错误链路，不能把契约 JSON 原样当成功答案展示
+        or (
+            bool(data)
+            and all(
+                isinstance(key, str) and key.strip().lower() in meta_keys
+                for key in data
+            )
+        )
     )
     values: list[Any] = []
     for source in (data, data.get("data")):
@@ -91,18 +112,6 @@ def _pick_envelope_value(
         # 正确键）。元信息键（status / error / message 等）不是正文，
         # 必须在扫描里排除，否则 {"status":"success","message":"done"}
         # 会被当成答案。
-        meta_keys = {
-            "status",
-            "skill",
-            "error",
-            "code",
-            "message",
-            "msg",
-            "type",
-            "success",
-            "request_id",
-            "trace_id",
-        }
         for source in (data, data.get("data")):
             if not isinstance(source, dict):
                 continue
@@ -149,17 +158,44 @@ def _pick_envelope_value(
                                 )
                             )
                         ]
-                        values.extend(inner_values)
-                        # 内层只有空串 / 模板占位（{"answer": ""} /
-                        # {"answer": "建议正文"}）时不能把整个字典序列化成
-                        # 正文：应落回空信封分支触发重试，而不是把原始 JSON
-                        # 和占位文案当成功答案展示
-                        if any(
-                            not isinstance(item, str)
-                            or item not in _PLACEHOLDER_ANSWERS
+                        content_values = [
+                            item
                             for item in inner_values
-                        ):
+                            if not (
+                                isinstance(item, str)
+                                and item in _PLACEHOLDER_ANSWERS
+                            )
+                        ]
+                        is_envelope = (
+                            any(
+                                key in candidate
+                                for key in (
+                                    result_key,
+                                    *_ENVELOPE_KEYS,
+                                    "status",
+                                    "skill",
+                                )
+                            )
+                            or isinstance(candidate.get("data"), dict)
+                        )
+                        if not is_envelope and len(content_values) >= 2:
+                            # 多字段内容字典（{"documents": [...],
+                            # "clothing": [...]}）是结构化正文：逐字段展开
+                            # 只会取第一个，其余分类被静默丢弃；整体序列化
+                            # 展示（与 result_key 下结构化答案同口径）
                             values.append(candidate)
+                        else:
+                            values.extend(inner_values)
+                            # 内层只有空串 / 模板占位（{"answer": ""} /
+                            # {"answer": "建议正文"}）时不能把整个字典序列化成
+                            # 正文：应落回空信封分支触发重试，而不是把原始 JSON
+                            # 和占位文案当成功答案展示
+                            if any(
+                                not isinstance(item, str)
+                                or item not in _PLACEHOLDER_ANSWERS
+                                for item in inner_values
+                            ):
+                                values.append(candidate)
     for value in values:
         if isinstance(value, str) and value not in _PLACEHOLDER_ANSWERS:
             return value, shaped
@@ -174,14 +210,40 @@ def _pick_envelope_value(
 
 def _has_meaningful_residual(text: str, spans: list[tuple[int, int]]) -> bool:
     """候选信封之外是否还有可读正文（排除只剩空白 / 标点 / 围栏记号）。"""
+    residual = _masked_residual(text, spans)
+    return any(
+        char.isalnum() or "一" <= char <= "鿿" for char in residual
+    )
+
+
+def _masked_residual(text: str, spans: list[tuple[int, int]]) -> str:
+    """把候选信封覆盖的区间替换为空格后返回剩余文本。"""
     masked = list(text)
     for start, end in spans:
         for index in range(max(0, start), min(len(masked), end)):
             masked[index] = " "
-    residual = "".join(masked).strip()
-    return any(
-        char.isalnum() or "一" <= char <= "鿿" for char in residual
-    )
+    return "".join(masked).strip()
+
+
+# 占位信封之后的「短客套收尾」白名单：这些不是正式 prose，不能因此把
+# 含模板占位（「建议正文」）的契约 JSON 原样当成成功答案返回
+_PLEASANTRY_ENDINGS = (
+    "希望有帮助",
+    "希望对你有帮助",
+    "希望对您有帮助",
+    "如需更多帮助",
+    "如需进一步了解",
+    "还有什么可以帮您",
+    "祝您旅途愉快",
+    "祝旅途愉快",
+)
+
+
+def _is_short_pleasantry(text: str) -> bool:
+    compact = re.sub(r"[\s\W_]+", "", text)
+    if not compact or len(compact) > 30:
+        return False
+    return any(marker in compact for marker in _PLEASANTRY_ENDINGS)
 
 
 def _looks_like_own_envelope(text: str, start: int, result_key: str) -> bool:
@@ -338,8 +400,14 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
         return non_placeholder[-1]
     # 只命中模板占位：只有最后一个占位信封「之后」还有正式 prose 时才
     # 原样返回整段；前置的「好的，以下是……」是套话，不能把整段模板
-    # JSON（含字面「建议正文」）救成成功答案
+    # JSON（含字面「建议正文」）救成成功答案。尾随的短客套收尾
+    # （「希望有帮助。」）同样不算正式 prose。
     last_end = max(start + length for start, _, length in matched)
+    residual = _masked_residual(
+        stripped, [(0, last_end), *envelope_spans]
+    )
+    if residual and _is_short_pleasantry(residual):
+        return ""
     if _has_meaningful_residual(stripped, [(0, last_end)]):
         return text
     return ""

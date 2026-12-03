@@ -1433,6 +1433,144 @@ def test_balance_code_fences_skips_oversized_line_counts():
     print("✓ 超长消息跳过围栏平衡")
 
 
+def test_itinerary_dict_plans_keep_keys_and_order():
+    """字典形态 daily_plans：保留日键、按日历序渲染，不出现「第 ? 天」/ repr。"""
+    data = _wrap([
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "长途行程",
+                    "daily_plans": {
+                        "第10天": {"activities": [{"time": "09:00", "activity": "返程"}]},
+                        "Day 2": [{"time": "09:00", "activity": "灵隐寺"}],
+                        "第1天": {"date": "2026-01-10", "activities": [{"time": "09:00", "activity": "西湖"}]},
+                    },
+                }
+            },
+        }
+    ])
+    md = result_to_markdown(data)
+    assert md.index("第 1 天") < md.index("第 2 天") < md.index("第 10 天"), md
+    assert "第 ? 天" not in md, md
+    assert "[{" not in md and "{'" not in md, "字典值不能渲染成 Python repr"
+    assert "西湖" in md and "灵隐寺" in md and "返程" in md, md
+    assert "2026-01-10" in md, md
+    print("✓ 字典形态每日计划保留日键与顺序")
+
+
+def test_itinerary_contract_fields_rendered():
+    """plan-trip schema 的 route / estimated_budget / date·city·theme 必须展示。"""
+    data = _wrap([
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "杭州两日",
+                    "duration": "2天",
+                    "route": "上海 -> 杭州",
+                    "estimated_budget": "约 800 元",
+                    "daily_plans": [
+                        {
+                            "day": 1,
+                            "date": "2026-01-10",
+                            "city": "杭州",
+                            "theme": "西湖漫步",
+                            "activities": [{"time": "09:00", "activity": "西湖"}],
+                        }
+                    ],
+                    "notes": ["带伞"],
+                }
+            },
+        }
+    ])
+    md = result_to_markdown(data)
+    assert "**路线**：上海 -> 杭州" in md, md
+    assert "**预估预算**：约 800 元" in md, md
+    assert "第 1 天（2026-01-10 · 杭州）" in md, md
+    assert "**主题**：西湖漫步" in md, md
+    print("✓ 行程契约字段 route/预算/日期/城市/主题 均渲染")
+
+
+def test_itinerary_string_activity_and_scalar_dict_rendered():
+    """activities 为字符串 / 键→标量字典时要展示原文，不能空标题或空 bullet。"""
+    data = _wrap([
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "轻松行",
+                    "daily_plans": [
+                        {"day": 1, "activities": "逛西湖"},
+                        {"day": 2, "activities": {"morning": "散步", "afternoon": "喝茶"}},
+                        {"day": 3, "activities": [], "meals": ["面", "茶"]},
+                    ],
+                    "notes": {"天气": "带伞"},
+                }
+            },
+        }
+    ])
+    md = result_to_markdown(data)
+    assert "- 逛西湖" in md, md
+    assert "morning" in md and "散步" in md, md
+    assert "afternoon" in md and "喝茶" in md, md
+    assert "面" in md and "🍽️" in md, md
+    assert "带伞" in md, md
+    assert "- ****" not in md, md
+    print("✓ 字符串 / 标量活动与列表餐食、字典注意事项均展示")
+
+
+def test_inline_triple_backtick_not_treated_as_fence():
+    """行首内联三反引号（info string 含反引号）不是 CommonMark 开围栏。"""
+    from utils.result_formatter import _balance_code_fences
+
+    text = "```json``` 是示例"
+    assert _balance_code_fences(text) == text
+    print("✓ 内联三反引号不补闭合围栏")
+
+
+def test_preference_wrapped_legacy_dict_rendered():
+    """包裹层 + 旧格式 {type: value} 字典：落库成功的偏好必须回显。"""
+    data = _wrap([
+        {
+            "agent_name": "preference",
+            "status": "success",
+            "data": {"preferences": {"preferences": {"hotel_brands": "汉庭"}}},
+        }
+    ])
+    md = result_to_markdown(data)
+    assert "已更新偏好" in md and "酒店偏好" in md and "汉庭" in md, md
+    print("✓ 包裹层 + 旧字典偏好可回显")
+
+
+def test_food_preference_display_name():
+    """SKILL.md 文档化的 food_preference 显示中文名。"""
+    data = _wrap([
+        {
+            "agent_name": "preference",
+            "status": "success",
+            "data": {"preferences": [{"type": "food_preference", "value": "火锅"}]},
+        }
+    ])
+    md = result_to_markdown(data)
+    assert "美食偏好" in md and "火锅" in md, md
+    print("✓ 美食偏好显示中文名")
+
+
+def test_error_with_string_data_keeps_reason():
+    """error 条目的 data 是字符串时按失败原因展示，不退化成「未知错误」。"""
+    data = _wrap([
+        {"agent_name": "trip-budget", "status": "error", "data": "模型返回被截断"}
+    ])
+    md = result_to_markdown(data)
+    assert "模型返回被截断" in md, md
+    assert "未知错误" not in md, md
+    print("✓ 错误条目字符串 data 作为失败原因")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1489,4 +1627,11 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_balance_code_fences_skips_oversized_line_counts()
+    test_itinerary_dict_plans_keep_keys_and_order()
+    test_itinerary_contract_fields_rendered()
+    test_itinerary_string_activity_and_scalar_dict_rendered()
+    test_inline_triple_backtick_not_treated_as_fence()
+    test_preference_wrapped_legacy_dict_rendered()
+    test_food_preference_display_name()
+    test_error_with_string_data_keeps_reason()
     print("\n全部通过")

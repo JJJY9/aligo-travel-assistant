@@ -900,6 +900,12 @@ def day_activities(
     """
     for key in keys:
         items = plan.get(key)
+        if isinstance(items, str):
+            # 模型偶尔把整天安排写成一段文字：渲染层按原文展示，校验层
+            # （keep_raw=False）仍视为无活动，行为不变
+            if keep_raw and items.strip():
+                return [items]
+            continue
         if isinstance(items, list):
             if keep_raw:
                 if items:
@@ -915,17 +921,29 @@ def day_activities(
             ):
                 return [items]
             nested: list[dict] = []
+            scalar: list[dict[str, str]] = []
             for key, value in items.items():
-                if not isinstance(value, dict):
-                    continue
-                # 字典键本身是时间区间（{"09:00-12:00": {...}}）时补回
-                # time 字段：否则时间区间全部丢失、重叠检测整体跳过。
-                # 只认整键恰为区间的形态（morning / late 等标签不注入）
                 key_text = str(key).strip()
-                if "time" not in value and _TIME_RANGE_RE.fullmatch(key_text):
-                    value = {**value, "time": key_text}
-                nested.append(value)
-            return nested or [items]
+                if isinstance(value, dict):
+                    # 字典键本身是时间区间（{"09:00-12:00": {...}}）时补回
+                    # time 字段：否则时间区间全部丢失、重叠检测整体跳过。
+                    # 只认整键恰为区间的形态（morning / late 等标签不注入）
+                    if "time" not in value and _TIME_RANGE_RE.fullmatch(key_text):
+                        value = {**value, "time": key_text}
+                    nested.append(value)
+                elif (
+                    keep_raw
+                    and isinstance(value, (str, int, float))
+                    and str(value).strip()
+                ):
+                    # {"morning": "散步"} 这类标量日程：渲染层按「键：值」
+                    # 展示，不能返回整个字典再输出空 bullet
+                    scalar.append({"time": key_text, "activity": str(value)})
+            if nested:
+                return nested
+            if scalar:
+                return scalar
+            return [items]
     return []
 
 

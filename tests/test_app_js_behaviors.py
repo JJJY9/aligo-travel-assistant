@@ -110,6 +110,9 @@ def test_frontend_render_helpers():
     assert results["agent_display_mixed"] == "预算建议", (
         "历史 _meta 的混合大小写技能名同样显示中文"
     )
+    assert results["agent_display_alias"] == "行程规划", (
+        "技能目录名 plan-trip 与标准名显示一致"
+    )
     assert results["agent_display_unknown"] == "custom_agent"
     assert results["highlight_dotted"] == "<mark>İstanbul</mark> 出差", (
         "İ 关键字按原文长度命中并高亮"
@@ -169,6 +172,11 @@ def test_frontend_render_helpers():
     assert fence.startswith("<pre>"), fence
     assert "&lt;&gt;" in fence and "<p>" not in fence, "代码块内容必须转义"
     assert "```inner" in results["fence_four"], "四反引号围栏内可包含三反引号"
+    # CommonMark：反引号围栏 info string 不能含反引号，行首
+    # 「```json``` 是示例」是普通段落，后续正文不能被吞进 <pre>
+    inline_fence = results["fence_inline_tick"]
+    assert "<pre>" not in inline_fence, inline_fence
+    assert "是示例" in inline_fence and "后续正文" in inline_fence, inline_fence
 
     # CommonMark 允许 0-3 空格缩进：result_formatter 为未闭合的缩进围栏
     # 补的列 0 闭合行必须被认成闭合，后续结果不能整段被吞进 <code>
@@ -590,6 +598,12 @@ def test_frontend_detail_fixes():
     assert agents["intentsProtoList"] == "__proto__、toString、valueOf", agents
     assert agents["intentsObject"] == "constructor", agents
     assert agents["intentsKnown"] == "行程规划", agents
+    assert agents["intentsV2"] == "预算建议、行李清单", (
+        "v2 六个技能作为意图名同样显示中文"
+    )
+    assert agents["intentsV2Mixed"] == "行李清单、安全提醒", agents
+    assert agents["intentsUnderscore"] == "预算建议", agents
+    assert agents["foodPref"] == "美食偏好", agents
     assert "constructor" in agents["badge"], agents["badge"]
     assert "native code" not in agents["badge"], agents["badge"]
     pruned = data["pruned"]
