@@ -124,8 +124,10 @@ def note_redis_operation_success() -> None:
     等价——主从切换后连到只读副本或 maxmemory noeviction 时，前者读成功、
     后者写失败；若读成功也清零冷却，每轮偏好读取都会把 ``/api/health``
     的降级状态抹成正常，并让下一条注定失败的短期记忆写入绕过节流。
-    冷却到期后仍需一次真实的短期记忆读成功才会重新报告可用
-    （``_call_redis`` 成功路径负责置 ``_redis_available``）。
+    冷却窗口内降级仍持续；窗口到期后，只要期间有过任意 Redis 操作成功
+    （含跨模块的偏好版本键 / 天气缓存），健康接口即按「可达」上报——
+    这是 #918 的刻意取舍（没有对话流量时不永久误报降级）；随后若短期
+    记忆写入再次失败，会重新进入冷却并如实降级。
     """
     global _redis_available
     _redis_available = True
@@ -338,12 +340,12 @@ local marker_ttl = ARGV[3]
 local cutoff = ARGV[4]
 -- 故障重放的一次性标记：脚本已执行（含「无需删除」）但响应丢失时，重试凭
 -- 标记不再重复删除。脚本在 Redis 中原子执行，标记与删除不存在「只置标记
--- 未删除」的中间态。删除明细（含消息原文）存在短 TTL 的 ``<标记>:del``
--- 旁键里（排队重放窗口），重放据此补写 :tomb 墓碑——响应丢失后调用方拿
--- 不到删除内容，而删空分支已在脚本内清掉 seen，不补写墓碑会让跨实例排队
--- 重放把已删除问答写回窗口。标记本身只存计数（存活 2 小时，与重放窗口
--- 对齐）：既保持「重放不再删一次」的语义，又不会让已删除的用户内容滞留
--- 整个标记生命周期。
+-- 未删除」的中间态。删除明细（含消息原文）存在与标记同寿（2 小时重放
+-- 窗口）的 ``<标记>:del`` 旁键里，重放据此补写 :tomb 墓碑——响应丢失后
+-- 调用方拿不到删除内容，而删空分支已在脚本内清掉 seen，不补写墓碑会让
+-- 跨实例排队重放把已删除问答写回窗口。标记本身只存计数（存活 2 小时，
+-- 与重放窗口对齐）：既保持「重放不再删一次」的语义，又不会让已删除的
+-- 用户内容滞留整个标记生命周期。
 local marker_payload = '{"count":-1,"deleted":[]}'
 if marker then
   local prior = redis.call('GET', marker)
@@ -890,6 +892,11 @@ _PENDING_JOURNALS_MAX = 2048
 # 的新增是否属于已删除会话（纪元未参与重放检查），重放可能把已删除对话
 # 写回 Redis——长时间故障后宁可有界丢弃
 _PENDING_MAX_AGE_SEC = DEFAULT_TOMBSTONE_TTL_SEC
+# 截断删除明细旁键的 TTL：截断操作本身按标记存活期（_OP_MARKER_TTL_SEC，
+# 2 小时）保留重放，明细若只活 1 小时，故障后 1–2 小时的迟到重放只能拿回
+# 计数、拿不回被删明细，:tomb 墓碑静默不写，已删问答可能被后续重放复活。
+# 明细与标记同寿（取两者较大者），保证整个重放窗口都能补写墓碑
+_TRUNCATE_DETAIL_TTL_SEC = max(_OP_MARKER_TTL_SEC, _PENDING_MAX_AGE_SEC)
 # 墓碑队列的最小保留条数：1 小时故障重放窗口内需要淘汰墓碑的情况应极罕见
 # （每次删除 1-2 个指纹），太小会让有效墓碑被过早淘汰、已删问答被迟到
 # 重放 / 回填补回；上限仍随窗口扩大，保证最坏情况占用有界。
@@ -1329,6 +1336,11 @@ class RedisShortTermMemory:
         # 期间不会有 Redis 成功交互，只用 _shadow_touched 会让持续活跃但
         # 长时间降级的会话在 ttl 后被每次读取整段清空
         self._shadow_last_activity = self._shadow_touched
+        # 降级影子读取前的会话删除检查节流状态。用 None 而不是 0.0 表示
+        # 「从未检查」：monotonic 零点未定义（Linux 以开机为起点），拿 0.0
+        # 当哨兵会让开机 60 秒内的首次降级读取跳过墓碑检查
+        self._shadow_deleted_checked_at: float | None = None
+        self._shadow_deleted_cached = False
         self.user_id = user_id
         self.key = session_key(session_id, user_id)
         # Redis 故障时的进程内影子缓存：对话继续可用（跨实例共享暂时失效）。
@@ -1707,9 +1719,9 @@ class RedisShortTermMemory:
                 cutoff or "",
                 turn_id or "",
                 seen_key(self.key),
-                # 删除明细旁键的短 TTL：与排队操作的最大存活时间一致，
-                # 已删除内容不会随标记长期滞留
-                str(int(_PENDING_MAX_AGE_SEC)),
+                # 删除明细旁键的 TTL：与标记/重放保留窗口同寿，避免
+                # 1–2 小时窗口内的迟到重放丢墓碑
+                str(int(_TRUNCATE_DETAIL_TTL_SEC)),
             )
             result, replay_deleted = self._parse_truncate_result(raw_result)
             if replay_deleted:
@@ -1848,8 +1860,11 @@ class RedisShortTermMemory:
         if not (self.user_id and self.session_id):
             return False
         now = time.monotonic()
-        last_checked = getattr(self, "_shadow_deleted_checked_at", 0.0)
-        if now - last_checked < _REDIS_RETRY_COOLDOWN_SEC:
+        last_checked = getattr(self, "_shadow_deleted_checked_at", None)
+        if (
+            last_checked is not None
+            and now - last_checked < _REDIS_RETRY_COOLDOWN_SEC
+        ):
             return getattr(self, "_shadow_deleted_cached", False)
         self._shadow_deleted_checked_at = now
         try:
@@ -2248,9 +2263,10 @@ class RedisShortTermMemory:
                 # 删空整键时一并清 seen（tomb 墓碑由下方 _remember_deleted
                 # 写入被删消息的指纹，重放不会复活）
                 seen_key(self.key),
-                # 删除明细旁键的短 TTL（排队重放窗口）：响应丢失后重放
-                # 据此补写墓碑，用户内容不会滞留整个 30 天标记周期
-                str(int(_PENDING_MAX_AGE_SEC)),
+                # 删除明细旁键的 TTL（排队重放窗口）：响应丢失后重放
+                # 据此补写墓碑；与标记存活期同寿，1–2 小时窗口内的迟到
+                # 重放也能拿到明细，不会静默丢墓碑
+                str(int(_TRUNCATE_DETAIL_TTL_SEC)),
             ),
             fallback,
             on_failure,

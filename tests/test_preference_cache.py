@@ -499,8 +499,87 @@ def test_version_bump_uses_atomic_lua_when_available(monkeypatch):
     script, numkeys, keys_and_args = calls[0]
     assert numkeys == 1 and keys_and_args[0] == "aligo:prefver:u-eval"
     assert "INCR" in script and "EXPIRE" in script, "INCR 与 EXPIRE 必须同一脚本原子执行"
+    assert "SET" in script, "新键必须改写毫秒种子，避免过期重建后与旧缓存等值"
+    assert len(keys_and_args) >= 3, keys_and_args
+    seed = keys_and_args[2]
+    assert str(seed).isdigit() and len(str(seed)) >= 12, seed
     assert redis.incr_calls == [], "EVAL 成功时不得再走两命令回退"
     print("✓ 偏好版本推进优先 Lua 原子执行")
+
+
+def test_version_bump_seeds_recreated_key_in_fallback(monkeypatch):
+    """不支持 EVAL 的客户端在键重建时同样写入毫秒种子，后续 bump 正常加一。"""
+    from context import storage as storage_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    class _SetRedis(_FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.set_calls = []
+
+        def set(self, key, value):
+            self.set_calls.append((key, value))
+            self.data[key] = value
+            return True
+
+    redis = _SetRedis()
+    monkeypatch.setattr(
+        storage_module, "get_shared_redis_client", lambda *a, **k: redis
+    )
+    storage_module.reset_pref_version_failure()
+    store = PostgresLongTermMemory.__new__(PostgresLongTermMemory)
+    store.user_id = "u-seed"
+    store._bump_shared_preference_version()
+    assert redis.incr_calls == ["aligo:prefver:u-seed"]
+    assert len(redis.set_calls) == 1, redis.set_calls
+    seed = redis.set_calls[0][1]
+    assert str(seed).isdigit() and len(str(seed)) >= 12, seed
+    assert redis.expire_calls[-1][0] == "aligo:prefver:u-seed"
+    assert redis.expire_calls[-1][1] >= 3600
+
+    store._bump_shared_preference_version()
+    assert int(redis.data["aligo:prefver:u-seed"]) == int(seed) + 1
+    print("✓ 键重建写入毫秒种子，后续 INCR 继续单调")
+
+
+def test_recreated_version_key_not_equal_to_stale_cache(monkeypatch):
+    """版本键过期重建后不得与旧快照缓存等值：下一次读取必须回源。"""
+    from context import storage as storage_module
+
+    key = "aligo:prefver:pref_cache_user"
+
+    class _SeedEvalRedis(_FakeRedis):
+        """按 _SESSION_VERSION_BUMP_LUA 语义执行：INCR，新键改写种子。"""
+
+        def eval(self, script, numkeys, *keys_and_args):
+            target, ttl, seed = keys_and_args
+            value = int(self.data.get(target, 0)) + 1
+            self.data[target] = seed if value == 1 else value
+            self.expire_calls.append((target, int(ttl)))
+            return 1
+
+    _with_pg(monkeypatch)
+    redis = _SeedEvalRedis()
+    _with_redis(monkeypatch, redis)
+    manager, storage = _manager()
+    try:
+        store = _FakeStore(snapshot_based=False)
+        manager.long_term = store
+        # 键仍为 "1" 时回填 5 秒快照
+        redis.data[key] = "1"
+        manager.get_preferences()
+        assert store.reads == 1
+
+        # 模拟键过期 + 其它进程写入：普通 INCR 会重新得到 "1"
+        redis.data.pop(key)
+        storage_module.bump_shared_version_key(redis, key, 86400)
+        assert redis.data[key] != "1"
+
+        manager.get_preferences()
+        assert store.reads == 2, "重建后的版本必须与旧缓存不同，强制回源"
+        print("✓ 版本键过期重建后不与旧缓存等值（不漏跨进程失效）")
+    finally:
+        shutil.rmtree(storage, ignore_errors=True)
 
 
 def test_postgres_preference_writes_bump_shared_version(monkeypatch):
@@ -615,6 +694,8 @@ if __name__ == "__main__":
         test_version_invalidation_requires_fresh_snapshot,
         test_version_recovery_from_none_not_counted,
         test_version_bump_uses_atomic_lua_when_available,
+        test_version_bump_seeds_recreated_key_in_fallback,
+        test_recreated_version_key_not_equal_to_stale_cache,
         test_postgres_preference_writes_bump_shared_version,
     ):
         _mp = pytest.MonkeyPatch()

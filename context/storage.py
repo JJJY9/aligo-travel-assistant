@@ -102,6 +102,10 @@ _PG_PROBE_TIMEOUT_SEC = 2.0
 # _probe_postgres_backend 复验一次（单飞 + 失败冷却，不放大连接）。
 _PG_VERIFY_INTERVAL_SEC = 30.0
 _pg_last_verify: dict[str, float] = {}
+# 「从未复验」哨兵：monotonic 的零点未定义（Linux 上以开机为起点），
+# 用 0.0 当「很久以前」会让开机 30 秒内的首次健康 / 指标轮询把
+# 「尚未复验」误判成「刚复验过」，进而上报未降级/已回退的错误结论
+_PG_NEVER_VERIFIED = float("-inf")
 
 
 def _failed_recently(key: str) -> bool:
@@ -311,6 +315,34 @@ return 1
 """
 
 
+def bump_shared_version_key(client: Any, key: str, ttl_sec: int) -> None:
+    """原子推进共享版本键（INCR + 新键毫秒种子 + EXPIRE）。
+
+    版本值只做等值比较：普通 INCR 在键过期 / 逐出后从 "1" 重新计数，
+    可能与旧缓存里的 "1"/"2" 撞车，让「已失效」被误判为未变。新键改写
+    为当前毫秒种子（真实时间必然大于任何旧版本），后续 bump 继续在其上
+    INCR；种子在滚动升级期间与旧写者并存也安全。
+
+    不支持 EVAL 的客户端（测试假实现 / 受限代理）退回 INCR/EXPIRE；
+    可写 ``set`` 时同样在新键上写入种子。
+    """
+    seed = str(int(time.time() * 1000))
+    eval_fn = getattr(client, "eval", None)
+    if callable(eval_fn):
+        try:
+            eval_fn(_SESSION_VERSION_BUMP_LUA, 1, key, str(ttl_sec), seed)
+            return
+        except Exception:  # noqa: BLE001 - 退回两命令口径
+            logger.debug(
+                "版本键 Lua 推进失败，退回 INCR/EXPIRE", exc_info=True
+            )
+    value = client.incr(key)
+    setter = getattr(client, "set", None)
+    if value == 1 and callable(setter):
+        setter(key, seed)
+    client.expire(key, ttl_sec)
+
+
 def session_version_client() -> Any | None:
     """会话版本键专用客户端：操作失败后的冷却期内直接返回 None。"""
     if time.monotonic() < _session_version_failed_until:
@@ -402,12 +434,10 @@ def bump_session_cache_version(
                     _session_version_key(user_id, session_id),
                 )
             return False
-        client.eval(
-            _SESSION_VERSION_BUMP_LUA,
-            1,
+        bump_shared_version_key(
+            client,
             _session_version_key(user_id, session_id),
-            str(_SESSION_VERSION_TTL_SEC),
-            str(int(time.time() * 1000)),
+            _SESSION_VERSION_TTL_SEC,
         )
     except Exception as exc:  # noqa: BLE001 - 版本推进失败不阻断导入
         note_session_version_failure(exc)
@@ -613,20 +643,24 @@ def reset_failure_cache() -> None:
     reset_session_version_failure()
 
 
-def _probe_postgres_backend(dsn: str) -> bool:
+def _probe_postgres_backend(dsn: str) -> bool | None:
     """只读探测 PostgreSQL 连通性（不建表），供从未创建过长期记忆时上报。
 
     与 ``create_long_term_memory`` 用各自的失败冷却键：健康 / 指标轮询
     的探测失败不能把真正的记忆写入一起推入冷却（探测用的只读连接失败
     时，写入路径的首个请求仍应有机会自行建立连接）；探测成功写入
     ``_ACTUAL_BACKEND``。
+
+    返回三态：``True`` 探测成功；``False`` 真实尝试且失败；``None`` 处于
+    自身失败冷却期而跳过探测——调用方不能把 ``None`` 当成“刚失败”，
+    那会把已被成功写入证实可用的后端误报成回退。
     """
     key = f"postgres-probe:{dsn}"
     with _pg_probe_lock:
         if _failed_recently(key):
-            return False
+            return None
         if (
-            time.monotonic() - _pg_last_verify.get(dsn, 0.0)
+            time.monotonic() - _pg_last_verify.get(dsn, _PG_NEVER_VERIFIED)
             < _PG_VERIFY_INTERVAL_SEC
         ):
             # 并发健康 / 指标请求共享最近一次成功复验：节流窗口内不再建立
@@ -680,15 +714,18 @@ def describe_backends(wait_for_create: bool = True) -> dict[str, Any]:
         long_term == "postgres"
         and dsn
         and not _failed_recently(f"postgres:{dsn}")
-        and time.monotonic() - _pg_last_verify.get(dsn, 0.0)
+        and time.monotonic() - _pg_last_verify.get(dsn, _PG_NEVER_VERIFIED)
         >= _PG_VERIFY_INTERVAL_SEC
     ):
         # 已启用的 PG 也要定期复验：纯健康 / 指标轮询不会创建 store，
         # 数据库运行中停机后 _ACTUAL_BACKEND 会永远停在 postgres，与
         # doctor 的真连结论相反。复用只读探测（单飞 + 失败冷却）。
-        if _probe_postgres_backend(dsn):
+        # 探测冷却期（None）不能当作复验失败：那会把已被成功写入证实
+        # 可用的后端误报成 json 回退（写入路径用的是独立冷却键）。
+        probed = _probe_postgres_backend(dsn)
+        if probed is True:
             long_term = "postgres"
-        else:
+        elif probed is False:
             _ACTUAL_BACKEND["long_term"] = "json"
             long_term = "json"
     elif (

@@ -10044,6 +10044,85 @@ def test_describe_recovers_cached_json_after_probe_success(monkeypatch):
     print("✓ describe_backends 从 json 缓存恢复为 postgres")
 
 
+def test_describe_keeps_postgres_during_probe_cooldown(monkeypatch):
+    """探测自身冷却期跳过的探测（None）不能当成复验失败改报 JSON 回退。
+
+    写入路径用独立冷却键；一次瞬时探测失败后，写入仍成功使用 PG，健康 /
+    doctor 不能因为探测冷却期未建连就把已证实可用的后端报成降级。
+    """
+    import psycopg
+
+    _set("redis_url", "")
+    dsn = "postgresql://user:pass@127.0.0.1:1/cooldown-keep"
+    _set("postgres_dsn", dsn)
+    try:
+        storage._ACTUAL_BACKEND["long_term"] = "postgres"
+        storage._pg_last_verify[dsn] = (
+            time.monotonic() - storage._PG_VERIFY_INTERVAL_SEC - 1
+        )
+        storage._FAILED_UNTIL[f"postgres-probe:{dsn}"] = (
+            time.monotonic() + 30
+        )
+        connects: list[str] = []
+
+        def _must_not_probe(candidate, *args, **kwargs):
+            connects.append(candidate)
+            raise AssertionError("探测冷却期内不应再建连")
+
+        monkeypatch.setattr(psycopg, "connect", _must_not_probe)
+        info = storage.describe_backends(wait_for_create=False)
+        assert info["long_term"] == "postgres", info
+        assert info["long_term_degraded"] is False
+        assert storage._ACTUAL_BACKEND.get("long_term") == "postgres"
+        assert connects == [], "冷却期跳过探测不应实际连接"
+    finally:
+        _restore_local()
+        storage.reset_failure_cache()
+    print("✓ 探测冷却期跳过不把可用 PG 误报为回退")
+
+
+def test_describe_first_probe_at_low_monotonic(monkeypatch):
+    """开机 30 秒内的首次探测必须真实建连（0.0 不能当 monotonic 哨兵）。"""
+    import types
+
+    import psycopg
+
+    _set("redis_url", "")
+    dsn = "postgresql://user:pass@127.0.0.1:1/boot-low-clock"
+    _set("postgres_dsn", dsn)
+    clock = types.SimpleNamespace(monotonic=lambda: 5.0)
+    monkeypatch.setattr(storage, "time", clock)
+    connects: list[str] = []
+
+    class _Conn:
+        def close(self) -> None:
+            pass
+
+    def _connect(candidate, *args, **kwargs):
+        connects.append(candidate)
+        return _Conn()
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
+    try:
+        assert storage._probe_postgres_backend(dsn) is True
+        assert connects == [dsn], "首次探测必须建连"
+        assert storage._ACTUAL_BACKEND["long_term"] == "postgres"
+        # 同一假时钟内再次探测：成功后的 30 秒节流仍生效
+        assert storage._probe_postgres_backend(dsn) is True
+        assert connects == [dsn], "节流窗口内不应重复建连"
+
+        storage._ACTUAL_BACKEND.clear()
+        storage._pg_last_verify.clear()
+        info = storage.describe_backends(wait_for_create=False)
+        assert info["long_term"] == "postgres", info
+        assert info["long_term_degraded"] is False
+    finally:
+        monkeypatch.setattr(storage, "time", time)
+        _restore_local()
+        storage.reset_failure_cache()
+    print("✓ 低 monotonic 下首次探测照常建连")
+
+
 def test_json_save_surrogate_escape_falls_back_to_ascii():
     """合法 JSON 里的孤立代理项不能让该账号所有写入永久 503。"""
     with tempfile.TemporaryDirectory() as tmp:
