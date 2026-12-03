@@ -34,6 +34,7 @@ from utils.chat_import import (
 from utils.atomic_write import FUTURE_MTIME_TOLERANCE_SEC, fsync_parent_dir
 from utils.errors import MemoryPersistenceError
 from utils.entity_normalize import normalize_city_display
+from utils.file_lock import DEFAULT_TIMEOUT_SEC as _FILE_LOCK_TIMEOUT_SEC
 from utils.file_lock import file_lock
 from utils.json_safe import MAX_JSON_DEPTH
 from utils.log_redact import redacted_exc_text
@@ -2108,9 +2109,10 @@ class LongTermMemory:
                     os.fsync(handle.fileno())
                 # Windows 上另一个进程短暂打开数据文件时 os.replace 会报
                 # PermissionError / WinError 5：读者已改为读完立即关闭句柄，
-                # 但大文件读取仍可能占数百毫秒，重试预算与文件锁的等待上限
-                # 对齐（约 1.5 秒）再放弃
-                deadline = time.monotonic() + 1.5
+                # 但读者不持跨进程锁，数十 MB 的原始读取在慢盘 / 杀软扫描下
+                # 可超过 1.5 秒。预算与文件锁等待上限（6 秒）对齐后再放弃，
+                # 避免数据完全健康时写入被误报为持久化失败
+                deadline = time.monotonic() + _FILE_LOCK_TIMEOUT_SEC
                 while True:
                     try:
                         os.replace(temp_path, self.db_path)

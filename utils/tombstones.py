@@ -54,20 +54,26 @@ return 0
 """
 
 
-def _shared_client(force: bool = False) -> "Any | None":
+def _shared_client(force: bool = False, create: bool = True) -> "Any | None":
     """取共享 Redis 客户端；冷却期内或获取失败返回 None。
 
     ``force=True``（删除 / 故障重放前的检查等低频关键路径）跳过冷却与
     工厂冷却，真实尝试一次——冷却只该节省高频枚举的等待时间，不能把
-    「是否已删除」的保护静默关掉。
+    「是否已删除」的保护静默关掉。``create=False`` 供持有存储写锁的
+    路径：只读缓存、绝不 from_url+ping、也不等创建波次（锁内网络等待
+    会吃掉写入的锁预算）；缓存里没有客户端时按「共享通道不可用」回退。
     """
     global _failure_until
     if not force and time.monotonic() < _failure_until:
         return None
-    from context.storage import get_shared_redis_client
-
     try:
-        return get_shared_redis_client(force=force)
+        if create:
+            from context.storage import get_shared_redis_client
+
+            return get_shared_redis_client(force=force)
+        from context.storage import get_cached_redis_client
+
+        return get_cached_redis_client()
     except Exception as exc:  # noqa: BLE001 - 墓碑失败不影响删除本身
         _failure_until = time.monotonic() + _FAILURE_COOLDOWN_SEC
         logger.warning("读取共享 Redis 失败，跳过删除墓碑操作：%s", _safe_log_text(redact_secret(exc)))
@@ -154,7 +160,7 @@ def bump_session_epoch(
 
 
 def get_session_epoch_state(
-    user_id: str, session_id: str, force: bool = False
+    user_id: str, session_id: str, force: bool = False, create: bool = True
 ) -> tuple[bool, str | None]:
     """读取会话纪元，返回 ``(是否读到, 纪元值)``。
 
@@ -162,10 +168,11 @@ def get_session_epoch_state(
     未配置 / 失败冷却中 / 读取故障——调用方不能把两者都当成「没变化」或
     都当成「被删除」，否则一次瞬时故障会误否决未删除回合的落库（或让
     删除保护静默失效）。``force=True`` 供落库守卫等低频关键路径跳过失败
-    冷却真实尝试一次：冷却只该节省高频枚举的等待时间。
+    冷却真实尝试一次：冷却只该节省高频枚举的等待时间。``create=False``
+    供存储锁内的守卫只读缓存客户端（见 :func:`_shared_client`）。
     """
     global _failure_until
-    client = _shared_client(force=force)
+    client = _shared_client(force=force, create=create)
     if client is None:
         return False, None
     try:
@@ -243,17 +250,18 @@ def tombstone_checks_available(force: bool = False) -> bool:
 
 
 def is_session_deleted(
-    user_id: str, session_id: str, force: bool = False
+    user_id: str, session_id: str, force: bool = False, create: bool = True
 ) -> bool:
     """共享墓碑是否仍在有效期内；Redis 不可用 / 读取失败按「未删除」处理。
 
     CLI 的备份恢复用它避免把刚被删除的会话写回（墓碑 TTL 与 Web 一致，
     只覆盖删除后的短时间窗）。未配置 ``REDIS_URL`` 时进程之间没有共享通道，
     返回 False——调用方应在提示里说明。``force=True`` 供故障重放前的
-    安全检查等关键路径跳过失败冷却，真实读取一次。
+    安全检查等关键路径跳过失败冷却，真实读取一次。``create=False`` 供
+    存储锁内的守卫只读缓存客户端（见 :func:`_shared_client`）。
     """
     global _failure_until
-    client = _shared_client(force=force)
+    client = _shared_client(force=force, create=create)
     if client is None:
         return False
     try:

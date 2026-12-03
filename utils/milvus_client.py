@@ -92,6 +92,10 @@ _LOCK = threading.RLock()
 _CREATE_WAIT_SEC = 5.0
 _FAILURE_COOLDOWN_SEC = 5.0
 _CREATING: dict[str, threading.Event] = {}
+# reset 门闩：close / release_server 在全局锁之外执行（慢盘上可达数秒），
+# 期间新建连接被该路径的 Event 挡住，避免 release_server 杀掉刚建好并
+# 登记的新客户端；其它路径的取用不再被全局锁串行
+_RESETTING: dict[str, threading.Event] = {}
 _FAILED_UNTIL: dict[str, float] = {}
 _LAST_ERRORS: dict[str, tuple[type[BaseException], str]] = {}
 # reset 换代：创建期间发生 reset 时，本次创建结果必须丢弃（旧 server 可能
@@ -210,6 +214,17 @@ def get_milvus_client(db_path: str) -> Any:
     异常类型/文案快速失败，不再逐请求重试。
     """
     for _attempt in range(2):
+        with _LOCK:
+            resetting = _RESETTING.get(db_path)
+        if resetting is not None:
+            # 本路径正在重置：有界等待结束后重走循环（客户端缓存在锁内
+            # 读取，重置线程清掉门闩后新连接才允许创建）
+            resetting.wait(_CREATE_WAIT_SEC)
+            with _LOCK:
+                still_resetting = _RESETTING.get(db_path) is not None
+            if still_resetting:
+                raise MilvusClientBusyError("知识库正在重连，请稍后重试")
+            continue
         with _LOCK:
             client = _CLIENTS.get(db_path)
             if client is not None:
@@ -374,32 +389,52 @@ def _release_local_server(db_path: str) -> None:
 def reset_milvus_client(db_path: str) -> None:
     """关闭并移除某个数据库路径的共享客户端（重连时使用）。
 
-    关闭放在锁内：并发 reset / get 时，不会有线程在 pop 之后、close 之前
-    拿到新建客户端，也不会把正在被关闭的对象再发给调用方。已经持有旧
+    只有慢操作（``client.close`` + 停止本地 server）移出全局 ``_LOCK``：
+    持锁期间 ``_RESETTING`` 门闩挡住该路径的新建连接，peek / has_cached
+    与其它路径的取用不再被数秒级的 server 释放串行阻塞。已经持有旧
     客户端的在途请求无法阻止（Milvus Lite 不支持事务性替换）——调用方
     失败后由 ``_ensure_connection`` 重试。关闭后同时停止该路径的进程内
     server，确保下一次连接拿到新的 server / channel。
     """
+    client: Any = None
+    event = threading.Event()
     with _LOCK:
-        # 换代：创建期间发生的 reset 让在途创建结果作废；同时清掉失败冷却，
-        # 重连路径（``_ensure_connection``）复位后必须能立即重新尝试
-        _GENERATIONS[db_path] = _GENERATIONS.get(db_path, 0) + 1
-        _FAILED_UNTIL.pop(db_path, None)
-        _LAST_ERRORS.pop(db_path, None)
-        client = _CLIENTS.pop(db_path, None)
+        running = _RESETTING.get(db_path)
+        if running is not None:
+            # 另一个 reset 正在进行：等它收尾（有界）后直接返回，保持幂等
+            wait_for: threading.Event | None = running
+        else:
+            wait_for = None
+            _RESETTING[db_path] = event
+            # 换代：创建期间发生的 reset 让在途创建结果作废；同时清掉失败
+            # 冷却，重连路径（``_ensure_connection``）复位后必须能立即重试
+            _GENERATIONS[db_path] = _GENERATIONS.get(db_path, 0) + 1
+            _FAILED_UNTIL.pop(db_path, None)
+            _LAST_ERRORS.pop(db_path, None)
+            client = _CLIENTS.pop(db_path, None)
+            if client is not None:
+                # 先取水位再关闭：新客户端接管时迁移，已删除的高位 id 不重新发放
+                with _ID_LOCK:
+                    last_ids = _LAST_IDS.get(client)
+                    if last_ids:
+                        pending = _PENDING_LAST_IDS.setdefault(db_path, {})
+                        for key, value in last_ids.items():
+                            pending[key] = max(pending.get(key, 0), value)
+    if wait_for is not None:
+        wait_for.wait(_CREATE_WAIT_SEC)
+        return
+    try:
         if client is not None:
-            # 先取水位再关闭：新客户端接管时迁移，已删除的高位 id 不重新发放
-            with _ID_LOCK:
-                last_ids = _LAST_IDS.get(client)
-                if last_ids:
-                    pending = _PENDING_LAST_IDS.setdefault(db_path, {})
-                    for key, value in last_ids.items():
-                        pending[key] = max(pending.get(key, 0), value)
             try:
                 client.close()
             except Exception:  # noqa: BLE001 - 关闭失败不影响重连
                 pass
             _release_local_server(db_path)
+    finally:
+        with _LOCK:
+            if _RESETTING.get(db_path) is event:
+                _RESETTING.pop(db_path, None)
+        event.set()
 
 
 def has_cached_milvus_client(db_path: str) -> bool:

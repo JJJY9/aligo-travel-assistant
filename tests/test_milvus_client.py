@@ -492,6 +492,47 @@ def test_has_cached_client_reflects_cache(monkeypatch):
     print("✓ has_cached_milvus_client 跟随缓存状态")
 
 
+def test_reset_closes_client_outside_global_lock(monkeypatch):
+    """reset 的 close / 本地 server 释放不在全局锁内：慢盘 / server 卡住
+    时 peek 与其它路径不被串行阻塞（新建连接仍被按路径门闩挡住）。"""
+    import time
+
+    from utils import milvus_client as module
+
+    db_path = f"reset-outside-lock-{os.getpid()}-{threading.get_ident()}"
+    closed = {"value": False}
+
+    class _Closable:
+        def close(self):
+            closed["value"] = True
+
+    module._CLIENTS[db_path] = _Closable()
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def slow_release(path):
+        entered.set()
+        gate.wait(5)
+
+    monkeypatch.setattr(module, "_release_local_server", slow_release)
+    worker = threading.Thread(
+        target=module.reset_milvus_client, args=(db_path,), daemon=True
+    )
+    worker.start()
+    try:
+        assert entered.wait(2)
+        started = time.monotonic()
+        assert module.peek_milvus_client(db_path) is None
+        assert time.monotonic() - started < 0.5, "全局锁被 reset 的慢操作持有"
+    finally:
+        gate.set()
+        worker.join(2)
+        module._CLIENTS.pop(db_path, None)
+    assert closed["value"] is True
+    assert db_path not in module._RESETTING
+    print("✓ reset 的关闭操作在全局锁之外执行")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -521,6 +562,7 @@ if __name__ == "__main__":
         test_reset_and_shutdown_release_local_server,
         test_cooldown_rebuild_keeps_pymilvus_message,
         test_has_cached_client_reflects_cache,
+        test_reset_closes_client_outside_global_lock,
     ):
         mp = pytest.MonkeyPatch()
         try:

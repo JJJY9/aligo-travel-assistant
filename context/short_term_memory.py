@@ -28,6 +28,33 @@ logger = logging.getLogger(__name__)
 # 单实例），60 秒后自动重试；健康检查用它区分「配置了 Redis 但当前降级」
 _REDIS_RETRY_COOLDOWN_SEC = 60.0
 _redis_degraded_until = 0.0
+# 单次持锁重放的时间预算：故障期积压的操作逐条重放，每条最多一次 socket
+# 超时（1.5s）外加墓碑 EXISTS。没有预算时同键其它线程会在 journal.lock
+# 的无超时 acquire 上长期阻塞（这些线程都在共享线程池里）。
+_REPLAY_BUDGET_SEC = 5.0
+# 预算耗尽后的按会话键短退避：期间该键的请求直接走影子缓存并登记重放，
+# 不再排队等 journal 锁；1 秒后自动重试（Redis 本身没坏，不进 60s 冷却）
+_JOURNAL_BUSY_SEC = 1.0
+_journal_busy_until: dict[str, float] = {}
+
+
+class _ReplayBudgetExceeded(RuntimeError):
+    """持锁重放超出时间预算：保留队列剩余操作，等下次继续。"""
+
+
+def _mark_journal_busy(key: str) -> None:
+    now = time.monotonic()
+    _journal_busy_until[key] = now + _JOURNAL_BUSY_SEC
+    if len(_journal_busy_until) > 256:
+        for stale_key in [
+            item for item, until in _journal_busy_until.items() if until <= now
+        ]:
+            _journal_busy_until.pop(stale_key, None)
+
+
+def _journal_is_busy(key: str) -> bool:
+    until = _journal_busy_until.get(key)
+    return until is not None and time.monotonic() < until
 # 最近一次 Redis 操作是否成功：冷却窗口到期不等于恢复（期间可能一次都
 # 没成功过），健康接口必须看真实结果，否则 Redis 仍不可用时上报健康
 _redis_available = True
@@ -1106,6 +1133,10 @@ class ShortTermMemory:
         """
         self.max_turns = max_turns
         self.messages: list[dict[str, Any]] = []
+        # 同一实例会被多个线程并发使用：迟到 persist / 回滚线程（drain 超时后
+        # 仍在跑）与删除末轮、新一轮暂存可交错。追加+整体重绑裁剪、按索引删除
+        # 都是读-改-写，必须互斥，否则会丢掉刚追加的消息或误删活跃回合
+        self._lock = threading.RLock()
 
     def add_message(
         self,
@@ -1133,13 +1164,24 @@ class ShortTermMemory:
 
     def _append_message(self, message: dict[str, Any]) -> None:
         """追加一条已成形的消息（Redis 实现复用同一对象，保证两侧内容一致）。"""
-        self.messages.append(message)
+        with self._lock:
+            self.messages.append(message)
 
-        # 自动淘汰旧消息（保持 max_turns 轮对话）
-        # 每轮 = 2条消息（用户 + 助手）
-        max_messages = self.max_turns * 2
-        if len(self.messages) > max_messages:
-            self.messages = self.messages[-max_messages:]
+            # 自动淘汰旧消息（保持 max_turns 轮对话）
+            # 每轮 = 2条消息（用户 + 助手）
+            max_messages = self.max_turns * 2
+            if len(self.messages) > max_messages:
+                self.messages = self.messages[-max_messages:]
+
+    def replace_messages(self, messages: list[dict[str, Any]]) -> None:
+        """整体替换窗口（Redis 影子缓存重放 / 清空路径）；与追加同一把锁。"""
+        with self._lock:
+            self.messages = list(messages)
+
+    def snapshot_messages(self) -> list[dict[str, Any]]:
+        """返回窗口副本：调用方在锁外遍历不被并发写入影响。"""
+        with self._lock:
+            return self.messages.copy()
 
     def get_recent_context(self, n_turns: int | None = None) -> list[dict[str, Any]]:
         """
@@ -1151,11 +1193,12 @@ class ShortTermMemory:
         Returns:
             最近的消息列表
         """
-        if n_turns is None:
-            return self.messages.copy()
+        with self._lock:
+            if n_turns is None:
+                return self.messages.copy()
 
-        # n轮 = 2n条消息；首条对齐到用户提问（编排前本轮提问已在窗口内）
-        return _turn_aligned_tail(self.messages, n_turns)
+            # n轮 = 2n条消息；首条对齐到用户提问（编排前本轮提问已在窗口内）
+            return _turn_aligned_tail(self.messages, n_turns)
 
     def get_context_string(self, n_turns: int = 5) -> str:
         """
@@ -1180,7 +1223,8 @@ class ShortTermMemory:
 
     def clear(self):
         """清空短期记忆"""
-        self.messages = []
+        with self._lock:
+            self.messages = []
         logger.info("Short-term memory cleared")
 
     def truncate_last_turn(
@@ -1195,6 +1239,12 @@ class ShortTermMemory:
         提问时，只按内容匹配会误删对方的轮次；消息没有回合 id（长期记忆回填 /
         旧数据 / CLI）或 turn_id 为空串时退回内容校验，不因缺 id 拒删。
         """
+        with self._lock:
+            return self._truncate_last_turn_locked(expect, turn_id)
+
+    def _truncate_last_turn_locked(
+        self, expect: str | None, turn_id: str | None
+    ) -> int:
         if not self.messages:
             return 0
         count = 1
@@ -1251,6 +1301,10 @@ class ShortTermMemory:
         用户提问的内容 + 回合 id 定位具体一轮并精确删除（存在相邻助手时
         一并删除）。回合 id 为空时不做任何删除，调用方退回末尾匹配。
         """
+        with self._lock:
+            return self._remove_turn_locked(expect, turn_id)
+
+    def _remove_turn_locked(self, expect: str | None, turn_id: str | None) -> int:
         if not isinstance(turn_id, str) or not turn_id or not self.messages:
             return 0
         target = expect.strip() if expect is not None else None
@@ -1292,12 +1346,13 @@ class ShortTermMemory:
 
     def get_statistics(self) -> dict[str, Any]:
         """获取统计信息"""
-        return {
-            "total_messages": len(self.messages),
-            "max_turns": self.max_turns,
-            "oldest_message_time": self.messages[0].get("timestamp") if self.messages else None,
-            "newest_message_time": self.messages[-1].get("timestamp") if self.messages else None
-        }
+        with self._lock:
+            return {
+                "total_messages": len(self.messages),
+                "max_turns": self.max_turns,
+                "oldest_message_time": self.messages[0].get("timestamp") if self.messages else None,
+                "newest_message_time": self.messages[-1].get("timestamp") if self.messages else None
+            }
 
 
 class RedisShortTermMemory:
@@ -1456,7 +1511,8 @@ class RedisShortTermMemory:
             # 同一内容指纹（回填 / 重放重复提交）只镜像一次：实时消息时间戳
             # 唯一，不会被误判；重复回填不能在影子里堆出重复问答。
             if content_id not in {
-                message_content_id(item) for item in self._fallback.messages
+                message_content_id(item)
+                for item in self._fallback.snapshot_messages()
             }:
                 self._fallback._append_message(message)
         if via_redis:
@@ -1612,7 +1668,7 @@ class RedisShortTermMemory:
                     ops.clear()
                     journal.started_at = None
                     journal.stuck = ("", 0)
-                    self._fallback.messages = []
+                    self._fallback.replace_messages([])
                     return
                 logger.warning(
                     "会话已删除，丢弃 %s 条新增、保留 %s 条删除类操作重放：%s",
@@ -1622,8 +1678,13 @@ class RedisShortTermMemory:
                 )
                 ops[:] = kept
                 journal.stuck = ("", 0)
-                self._fallback.messages = []
+                self._fallback.replace_messages([])
+        deadline = time.monotonic() + _REPLAY_BUDGET_SEC
         while ops:
+            if time.monotonic() >= deadline:
+                # 剩余操作保持原顺序留在队列里：持锁线程必须让出 journal
+                # 锁，否则同键的其它线程会无界阻塞（见 _REPLAY_BUDGET_SEC）
+                raise _ReplayBudgetExceeded(self.key)
             signature = repr(ops[0])
             try:
                 self._replay_head(ops, window)
@@ -1781,6 +1842,14 @@ class RedisShortTermMemory:
                 with _pending_journal(self.key) as journal:
                     on_failure(journal)
             return fallback_result, False
+        if _journal_is_busy(self.key):
+            # 另一线程的持锁重放刚超出预算：本键短退避期间直接走影子缓存
+            # 并登记重放，避免继续排队等 journal 锁（queued 会被上限约束）
+            fallback_result = fallback()
+            if on_failure is not None:
+                with _pending_journal(self.key) as journal:
+                    on_failure(journal)
+            return fallback_result, False
         if self.client is None and self._client_factory is not None:
             # 工厂自身带失败冷却（不会每次 ping）：恢复后这里自动重新接入
             self.client = self._client_factory()
@@ -1810,6 +1879,17 @@ class RedisShortTermMemory:
                     raise
                 if not journal.ops:
                     _drop_idle_journal(self.key, journal)
+        except _ReplayBudgetExceeded:
+            # 内层已执行 fallback 并登记本次操作；这里只做按会话键的短退避，
+            # 不置进程级降级标志（Redis 本身可能完全健康，只是积压重放慢）
+            _mark_journal_busy(self.key)
+            logger.warning(
+                "短期记忆重放超出时间预算（%s），本会话短暂回退影子缓存",
+                self.key,
+            )
+            if not fallback_done:
+                fallback_result = fallback()
+            return fallback_result, False
         except Exception as exc:  # noqa: BLE001 - 短期缓存故障不能中断对话
             if _is_transient_redis_error(exc):
                 # 连接 / 服务级故障：本进程全部会话进入重试冷却并走影子缓存
@@ -1887,15 +1967,15 @@ class RedisShortTermMemory:
         """
         last_activity = max(self._shadow_touched, self._shadow_last_activity)
         if self.ttl_sec > 0 and time.monotonic() - last_activity > self.ttl_sec:
-            self._fallback.messages = []
+            self._fallback.replace_messages([])
             # 清空后重置计时：否则同一段空闲会让之后每次读取都再清一次，
             # 把清空后新写入影子的消息也一并抹掉
             self._shadow_touched = time.monotonic()
             self._shadow_last_activity = self._shadow_touched
-        if self._fallback.messages and self._shadow_session_deleted():
+        if self._fallback.snapshot_messages() and self._shadow_session_deleted():
             # 会话已被其它实例删除：Redis 冷却期 _replay_ops 的墓碑检查
             # 不会执行，影子里的删除前对话不能再进入模型上下文
-            self._fallback.messages = []
+            self._fallback.replace_messages([])
         messages = self._fallback.get_recent_context()
         return _turn_aligned_tail(messages, n_turns)
 
@@ -2042,7 +2122,7 @@ class RedisShortTermMemory:
             # 的写入、已过期的旧消息都以这里为准）
             raw = self.client.lrange(self.key, -window, -1)
             messages = self._parse_window(raw)
-            self._fallback.messages = messages[-window:]
+            self._fallback.replace_messages(messages[-window:])
             if n_turns is None:
                 return messages
             return _turn_aligned_tail(messages, n_turns)
@@ -2089,10 +2169,10 @@ class RedisShortTermMemory:
             # 截断 / 清空已在 Redis 生效：影子若保留旧轮次，Redis 降级时
             # 会把已删除对话重新送进模型。保守清空，等下一次成功读取重建
             # （影子本就是尽力而为的可用性缓存，宁可暂时少上下文）。
-            self._fallback.messages = []
+            self._fallback.replace_messages([])
             logger.debug("刷新短期记忆影子缓存失败：%s", self.key, exc_info=True)
             return
-        self._fallback.messages = self._parse_window(raw)[-window:]
+        self._fallback.replace_messages(self._parse_window(raw)[-window:])
 
     def get_context_string(self, n_turns: int = 5) -> str:
         messages = self.get_recent_context(n_turns)
@@ -2214,7 +2294,7 @@ class RedisShortTermMemory:
         cutoff = datetime.now().isoformat()
 
         def fallback() -> int:
-            tail = self._fallback.messages[-2:]
+            tail = self._fallback.snapshot_messages()[-2:]
             count = self._fallback.truncate_last_turn(expect, turn_id)
             if count:
                 # 记录从影子缓存删除的完整消息，恢复后按项精确删除

@@ -317,12 +317,12 @@ def test_advisory_lock_reentrant_reacquire_after_reconnect():
     def other_can_acquire() -> bool:
         with other.cursor() as cursor:
             cursor.execute(
-                "SELECT pg_try_advisory_lock(hashtext(%s)::bigint)", (lock_name,)
+                "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (lock_name,)
             )
             acquired = bool(cursor.fetchone()[0])
             if acquired:
                 cursor.execute(
-                    "SELECT pg_advisory_unlock(hashtext(%s)::bigint)", (lock_name,)
+                    "SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_name,)
                 )
             return acquired
 

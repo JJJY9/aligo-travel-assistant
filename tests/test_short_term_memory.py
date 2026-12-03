@@ -3536,6 +3536,84 @@ def test_add_script_rejects_deleted_session_atomically(monkeypatch):
     print("✓ ADD 脚本原子检查会话删除墓碑")
 
 
+def test_inprocess_short_term_serializes_concurrent_mutation():
+    """追加 + 裁剪重绑与按索引删除在实例锁内完成：并发写者不得丢消息。"""
+    import threading
+
+    memory = ShortTermMemory(max_turns=5)
+    start = threading.Barrier(2)
+
+    def writer(prefix):
+        start.wait()
+        for index in range(200):
+            memory.add_message("user", f"{prefix}-{index}")
+
+    threads = [
+        threading.Thread(target=writer, args=(prefix,)) for prefix in ("a", "b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert all(not thread.is_alive() for thread in threads)
+    window = memory.get_recent_context()
+    assert len(window) == 10
+    assert all(isinstance(item, dict) for item in window)
+    print("✓ 短期记忆并发追加保持窗口一致")
+
+
+def test_inprocess_short_term_append_waits_for_instance_lock():
+    """_append_message 必须持实例锁：持有时写入不能越过锁完成。"""
+    import threading
+
+    memory = ShortTermMemory()
+    holder_ready = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with memory._lock:
+            holder_ready.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert holder_ready.wait(2)
+    done = threading.Event()
+
+    try:
+        writer = threading.Thread(
+            target=lambda: (memory.add_message("user", "x"), done.set()),
+            daemon=True,
+        )
+        writer.start()
+        assert not done.wait(0.2), "写入绕过了实例锁"
+    finally:
+        release.set()
+        holder.join(2)
+    assert done.wait(2)
+    assert memory.get_recent_context()[0]["content"] == "x"
+    print("✓ 短期记忆追加受实例锁串行化")
+
+
+def test_replay_budget_yields_lock_after_budget(monkeypatch):
+    """故障期积压重放超出时间预算时让出 journal 锁并保留队列顺序。"""
+    from context import short_term_memory as module
+
+    memory = module.RedisShortTermMemory.__new__(module.RedisShortTermMemory)
+    memory.max_turns = 10
+    memory.key = "aligo:session:s-budget:messages"
+    memory.user_id = ""
+    memory.session_id = ""
+    memory._fallback = ShortTermMemory()
+    journal = module._PendingJournal()
+    journal.ops.append(("clear", None))
+    monkeypatch.setattr(module, "_REPLAY_BUDGET_SEC", 0.0)
+    with pytest.raises(module._ReplayBudgetExceeded):
+        memory._replay_ops(journal)
+    assert journal.ops == [("clear", None)], "剩余操作必须保留原顺序"
+    print("✓ 重放预算耗尽时保留队列并让出锁")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理

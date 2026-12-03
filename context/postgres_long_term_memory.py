@@ -97,6 +97,20 @@ def _pg_timestamp(value: str) -> str:
 
 logger = logging.getLogger(__name__)
 
+# 长导入事务（chat_messages 锁）可能超过单次 30s 等锁预算：整轮落库在
+# 55P03 后有界重试同一事务，而不是把已生成的回答直接丢弃。总预算与导入
+# 请求体上限同量级；lock_timeout 触发时事务已回滚，重跑不会半写。
+_IMPORT_LOCK_RETRY_BUDGET_SEC = 300.0
+
+
+def _is_lock_timeout_error(exc: BaseException) -> bool:
+    """是否为事务内 lock_timeout 触发的 55P03 LockNotAvailable。"""
+    cause = exc.__cause__
+    sqlstate = getattr(cause, "sqlstate", None)
+    if sqlstate is None:
+        sqlstate = getattr(getattr(cause, "diag", None), "sqlstate", None)
+    return sqlstate == "55P03" or "lock timeout" in str(exc).lower()
+
 # 偏好版本键 TTL：与墓碑会话纪元同口径（1 天）。MemoryManager 的快照缓存
 # 只有 5 秒，键过期只会让下一次读取多一次重读，不会把旧版本当新版本用。
 # 重建时由共享推进助手写入毫秒种子，避免新键从 "1" 起与旧缓存等值。
@@ -452,11 +466,13 @@ class PostgresLongTermMemory:
         # 语句级等待超时（lock_timeout 的 55P03 LockNotAvailable、
         # statement_timeout 的 57014 QueryCanceled）不是连接故障：按连接
         # 错误重连重试只会让等待时间翻倍并无谓 churn 连接。单独识别后
-        # 直接按持久化失败上抛。
+        # 直接按持久化失败上抛。死锁（40P01 DeadlockDetected 是
+        # OperationalError 子类）同理：服务器已回滚事务、连接仍健康，
+        # 断连重连只会让情况更糟
         errors_module = getattr(psycopg, "errors", None)
         self._non_retry_db_errors = tuple(
             cls
-            for name in ("LockNotAvailable", "QueryCanceled")
+            for name in ("LockNotAvailable", "QueryCanceled", "DeadlockDetected")
             if errors_module is not None
             and (cls := getattr(errors_module, name, None)) is not None
         )
@@ -557,8 +573,19 @@ class PostgresLongTermMemory:
             return
         if key in _SCHEMA_READY or key in _TRIP_UID_COLUMN_READY:
             return
-        with _TRIP_UID_COLUMN_LOCK:
+        conn_lock = getattr(self, "_conn_lock", None)
+        if conn_lock is None:
+            # 测试替身 / 部分构造实例：与 _run_with_retry 同一惰性补齐
+            conn_lock = threading.RLock()
+            self._conn_lock = conn_lock
+        # 锁序固定为「实例 _conn_lock → 模块 _TRIP_UID_COLUMN_LOCK」：独立
+        # 读取线程会经 _fetchall 反向取实例锁，反向顺序构成无超时 ABBA
+        with conn_lock, _TRIP_UID_COLUMN_LOCK:
             if key in _SCHEMA_READY or key in _TRIP_UID_COLUMN_READY:
+                return
+            if self._connection_in_explicit_transaction():
+                # 显式事务（export_snapshot 的 REPEATABLE READ）内不发 DDL、
+                # 也不置 READY：失败可能回滚，且与旧偏好迁移同一守卫
                 return
             # 先只读探测列是否齐全：ADD COLUMN IF NOT EXISTS 即使列已存在
             # 仍取 aligo_trips 的 ACCESS EXCLUSIVE，升级窗口内被长事务
@@ -641,7 +668,7 @@ class PostgresLongTermMemory:
             try:
                 try:
                     cursor.execute(
-                        "SELECT pg_advisory_lock(hashtext(%s)::bigint)",
+                        "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
                         (_SCHEMA_ADVISORY_LOCK,),
                     )
                     locked = True
@@ -755,7 +782,7 @@ class PostgresLongTermMemory:
                     finally:
                         with contextlib.suppress(Exception):
                             cursor.execute(
-                                "SELECT pg_advisory_unlock(hashtext(%s)::bigint)",
+                                "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
                                 (_SCHEMA_ADVISORY_LOCK,),
                             )
             finally:
@@ -821,9 +848,19 @@ class PostgresLongTermMemory:
                 cursor.execute("SET lock_timeout = '30s'")
                 for _ in range(max(1, count)):
                     cursor.execute(
-                        "SELECT pg_advisory_lock(hashtext(%s)::bigint)", (lock_name,)
+                        "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_name,)
                     )
                 cursor.execute("SET lock_timeout = 3000")
+        # 导入互斥锁绑定在连接上：连接重建意味着空档里另一个导入可能已经
+        # 完成，本导入开始时的体积基线（late_snapshot）已过期。导入本身
+        # 幂等，直接中止让调用方重试，重试会带新基线重新做锁内合并体积
+        # 复核，而不是按旧基线继续写入、让账号导出体积永久越限。
+        # 先重取锁再抛错：若 export_snapshot 内部吞掉本异常并重试，读到的
+        # 已是新快照，不会基于过期基线。
+        if any(name.startswith("aligo-import!") for name in self._held_locks):
+            raise MemoryPersistenceError(
+                "PostgreSQL 连接在导入持锁期间被重建，本次导入已中止，请重试"
+            )
         logger.info("PostgreSQL 连接已重建（user=%s）", self.user_id)
 
     def _run_with_retry(self, operation, replay_safe: bool = True):
@@ -1001,7 +1038,7 @@ class PostgresLongTermMemory:
                 with self._conn.cursor() as cursor:
                     cursor.execute("SET lock_timeout = '30s'")
                     cursor.execute(
-                        "SELECT pg_advisory_lock(hashtext(%s)::bigint)",
+                        "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
                         (lock_name,),
                     )
 
@@ -1039,7 +1076,7 @@ class PostgresLongTermMemory:
                     # 会把外层刚重获的唯一一次持有又释放掉（锁记账与实际
                     # 持有脱节、外层临界区失去跨进程互斥）
                     self._execute(
-                        "SELECT pg_advisory_unlock(hashtext(%s)::bigint)",
+                        "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
                         (lock_name,),
                         replay_safe=False,
                     )
@@ -1618,7 +1655,7 @@ class PostgresLongTermMemory:
                 # 失败。SET LOCAL 只作用于本事务，给这把锁 30s 预算
                 cursor.execute("SET LOCAL lock_timeout = '30s'")
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 cursor.execute(
@@ -1683,6 +1720,17 @@ class PostgresLongTermMemory:
         Returns:
             是否真的写入
         """
+        if should_commit is not None:
+            # 守卫（Web 的 persist_guard → 共享墓碑 / 纪元）在事务内、持有
+            # 用户级 advisory 锁之后执行。先把共享客户端在锁外解析好：
+            # from_url+ping 与最长 5 秒的创建单飞等待不能计入用户级锁的
+            # 持有时长（排队事务 30 秒后 55P03，整轮回答不落库）
+            try:
+                from context.storage import get_shared_redis_client
+
+                get_shared_redis_client()
+            except Exception:  # noqa: BLE001 - 预解析失败由守卫按不可读写处理
+                pass
 
         def run() -> bool:
             with self._conn.transaction(), self._conn.cursor() as cursor:
@@ -1694,7 +1742,7 @@ class PostgresLongTermMemory:
                 # 键：「墓碑判定 + 插入」与并发删除串行化，避免守卫通过后删除
                 # 先提交、写入再把已删除会话的两条消息写回
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:session_meta:{self.user_id}",),
                 )
                 if should_commit is not None and not should_commit():
@@ -1709,7 +1757,7 @@ class PostgresLongTermMemory:
                 # 已在事务开头放宽到 30s，覆盖 session_meta 与
                 # chat_messages 两把锁
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 from utils.user_import import _MAX_MESSAGES
@@ -1766,7 +1814,31 @@ class PostgresLongTermMemory:
                 )
             return True
 
-        return bool(self._run_with_retry(run, replay_safe=False))
+        return bool(self._run_with_import_wait_retry(run))
+
+    def _run_with_import_wait_retry(self, operation) -> Any:
+        """等导入长事务释放用户级锁：55P03 时按总预算有界重试。
+
+        持锁方是单事务里的整批导入（最长分钟级），等待方原先只有单次
+        30s 预算，超时即把已生成的整轮回答丢弃。lock_timeout 触发时事务
+        已回滚、未提交，重跑不存在「提交确认丢失」的歧义，因此对
+        replay_safe=False 的写入同样安全；其它错误立即上抛。
+        """
+        deadline = time.monotonic() + _IMPORT_LOCK_RETRY_BUDGET_SEC
+        while True:
+            try:
+                return self._run_with_retry(operation, replay_safe=False)
+            except MemoryPersistenceError as exc:
+                if (
+                    not _is_lock_timeout_error(exc)
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                logger.warning(
+                    "整轮落库等待导入事务释放锁超时，1 秒后重试（剩余预算 %.0fs）",
+                    max(0.0, deadline - time.monotonic()),
+                )
+                time.sleep(1.0)
 
     def add_chat_messages(
         self,
@@ -1824,7 +1896,7 @@ class PostgresLongTermMemory:
                 # 尚未提交的行：先拿用户级事务锁串行化「查重 + 计数 + 插入」，
                 # 否则并发恢复同一备份会把消息插成两倍、也绕开总量上限
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 if dedupe:
@@ -1950,7 +2022,7 @@ class PostgresLongTermMemory:
             with self._conn.transaction(), self._conn.cursor() as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '30s'")
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 for (session_id, role, content), count in groups.items():
@@ -2093,7 +2165,7 @@ class PostgresLongTermMemory:
                 # 即报持久化失败
                 cursor.execute("SET LOCAL lock_timeout = '30s'")
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:session_meta:{self.user_id}",),
                 )
                 # 与批量导入（add_chat_messages 只取 chat_messages 锁）互斥：
@@ -2102,7 +2174,7 @@ class PostgresLongTermMemory:
                 # 顺序都得不出该状态）。锁顺序与 add_chat_turn 一致：
                 # session_meta → chat_messages
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 cursor.execute(
@@ -2190,13 +2262,13 @@ class PostgresLongTermMemory:
             with self._conn.transaction(), self._conn.cursor() as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '30s'")
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:session_meta:{self.user_id}",),
                 )
                 # 与批量导入互斥（见 delete_chat_session）：导入的 dedupe
                 # 快照不能与本删除交错；锁顺序 session_meta → chat_messages
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 # 最后一轮必须在取得写入锁之后读取：锁外的预检与真正删除
@@ -3718,11 +3790,11 @@ class PostgresLongTermMemory:
             with self._conn.transaction(), self._conn.cursor() as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '30s'")
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:session_meta:{self.user_id}",),
                 )
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 # 行程写者持有 aligo-trip-<user> 会话级锁（与事务级锁共享
@@ -3731,7 +3803,7 @@ class PostgresLongTermMemory:
                 # 不一致。锁序 session_meta → chat_messages → trip 不会
                 # ABBA：持 trip 锁的方法不再获取前两把锁。
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo-trip-{self.user_id}",),
                 )
                 for table in tables:

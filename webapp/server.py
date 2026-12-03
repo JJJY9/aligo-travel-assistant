@@ -79,6 +79,7 @@ from context.storage import (
     create_long_term_memory,
     create_short_term_memory,
     describe_backends,
+    get_cached_redis_client,
     get_shared_redis_client,
     read_session_cache_version,
 )
@@ -2364,20 +2365,25 @@ class _LeasedStreamingResponse(StreamingResponse):
                         scope_state["aligo_stream_failed"] = True
                     else:
                         scope_state["aligo_stream_aborted"] = True
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._lease.stop_turn()
-            # 让落库完成回调（turn_state["persisted"]）先于 after_stop 执行：
-            # drain 的唤醒回调与它同批调度，顺序不保证时断连标记会被跳过
-            await asyncio.sleep(0)
-            # drain 完成后才决定断连未完成标记（作用域内的 stop_turn 在
-            # 取消时可能没跑到 drain）
             try:
-                self._lease.after_stop()
-            except Exception as exc:  # noqa: BLE001 - 标记失败不影响释放
-                logger.warning(
-                    "流式回合收尾回调失败: %s", _redacted_exc_log_text(exc)
-                )
-            self._lease.release()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._lease.stop_turn()
+                # 让落库完成回调（turn_state["persisted"]）先于 after_stop 执行：
+                # drain 的唤醒回调与它同批调度，顺序不保证时断连标记会被跳过
+                await asyncio.sleep(0)
+                # drain 完成后才决定断连未完成标记（作用域内的 stop_turn 在
+                # 取消时可能没跑到 drain）
+                try:
+                    self._lease.after_stop()
+                except Exception as exc:  # noqa: BLE001 - 标记失败不影响释放
+                    logger.warning(
+                        "流式回合收尾回调失败: %s", _redacted_exc_log_text(exc)
+                    )
+            finally:
+                # 二次取消（客户端断连后 uvicorn 停机超时再 cancel 在途任务）
+                # 可能命中上面的裸 await：释放必须无条件执行，否则用户锁与
+                # 会话占用（_active_turns）会一直泄漏到租约上限
+                self._lease.release()
 
 
 _UNMARK_TOMBSTONE_LUA = """
@@ -2411,6 +2417,39 @@ def _touch_session(session: Any) -> None:
     touch = getattr(session, "touch", None)
     if callable(touch):
         touch()
+
+
+class _BorrowableOverflowLock(asyncio.Lock):
+    """兜底用户锁：记录「已借出、尚未 acquire」的预约窗口。
+
+    ``lock_for`` 返回到调用方 ``await acquire()`` 之间存在事件循环让出点
+    （Python 3.10/3.11 的 ``wait_for`` 会把 acquire 推迟一轮）；此间锁表
+    若因弱引用回收腾出空位，同一用户的另一请求会误以为兜底锁空闲而新建
+    私有锁，两个回合并行。预约让这段空窗里 ``lock_for`` 继续返回兜底锁；
+    ``release`` 在最后一个持有者离开后清除预约。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._borrowed_until = 0.0
+
+    def mark_borrowed(self, until: float) -> None:
+        self._borrowed_until = until
+
+    def borrowed(self, now: float) -> bool:
+        return now < self._borrowed_until
+
+    def release(self) -> None:
+        super().release()
+        # 没有等待者 = 不存在尚未 acquire 的后续借出者；有等待者时保留
+        # 预约，等最后一个等待者释放时一并清除
+        if not self._waiters:
+            self._borrowed_until = 0.0
+
+
+# 兜底锁借出预约的兜底 TTL：借出后从未 acquire（取消 / 断连）时防止
+# 预约永久生效；正常路径 release 会立即清除
+_OVERFLOW_BORROW_TTL_SEC = 60.0
 
 
 class AligoWebApp:
@@ -2520,6 +2559,11 @@ class AligoWebApp:
         self._import_seq = 0
         self._import_epochs: OrderedDict[str, int] = OrderedDict()
         self._importing_users_lock = threading.Lock()
+        # 已准入、正在导入执行器里排队或途中的用户：纯信息性登记，不承担
+        # 任何写保护职责。排队期 begin_user_import 尚未执行（它在线程真正
+        # 开始跑时才调用），错误文案不能把排队期误报成「同一用户已有对话
+        # 正在进行」——用本集合让 503/409 的归因与真实状态一致
+        self._pending_imports: set[str] = set()
         # 知识库批量导入同样可能一次编码上万条分片并长时间持有写锁：放专用
         # 单 worker 执行器，避免 40 个并发导入占满 Starlette 共享线程池后把
         # /api/status、/api/sessions 等同步端点全部排队拖死
@@ -2531,7 +2575,7 @@ class AligoWebApp:
         self.kb_import_queue_slots = threading.BoundedSemaphore(2)
         # 锁表占满且全部在用时的兜底锁：让无法入表的新用户串行处理，
         # 保证锁表内存有界（不能为了收录新用户而丢弃正在持有的锁）
-        self.overflow_lock = asyncio.Lock()
+        self.overflow_lock = _BorrowableOverflowLock()
         # 请求级幂等缓存（v2.0）：同一用户 + 会话 + 幂等键重复提交时直接
         # 返回上次成功响应，避免重复执行 Agent / 重复写偏好与行程。
         # 进程内 TTL + LRU；多实例部署可替换为 Redis 实现。
@@ -2963,6 +3007,7 @@ class AligoWebApp:
                         session_id,
                         replay_pending=False,
                         force_shared=True,
+                        in_write_lock=True,
                     ),
                 )
                 with self._sessions_lock:
@@ -3050,16 +3095,25 @@ class AligoWebApp:
     def _deleted_key(user_id: str, session_id: str) -> str:
         return f"{_DELETED_KEY_PREFIX}:{user_id}:{session_id}"
 
-    def _shared_tombstones(self, force: bool = False) -> Any | None:
+    def _shared_tombstones(
+        self, force: bool = False, allow_create: bool = True
+    ) -> Any | None:
         """共享墓碑可用时返回 Redis 客户端；故障冷却期内只用进程内墓碑。
 
         启动时 Redis 不可用（``_redis_client`` 为 None）也允许通过
         ``get_shared_redis_client``（自带 60 秒冷却）在恢复后重新接入。
         ``force=True``（删除会话这类低频关键路径）跳过两处失败冷却真实
         尝试一次：冷却期内静默跳过会让其它实例看不到这次删除。
+        ``allow_create=False``（存储写锁 / 事务内的落库守卫）只读已缓存
+        客户端：锁内不允许 from_url+ping，也不跟随最长 5 秒的创建波次，
+        否则健康数据写入会被拖成锁等待超时的 503；缓存为空时按「共享
+        通道不可用 → 回退进程内墓碑」处理，由锁外入口补写 / 建连。
         """
         if self._redis_client is None:
-            self._redis_client = get_shared_redis_client(force=force)
+            if allow_create:
+                self._redis_client = get_shared_redis_client(force=force)
+            else:
+                self._redis_client = get_cached_redis_client()
             if self._redis_client is None:
                 return None
         if (
@@ -3386,6 +3440,7 @@ class AligoWebApp:
         *,
         replay_pending: bool = True,
         force_shared: bool = False,
+        in_write_lock: bool = False,
     ) -> bool:
         if not session_id:
             return False
@@ -3411,7 +3466,8 @@ class AligoWebApp:
         # 客户端时才跳过重试窗口；客户端尚未创建时不做现场 from_url+ping
         # （写锁内 1.5 秒级 socket 超时），交给工厂冷却/后台补写
         client = self._shared_tombstones(
-            force=force_shared and self._redis_client is not None
+            force=force_shared and self._redis_client is not None,
+            allow_create=not in_write_lock,
         )
         if client is not None:
             try:
@@ -3593,22 +3649,31 @@ class AligoWebApp:
         让出点，此刻手工淘汰会让同一用户的两个请求各拿一把锁并行执行。
         表满（并发度超过上限）时新用户共享兜底锁，内存仍有界。
         """
+        now = time.monotonic()
         lock = self.locks.get(user_id)
         overflow_busy = self.overflow_lock.locked() or bool(
             getattr(self.overflow_lock, "_waiters", None)
         )
+        if isinstance(self.overflow_lock, _BorrowableOverflowLock):
+            overflow_busy = overflow_busy or self.overflow_lock.borrowed(now)
         if lock is None and overflow_busy:
-            # 兜底锁仍被占用（锁表曾满）：新请求继续共用兜底锁。否则锁表
-            # 腾出空位后，同一用户的上一个请求还持着兜底锁，这里会新建
-            # 私有锁与之并行，按用户串行失效
+            # 兜底锁仍被占用（锁表曾满，或已借出但调用方还没 acquire）：
+            # 新请求继续共用兜底锁。否则锁表腾出空位后，同一用户的上一个
+            # 请求还持着兜底锁，这里会新建私有锁与之并行，按用户串行失效
+            self._mark_overflow_borrowed(now)
             return self.overflow_lock
         if lock is None:
             if len(self.locks) >= self.max_locks:
                 # 所有锁都在使用中：共享兜底锁（并发高峰下新用户串行，但内存有界）
+                self._mark_overflow_borrowed(now)
                 return self.overflow_lock
             lock = asyncio.Lock()
             self.locks[user_id] = lock
         return lock
+
+    def _mark_overflow_borrowed(self, now: float) -> None:
+        if isinstance(self.overflow_lock, _BorrowableOverflowLock):
+            self.overflow_lock.mark_borrowed(now + _OVERFLOW_BORROW_TTL_SEC)
 
     def try_begin_import(self, client: str) -> bool:
         """登记一个占导入槽的请求；同一来源已有导入在途时返回 False。
@@ -3648,6 +3713,20 @@ class AligoWebApp:
     def is_user_import_active(self, user_id: str) -> bool:
         with self._importing_users_lock:
             return user_id in self._importing_users
+
+    def begin_pending_import(self, user_id: str) -> None:
+        """登记用户的导入已准入（排队 / 执行中）；只影响错误文案。"""
+        with self._importing_users_lock:
+            self._pending_imports.add(user_id)
+
+    def end_pending_import(self, user_id: str) -> None:
+        """导入执行器返回 / 取消后解除排队登记。"""
+        with self._importing_users_lock:
+            self._pending_imports.discard(user_id)
+
+    def is_import_pending(self, user_id: str) -> bool:
+        with self._importing_users_lock:
+            return user_id in self._pending_imports
 
     def export_start_epoch(self, user_id: str) -> int | None:
         """导出读取起点：返回当前纪元；正在恢复时返回 ``None``。
@@ -6866,11 +6945,12 @@ async def _acquire_chat_lock(
                 busy = "同一用户已有对话正在进行"
                 if user_id is not None:
                     try:
-                        if request.app.state.aligo.is_user_import_active(
+                        _aligo = request.app.state.aligo
+                        if _aligo.is_user_import_active(
                             user_id
-                        ):
-                            # 持锁者是备份恢复：如实说明，避免让用户以为
-                            # 自己的对话卡住了（恢复期间对话本就会被串行化）
+                        ) or _aligo.is_import_pending(user_id):
+                            # 持锁者是备份恢复（含还在导入执行器排队）：
+                            # 如实说明，避免让用户以为自己的对话卡住了
                             busy = "该账号正在恢复备份"
                     except Exception:  # noqa: BLE001 - 归因失败保持原文案
                         pass
@@ -8701,9 +8781,11 @@ def create_app(model: Any = None) -> FastAPI:
         写回，面板却已收到 deleted=true。
         """
         await asyncio.to_thread(_enforce_write_rate_limit, state, request)
-        if state.is_user_import_active(user_id):
-            # 恢复写入期间删除会被恢复结果覆盖，且等待整份恢复没有意义：
-            # 与 delete_session 的导入中语义一致直接拒绝
+        if state.is_user_import_active(user_id) or state.is_import_pending(
+            user_id
+        ):
+            # 恢复写入 / 排队期间删除会被恢复结果覆盖，且等待整份恢复
+            # 没有意义：与 delete_session 的导入中语义一致直接拒绝
             await asyncio.to_thread(_refund_write_rate_limit, state, request)
             raise HTTPException(
                 status_code=409, detail="该账号正在恢复备份，请稍后再试"
@@ -8765,6 +8847,7 @@ def create_app(model: Any = None) -> FastAPI:
                 detail=(
                     "该账号正在恢复备份，请稍后再试"
                     if state.is_user_import_active(user_id)
+                    or state.is_import_pending(user_id)
                     else "回答正在生成，请稍后再试"
                 ),
             ) from None
@@ -9306,6 +9389,7 @@ def create_app(model: Any = None) -> FastAPI:
                 detail=(
                     "该账号正在恢复备份，请稍后再试"
                     if state.is_user_import_active(user_id)
+                    or state.is_import_pending(user_id)
                     else "会话正在生成回复，请稍后再试"
                 ),
             ) from None
@@ -9497,6 +9581,7 @@ def create_app(model: Any = None) -> FastAPI:
                 detail=(
                     "该账号正在恢复备份，请稍后再试"
                     if state.is_user_import_active(user_id)
+                    or state.is_import_pending(user_id)
                     else "会话正在生成回复，请稍后再试"
                 ),
             ) from None
@@ -9634,16 +9719,21 @@ def create_app(model: Any = None) -> FastAPI:
                     # Redis 键按 user_id + session_id 隔离，未缓存的会话也可安全清理。
                     # turn_id 一并传入：另一实例正在生成同文本提问时，只按
                     # 内容匹配会删掉对方的轮次
-                    session = state.sessions.get(
-                        state._session_key(user_id, session_id)
-                    )
-                    memory = (
-                        session.runtime.memory.short_term
-                        if session is not None
-                        else create_short_term_memory(
+                    # sessions 是 OrderedDict，读写都要求持 _sessions_lock：
+                    # 只在锁内取引用，建连 / 清理都留在锁外
+                    with state._sessions_lock:
+                        session = state.sessions.get(
+                            state._session_key(user_id, session_id)
+                        )
+                        memory = (
+                            session.runtime.memory.short_term
+                            if session is not None
+                            else None
+                        )
+                    if memory is None:
+                        memory = create_short_term_memory(
                             session_id, user_id=user_id
                         )
-                    )
                     # 长期删除与这里之间另一实例 / 标签页可能已追加新消息，
                     # 末尾不再是被删轮次：先按回合 id 精确删除（无视位置）。
                     # 命中后不能再走末尾截断——那会多删并发追加的新一轮，
@@ -11474,6 +11564,7 @@ def create_app(model: Any = None) -> FastAPI:
                 detail=(
                     "该账号正在恢复备份，请稍后再试"
                     if state.is_user_import_active(user_id)
+                    or state.is_import_pending(user_id)
                     else "回答正在生成，请稍后再试"
                 ),
             ) from None
@@ -12319,9 +12410,25 @@ def create_app(model: Any = None) -> FastAPI:
                             _cached_usage_day.cache_clear()
                             bump_session_cache_version(user_id, force=True)
 
+                async def _submit_import() -> dict[str, Any]:
+                    # 排队期 begin_user_import 尚未执行（它在线程真正开始
+                    # 跑时才调用）：用 pending 登记覆盖「已准入、等执行器」
+                    # 的空窗，超时归因才能如实报「正在恢复备份」
+                    if dry_run:
+                        return await loop.run_in_executor(
+                            state.import_executor, _run_import
+                        )
+                    state.begin_pending_import(user_id)
+                    try:
+                        return await loop.run_in_executor(
+                            state.import_executor, _run_import
+                        )
+                    finally:
+                        state.end_pending_import(user_id)
+
                 emptied_after_skip = False
                 try:
-                    counts = await loop.run_in_executor(state.import_executor, _run_import)
+                    counts = await _submit_import()
                     dropped_knowledge = int(
                         parse_stats.get("knowledge_dropped") or 0
                     )

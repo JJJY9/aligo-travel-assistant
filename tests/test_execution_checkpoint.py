@@ -922,6 +922,41 @@ def test_prune_does_not_cache_transiently_unreadable_owner(monkeypatch):
     print("✓ 瞬时不可读的归属不被永久缓存，恢复后重新解析")
 
 
+def test_lock_wait_timeout_degrades_instead_of_blocking(monkeypatch):
+    """持锁线程卡死（如 fsync / 慢盘）时，后继检查点 I/O 必须在有界等待
+    后失败而不是无限排队；调用方已把失败按「检查点不可用」既有的宽泛
+    捕获处理（丢一步 / 重跑 / 等 TTL）。"""
+    import pytest as _pytest
+
+    store = CheckpointStore(root=tempfile.mkdtemp(prefix="chailv_ckpt_lock_"))
+    monkeypatch.setattr(
+        "utils.execution_checkpoint.LOCK_WAIT_TIMEOUT_SEC", 0.1
+    )
+    holder_ready = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with store._lock:
+            holder_ready.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert holder_ready.wait(2)
+        started = time.monotonic()
+        with _pytest.raises(TimeoutError):
+            store.load("blocked-key")
+        assert time.monotonic() - started < 3, "有界等待应远小于默认超时"
+    finally:
+        release.set()
+        holder.join(2)
+    store.save("after", {"steps": {"s": 1}})
+    loaded = store.load("after")
+    assert loaded is not None and loaded["steps"] == {"s": 1}
+    print("✓ 检查点锁有界等待后按不可用降级")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -952,6 +987,11 @@ if __name__ == "__main__":
     test_explicit_root_does_not_clean_legacy_checkpoints()
     test_turn_checkpoint_key_and_clear_turn_checkpoint()
     test_unlink_if_unchanged_respects_replaced_file()
+    _mp = __import__("pytest").MonkeyPatch()
+    try:
+        test_lock_wait_timeout_degrades_instead_of_blocking(_mp)
+    finally:
+        _mp.undo()
     import pytest as _pytest
 
     mp = _pytest.MonkeyPatch()
