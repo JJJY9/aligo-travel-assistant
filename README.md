@@ -355,7 +355,7 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 | DELETE | `/api/sessions/{id}` | 删除会话与元数据（行程保留、链接清空） |
 | DELETE | `/api/sessions/{id}/last-turn` | 删除最后一轮（`expect` / `turn_id` 精确匹配；长回合占用 409）；同路径 POST 走 JSON body |
 | GET | `/api/export` | 导出长期记忆（JSON / MD；`with_knowledge=1` 带知识库，知识轴超限时省略知识段并带 `X-Knowledge-Omitted`；恢复时会被跳过的行经 `X-Trips-Skipped` / `X-Preferences-Skipped` / `X-Knowledge-Skipped` 计数头预先提示，CLI `user-export` 走 stderr） |
-| POST | `/api/import?user_id=` | 从备份恢复（仅 JSON，body `{backup: <导出 JSON>}`；幂等；50MB 上限；`dry_run=1` 预览；墓碑期会话跳过；实际未恢复返回 200 + `ok:false`） |
+| POST | `/api/import?user_id=` | 从备份恢复（仅 JSON，body `{backup: <导出 JSON>}`；幂等；50MB 上限；`dry_run=1` 预览；墓碑期会话跳过；实际未恢复返回 200 + `ok:false`；共享墓碑通道不可用时响应带 `tombstone_check_unavailable` 与 `warnings` 提示） |
 | POST | `/api/trips` | 手动添加行程（同路线 + 同日期自动去重，返回 `trip_id` / `created` / `conflicts`） |
 | GET | `/api/trips` | 历史行程列表（分页 / `order` / `q` / `status` / `today`，附日期重叠信息） |
 | PUT | `/api/trips/{id}` | 更新行程（完全重复返回 409，响应体只有 `detail`；成功响应附日期重叠的 `conflicts`） |

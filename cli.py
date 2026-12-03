@@ -4833,30 +4833,93 @@ def run_user_import_standalone(
     except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
         return _fail(f"打开长期记忆失败：{exc}")
     try:
-        def _rollback_late_deleted(sessions: set[str] | None = None) -> set[str]:
-            """回滚写入期间被其它实例删除的会话，返回实际回滚的会话集合。"""
+        def _rollback_late_deleted(
+            sessions: set[str] | None = None,
+        ) -> tuple[set[str], set[str]]:
+            """回滚写入期间被其它实例删除的会话，返回（已回滚, 已清元数据）。
+
+            只删除本次导入实际写入的消息（``applied["added_messages"]``）：
+            墓碑可能来自「删除失败、撤销墓碑又失败」的窗口，按整会话删除
+            会连导入前既有历史一起抹掉。回滚后会话仍有历史时保留其余数据
+            并如实报告；仅当会话已无消息时才清理导入带来的标题 / 置顶 /
+            归档与行程链接。
+            """
             target = (
                 is_sessions_deleted(user_id, active_sessions)
                 if sessions is None
                 else sessions
             )
+            added_messages = list(applied.get("added_messages") or [])
             rolled_back: set[str] = set()
+            cleared_metadata: set[str] = set()
             for session_id in sorted(target):
+                sid = str(session_id)
+                mine = [
+                    message
+                    for message in added_messages
+                    if str(message.get("session_id") or "") == sid
+                ]
                 try:
-                    store.delete_chat_session(str(session_id))
+                    deleter = getattr(
+                        store, "delete_imported_messages", None
+                    )
+                    if mine:
+                        if not callable(deleter):
+                            raise RuntimeError(
+                                "存储后端不支持按导入批次回滚"
+                            )
+                        removed = int(deleter(mine) or 0)
+                    else:
+                        removed = 0
+                    remaining = store.get_chat_history(session_id=sid)
                 except Exception as exc:  # noqa: BLE001 - 尽力回滚
                     # 回滚失败：被删会话的消息仍在库中（已复活），不能
                     # 与成功回滚 / 常规跳过混在一起，也不能报成功
                     rollback_failures.append(
-                        f"会话 {session_id} 在恢复写入期间被删除，"
+                        f"会话 {sid} 在恢复写入期间被删除，"
                         f"回滚失败：{exc}"
                     )
                     continue
-                rolled_back.add(str(session_id))
-                errors.append(
-                    f"会话 {session_id} 在恢复写入期间被删除，已回滚其消息"
-                )
-            return rolled_back
+                if not remaining:
+                    # 会话已无消息（删除确实生效 / 只由本次导入写入）：
+                    # 清掉导入带来的元数据与行程链接，避免面板残留幽灵
+                    try:
+                        clear_meta = getattr(
+                            store, "clear_session_metadata", None
+                        )
+                        if callable(clear_meta):
+                            clear_meta(sid)
+                        clear_links = getattr(
+                            store, "clear_session_trip_links", None
+                        )
+                        if callable(clear_links):
+                            clear_links(sid)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(
+                            f"会话 {sid} 的元数据清理失败：{exc}"
+                        )
+                    else:
+                        cleared_metadata.add(sid)
+                    rolled_back.add(sid)
+                    errors.append(
+                        f"会话 {sid} 在恢复写入期间被删除，"
+                        f"已回滚 {removed} 条消息"
+                    )
+                elif removed:
+                    rolled_back.add(sid)
+                    errors.append(
+                        f"会话 {sid} 在恢复写入期间被删除，"
+                        f"已回滚本次导入的 {removed} 条消息，"
+                        "导入前的历史保持不变"
+                    )
+                else:
+                    # 墓碑存在但会话仍有历史：删除未生效或已被撤销，
+                    # 不能把导入前的数据当回滚对象
+                    errors.append(
+                        f"会话 {sid} 曾被标记删除但仍有历史"
+                        "（删除未生效或已撤销），未改动"
+                    )
+            return rolled_back, cleared_metadata
 
         try:
             # 合并体积复核只在预览时做：真正的写入由 import_user_data 在
@@ -4902,13 +4965,16 @@ def run_user_import_standalone(
                     applied_out=applied,
                 )
                 # 写库期间其它实例可能删除某个会话：最后再查一次共享墓碑
-                # 并整会话回滚，避免迟到的删除被恢复写回
+                # 并回滚本次导入写入的消息，避免迟到的删除被恢复写回
                 late_deleted = is_sessions_deleted(user_id, active_sessions)
                 if not tombstone_checks_available():
                     # 写库期间墓碑通道失效：迟到复查同样是 fail-open，
                     # 输出口径与预检查阶段保持一致
                     tombstone_check_unavailable = True
-                rolled_back_sessions = _rollback_late_deleted(late_deleted)
+                (
+                    rolled_back_sessions,
+                    cleared_metadata_sessions,
+                ) = _rollback_late_deleted(late_deleted)
                 if rolled_back_sessions:
                     # 按本次**实际生效**的集合扣减（与 Web /api/import 同
                     # 口径）：备份段会把从未恢复的会话也扣掉；消息数按实际
@@ -4930,7 +4996,9 @@ def run_user_import_standalone(
                         counts[key] = max(
                             0,
                             int(counts.get(key) or 0)
-                            - len(rolled_back_sessions & applied_keys),
+                            - len(
+                                cleared_metadata_sessions & applied_keys
+                            ),
                         )
                 # 净零导入（新增条数恰等于迟到回滚条数）会让 Web 侧
                 # 「条数 + 首尾」指纹回到原值：推进跨进程版本，让其它
@@ -5711,6 +5779,8 @@ def run_trips_dedupe_standalone(
         removed, failure = apply_trip_dedupe(
             store, plan["duplicate_entries"], plan.get("verify")
         )
+        if removed:
+            _invalidate_trip_summaries_cli(user_id)
         if as_json:
             if failure is not None:
                 # failure 是存储层原始异常文本（可能含锁文件 / 库文件绝对
@@ -7626,6 +7696,30 @@ def _trip_saved_read_unavailable(
     return 0
 
 
+def _invalidate_trip_summaries_cli(user_id: str) -> None:
+    """CLI 行程写成功后失效长期总结缓存并推进跨进程版本。
+
+    长期总结的输入包含行程历史；摘要 LLM 失败进入冷却期后只比对共享
+    会话版本，而行程写路径此前从不推进该版本——已删 / 已编辑的行程会
+    继续进入意图上下文。``include_recent=False`` 保住各会话滚动摘要的
+    跨窗口累积。失败只由 TTL 兜底，不影响已提交的行程写入。
+    """
+    try:
+        from context.memory_manager import MemoryManager
+
+        MemoryManager.invalidate_all_summary_caches(
+            user_id, include_recent=False
+        )
+    except Exception:  # noqa: BLE001 - 缓存清理失败由 TTL 兜底
+        pass
+    try:
+        from context.storage import bump_session_cache_version
+
+        bump_session_cache_version(user_id, force=True)
+    except Exception:  # noqa: BLE001 - 版本推进失败由 TTL 兜底
+        pass
+
+
 def run_trip_add_standalone(
     user_id: str,
     origin: str,
@@ -7711,6 +7805,7 @@ def run_trip_add_standalone(
             return _fail(str(exc))
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             return _fail(f"保存行程失败：{exc}")
+        _invalidate_trip_summaries_cli(user_id)
         try:
             trips = store.get_trip_history(limit=None)
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
@@ -7824,6 +7919,7 @@ def run_trip_delete_standalone(
             deleted = store.delete_trip(trip_id)
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
             return _fail(f"删除行程失败：{exc}")
+        _invalidate_trip_summaries_cli(user_id)
     finally:
         close = getattr(store, "close", None)
         if callable(close):
@@ -8045,6 +8141,7 @@ def run_trip_update_standalone(
             return _fail(f"更新行程失败：{exc}")
         if not updated:
             return _fail(f"行程 {trip_id} 不存在")
+        _invalidate_trip_summaries_cli(user_id)
         try:
             trips = store.get_trip_history(limit=None)
         except Exception as exc:  # noqa: BLE001 - CLI 场景直接展示原因
@@ -8275,6 +8372,8 @@ def run_trips_import_standalone(
         except PartialImportError as exc:
             # 已提交的部分必须如实报告：只说「导入失败」会让用户以为
             # 整份文件没导入，换文件 / 丢弃备份后数据停留在半份状态
+            if not dry_run and (exc.created or exc.updated):
+                _invalidate_trip_summaries_cli(user_id)
             return _fail(
                 f"导入行程失败：{exc}"
                 f"（已提交 {exc.created} 条新增、{exc.updated} 条更新；"
@@ -8287,6 +8386,9 @@ def run_trips_import_standalone(
         if callable(close):
             close()
 
+    if not dry_run and result["rows"]:
+        # 非预览真正写入了行程：长期总结的冷却期缓存同样要失效
+        _invalidate_trip_summaries_cli(user_id)
     is_ics = result["format"] == "ics"
     skipped = result["skipped"]
     skipped_total = int(result.get("skipped_total", len(skipped)))

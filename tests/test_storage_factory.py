@@ -9804,6 +9804,64 @@ def test_pg_legacy_preference_migration_state_is_bounded():
     print("✓ PG 懒迁移登记表有界且过期退避可清理")
 
 
+def test_pg_delete_preference_fail_closed_when_wrapper_may_resurrect():
+    """包裹行未确认展开且仍含待删类型：删除必须失败而不是谎报 deleted。"""
+    import time as _time
+
+    from context import postgres_long_term_memory as pg_module
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.dsn = "postgresql://delete-legacy"
+    store.user_id = "u-delete-legacy"
+    key = (store.dsn, store.user_id)
+    pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+    pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL[key] = _time.monotonic() + 60
+    migrated: list[bool] = []
+    store._migrate_legacy_preference_wrapper = lambda: migrated.append(True)
+    store._fetchone = lambda *args, **kwargs: (
+        [{"type": "seat", "value": "靠窗"}],
+    )
+    try:
+        with pytest.raises(MemoryPersistenceError):
+            store._ensure_legacy_preferences_deletable({"seat"})
+        assert migrated, "删除前必须再尝试一次迁移"
+        # 删除 preferences 容器本身放行：它正是复活源
+        store._ensure_legacy_preferences_deletable({"preferences"})
+    finally:
+        pg_module._LEGACY_PREF_WRAPPER_READY.discard(key)
+        pg_module._LEGACY_PREF_WRAPPER_SKIP_UNTIL.pop(key, None)
+    print("✓ 包裹行未展开时偏好删除 fail-closed")
+
+
+def test_pg_delete_preference_bumps_version_on_unknown_outcome():
+    """提交后断连（结果未知）：异常照常上抛，但共享偏好版本仍要推进。"""
+    import contextlib
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-del-unknown"
+    store._preference_lock = lambda pref_type: contextlib.nullcontext()
+    store._ensure_legacy_preferences_deletable = lambda types: None
+    bumped: list[bool] = []
+    store._bump_shared_preference_version = lambda: bumped.append(True)
+
+    def fail(run, replay_safe=False):
+        raise MemoryPersistenceError("connection lost after commit")
+
+    store._run_with_retry = fail
+    with pytest.raises(MemoryPersistenceError):
+        store.delete_preference("seat")
+    assert bumped == [True], bumped
+
+    store._run_with_retry = lambda run, replay_safe=False: 1
+    bumped.clear()
+    assert store.delete_preference("seat") is True
+    assert bumped == [True], "成功路径只推进一次版本"
+    print("✓ PG 偏好删除结果未知时仍推进共享版本")
+
+
 def test_pg_legacy_preference_migration_lock_order_is_deadlock_free():
     """包裹行迁移统一「实例锁 → 全局锁」：与已持实例锁的写路径不构成 ABBA。"""
     from context import postgres_long_term_memory as pg_module

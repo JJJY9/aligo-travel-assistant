@@ -2780,10 +2780,12 @@ def test_runner_rollback_failure_reports_failure(monkeypatch):
         lambda user_id, session_id: session_id == "s-late" and flags["late"],
     )
 
-    def failing_delete(session_id):
+    # 迟到回滚现在只删除本次导入写入的消息（不再整会话删除）：让精确
+    # 删除接口失败，模拟存储层故障
+    def failing_delete(messages):
         raise OSError("disk gone")
 
-    monkeypatch.setattr(store, "delete_chat_session", failing_delete)
+    monkeypatch.setattr(store, "delete_imported_messages", failing_delete)
     code, out = _run_import(monkeypatch, "u-cli-rbfail", path, store, as_json=True)
     result = json.loads(out)
     assert code == 1, out

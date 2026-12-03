@@ -1400,6 +1400,40 @@ class PostgresLongTermMemory:
             return expanded.get(pref_type)
         return None
 
+    def _ensure_legacy_preferences_deletable(self, pref_types: set[str]) -> None:
+        """旧版包裹行未展开完成时拒绝精确删除，避免已删偏好被再次展开。
+
+        懒迁移逐条 INSERT 后再删包裹行：中途失败会留下「精确行已存在、
+        包裹行仍在」的中间态。此时只删精确行，下一次成功迁移会把包裹行里
+        的类型重新插回——面板收到 deleted=true 后偏好却又出现。删除前先
+        尝试一次迁移（幂等；跳过冷却窗口内为空操作），仍无法确认展开完成
+        且待删类型仍在包裹行里时 fail-closed，让调用方拿到可重试的失败。
+        """
+        dsn = getattr(self, "dsn", "") or ""
+        if not dsn or "preferences" in pref_types:
+            # 删除 ``preferences`` 容器本身正是在消除复活源
+            return
+        key = (dsn, self.user_id)
+        if key in _LEGACY_PREF_WRAPPER_READY:
+            return
+        self._migrate_legacy_preference_wrapper()
+        if key in _LEGACY_PREF_WRAPPER_READY:
+            return
+        wrapper = self._fetchone(
+            "SELECT value FROM aligo_preferences"
+            " WHERE user_id = %s AND pref_type = 'preferences'",
+            (self.user_id,),
+        )
+        if wrapper is None or not isinstance(wrapper[0], list):
+            return
+        expanded = expand_legacy_preference_wrapper(
+            {"preferences": wrapper[0]}
+        )
+        if any(name in expanded for name in pref_types):
+            raise MemoryPersistenceError(
+                "旧版偏好包裹行尚未展开，删除可能被回滚，请稍后重试"
+            )
+
     def delete_preference(self, pref_type: str) -> bool:
         """删除指定类型的偏好，返回是否确实删除。"""
 
@@ -1412,9 +1446,16 @@ class PostgresLongTermMemory:
                 return cursor.rowcount or 0
 
         with self._preference_lock(pref_type):
+            self._ensure_legacy_preferences_deletable({pref_type})
             # 与 delete_chat_session 同口径：提交后的断连不能重放成
             # 「0 行删除 → 偏好仍存在」的假象
-            removed = self._run_with_retry(run, replay_safe=False)
+            try:
+                removed = self._run_with_retry(run, replay_safe=False)
+            except MemoryPersistenceError:
+                # 提交后断连等「结果未知」：删除可能已生效，推进共享版本
+                # 让其它实例尽快丢旧快照；异常语义保持不变
+                self._bump_shared_preference_version()
+                raise
         if removed:
             logger.info("Deleted preference from PostgreSQL: %s", pref_type)
             # 删除同样推进版本：其它实例的快照里还留着该类型
@@ -1444,9 +1485,14 @@ class PostgresLongTermMemory:
                 return [str(row[0]) for row in cursor.fetchall()]
 
         with self._preference_cap_lock():
+            self._ensure_legacy_preferences_deletable(set(keys))
             # 与 delete_preference 同口径：提交后的断连不能重放成
             # 「0 行删除 → 偏好仍存在」的假象
-            removed = self._run_with_retry(run, replay_safe=False)
+            try:
+                removed = self._run_with_retry(run, replay_safe=False)
+            except MemoryPersistenceError:
+                self._bump_shared_preference_version()
+                raise
         removed_set = set(removed)
         if removed_set:
             logger.info(
@@ -1688,6 +1734,7 @@ class PostgresLongTermMemory:
         *,
         added_by_session: dict[str, int] | None = None,
         matched_out: list[int] | None = None,
+        added_messages_out: list[dict[str, Any]] | None = None,
     ) -> int:
         """批量追加聊天消息（备份恢复）：单事务 executemany。
 
@@ -1698,8 +1745,10 @@ class PostgresLongTermMemory:
         会话中的历史位置。``added_by_session`` 传入 dict 时清空并回填本次
         **实际写入**的按会话计数（重连重放路径沿用首次尝试的计数）。
         ``matched_out`` 传入列表时写回命中已有库内容的条数（幂等重导
-        新增为 0 时导入端仍可重试上次失败的墓碑解禁）。返回实际写入的
-        条数。
+        新增为 0 时导入端仍可重试上次失败的墓碑解禁）。
+        ``added_messages_out`` 传入列表时回填本次实际写入的消息身份，
+        供迟到删除回滚精确删除（不再整会话删除、抹掉导入前既有历史）。
+        返回实际写入的条数。
         """
         if added_by_session is not None:
             added_by_session.clear()
@@ -1712,6 +1761,8 @@ class PostgresLongTermMemory:
             if matched_out is not None:
                 matched_out.clear()
                 matched_out.append(0)
+            if added_messages_out is not None:
+                added_messages_out.clear()
             return 0
 
         # 首次尝试实际保留的条数：「提交后 COMMIT ack 丢失」时 _run_with_retry
@@ -1763,6 +1814,11 @@ class PostgresLongTermMemory:
                         added_by_session.update(
                             attempts.get("previous_by_session") or {}
                         )
+                    if added_messages_out is not None:
+                        added_messages_out.clear()
+                        added_messages_out.extend(
+                            attempts.get("previous_messages") or []
+                        )
                     return attempts["previous_kept"]
                 attempts["previous_kept"] = len(kept)
                 from utils.user_import import _MAX_MESSAGES
@@ -1806,6 +1862,18 @@ class PostgresLongTermMemory:
                     key = str(sid)
                     by_session[key] = by_session.get(key, 0) + 1
                 attempts["previous_by_session"] = by_session
+                identities = [
+                    {
+                        "session_id": row[2],
+                        "role": row[0],
+                        "content": row[1],
+                    }
+                    for row in rows
+                ]
+                attempts["previous_messages"] = identities
+                if added_messages_out is not None:
+                    added_messages_out.clear()
+                    added_messages_out.extend(identities)
                 if added_by_session is not None:
                     added_by_session.clear()
                     added_by_session.update(by_session)
@@ -1814,6 +1882,88 @@ class PostgresLongTermMemory:
         # dedupe=True 的重放会在 SELECT 里看到已提交行并全部跳过，天然幂等；
         # 不带去重的批量插入重放会产生重复消息，禁止自动重放
         return int(self._run_with_retry(run, replay_safe=dedupe) or 0)
+
+    def delete_imported_messages(self, messages: list[dict[str, Any]]) -> int:
+        """精确删除本次导入实际写入的消息（迟到删除回滚用）。
+
+        按（会话, 角色, 内容）多重集逐组删除对应条数，绝不整会话删除：
+        导入前的既有历史与其它进程并发追加的消息不受影响（同键既有消息
+        在导入去重时已被跳过，不会出现在本列表里）。与导入同一把
+        ``chat_messages`` advisory 锁串行，锁外的新增不会与本删除交错。
+        """
+        groups: Counter[tuple[str | None, str, str]] = Counter()
+        for message in messages or []:
+            session_id = message.get("session_id")
+            groups[
+                (
+                    str(session_id) if session_id is not None else None,
+                    str(message.get("role") or ""),
+                    str(message.get("content") or ""),
+                )
+            ] += 1
+        if not groups:
+            return 0
+
+        def run() -> int:
+            removed = 0
+            with self._conn.transaction(), self._conn.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '30s'")
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"aligo:chat_messages:{self.user_id}",),
+                )
+                for (session_id, role, content), count in groups.items():
+                    cursor.execute(
+                        "DELETE FROM aligo_chat_messages WHERE id IN ("
+                        " SELECT id FROM aligo_chat_messages"
+                        " WHERE user_id = %s"
+                        " AND session_id IS NOT DISTINCT FROM %s"
+                        " AND role = %s AND content = %s"
+                        " ORDER BY id LIMIT %s)",
+                        (self.user_id, session_id, role, content, count),
+                    )
+                    removed += cursor.rowcount or 0
+            return removed
+
+        rollback = int(self._run_with_retry(run, replay_safe=False) or 0)
+        if rollback:
+            logger.info(
+                "Rolled back %d imported chat messages from PostgreSQL",
+                rollback,
+            )
+        return rollback
+
+    def clear_session_metadata(self, session_id: str) -> bool:
+        """只清理会话标题 / 置顶 / 归档，不触碰消息与行程链接。
+
+        与 JSON 后端同口径：迟到删除回滚在仅由导入写入、现已无消息的
+        会话上清理元数据幽灵，避免误删并发写入的消息。
+        """
+
+        def run() -> int:
+            with self._conn.transaction(), self._conn.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '30s'")
+                cursor.execute(
+                    "DELETE FROM aligo_session_titles"
+                    " WHERE user_id = %s AND session_id = %s",
+                    (self.user_id, session_id),
+                )
+                removed = cursor.rowcount or 0
+                cursor.execute(
+                    "DELETE FROM aligo_pinned_sessions"
+                    " WHERE user_id = %s AND session_id = %s",
+                    (self.user_id, session_id),
+                )
+                removed += cursor.rowcount or 0
+                cursor.execute(
+                    "DELETE FROM aligo_archived_sessions"
+                    " WHERE user_id = %s AND session_id = %s",
+                    (self.user_id, session_id),
+                )
+                removed += cursor.rowcount or 0
+                return removed
+
+        return bool(self._run_with_retry(run, replay_safe=True) or 0)
 
     def get_chat_history(
         self,

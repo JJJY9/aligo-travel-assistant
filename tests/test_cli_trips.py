@@ -494,6 +494,26 @@ def test_trip_add_json_output(monkeypatch):
     print("✓ trip-add --json 输出")
 
 
+def test_trip_add_invalidates_summary_caches(monkeypatch):
+    """行程写成功后必须失效长期总结缓存（冷却期不得回放旧行程）。"""
+    store = _AddStore([])
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "_invalidate_trip_summaries_cli",
+        lambda user_id: calls.append(user_id),
+    )
+    code, _ = _run_trip_add(
+        "u-trip-summary", "北京", "上海", "2026-12-01", None
+    )
+    assert code == 0
+    assert calls == ["u-trip-summary"], calls
+    print("✓ trip-add 失效长期总结缓存")
+
+
 def test_trip_add_dedupes_same_route_and_dates(monkeypatch):
     """同路线同日期视为同一趟行程：第二次保存更新既有记录而不是追加。"""
     import tempfile
@@ -1585,6 +1605,7 @@ if __name__ == "__main__":
         test_trips_query_args_and_dispatch,
         test_trip_add_saves_and_reports_conflicts,
         test_trip_add_json_output,
+        test_trip_add_invalidates_summary_caches,
         test_trip_add_rejects_when_total_limit_reached,
         test_trip_add_updates_same_identity_at_limit,
         test_trip_add_dedupes_same_route_and_dates,
