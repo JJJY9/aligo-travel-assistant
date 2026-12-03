@@ -40,6 +40,8 @@ def test_parse_eval_cases_args():
     )
     assert cli._parse_eval_cases_args(["--seed", "-1"]) is None
     assert cli._parse_eval_cases_args(["--out"]) is None
+    # 仅不可见字符的输出路径与空白同口径按用法错误拒绝
+    assert cli._parse_eval_cases_args(["--out", "​"]) is None
     assert cli._parse_eval_cases_args(["--unknown"]) is None
     print("✓ eval-cases 参数解析")
 

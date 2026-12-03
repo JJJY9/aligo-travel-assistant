@@ -23,6 +23,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.
 
 from utils.access_log import _safe_log_text
 from utils.daemon_executor import DaemonThreadPoolExecutor
+from utils.invisible_text import has_visible_content
 from utils.json_parser import extract_json_from_async_response
 from utils.llm_resilience import (
     is_permanent_llm_error,
@@ -365,9 +366,9 @@ class InformationQueryAgent(AgentBase):
         # rewritten_query 缺失 / 为空 / null 时回退原始提问（不能把整段
         # Orchestrator JSON 当作搜索词 / 天气城市来源）
         user_query = extract_user_query(content)
-        if not str(user_query or "").strip():
-            # 空消息 / 空提问：不能继续走天气判断与联网搜索（空搜索词会
-            # 触发第三方请求），返回可解释的失败结果
+        if not has_visible_content(user_query or ""):
+            # 空消息 / 仅不可见字符的提问：不能继续走天气判断与联网搜索
+            # （空搜索词会触发第三方请求），返回可解释的失败结果
             return Msg(
                 name=self.name,
                 content=json.dumps(

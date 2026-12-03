@@ -318,7 +318,9 @@ class _AutoDecodeInput:
             data = self._buffer.read(self._UTF16_CHUNK) or b""
         if not data:
             return False
-        self._utf16_text += self._utf16_decoder.decode(data)
+        # NUL 不是命令行文本：与 _decode_line 同一不变量，BOM / BOM-less
+        # UTF-16 路径也不能把 "exit\0" 留给命令匹配
+        self._utf16_text += self._utf16_decoder.decode(data).replace("\x00", "")
         return True
 
     def _next_utf16_line(self) -> str:
@@ -350,6 +352,17 @@ class _AutoDecodeInput:
         raw = self._buffer.readline()
         return pending + (self._decode_line(raw) if raw else "")
 
+    @staticmethod
+    def _split_universal_newline(text: str) -> tuple[str, str]:
+        """按 TextIOWrapper(newline=None) 口径切出首行：CRLF / 孤立 CR 都算行尾。
+
+        返回 ``(首行, 余量)``；余量由调用方放回 ``_pending``。只归一 CR /
+        CRLF，U+2028 / U+2029 仍是内容字符（与 builtins.input 一致）。
+        """
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        first, sep, rest = normalized.partition("\n")
+        return first + sep, rest
+
     def readline(self, size: int | None = -1) -> str:
         if size == 0:
             # TextIO 契约：size=0 不消费输入，也不能触发首次探测阻塞
@@ -371,6 +384,10 @@ class _AutoDecodeInput:
             self._first_line_checked = True
             self._check_encoding_ambiguity(raw, first_line)
             line = self._decode_line(raw)
+        line, rest = self._split_universal_newline(line)
+        if rest:
+            # 与 TextIO 一致：CR-only / CRLF 行尾都立即断行，余量留给后续读取
+            self._pending = rest + self._pending
         if size is None or size < 0:
             return line
         if size < len(line):

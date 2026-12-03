@@ -35,6 +35,7 @@ from agentscope.message import Msg
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../..")))
 
 from utils.json_parser import extract_json_from_async_response
+from utils.invisible_text import has_visible_content
 from utils.llm_resilience import (
     is_permanent_llm_error,
     is_retriable_error,
@@ -716,8 +717,9 @@ class RAGKnowledgeAgent(AgentBase):
                 )
             return []
 
-        # 空查询会返回任意 top-k 片段（答非所问），直接视为无结果
-        if not query or not str(query).strip():
+        # 空查询会返回任意 top-k 片段（答非所问），直接视为无结果；
+        # 仅不可见字符的查询同样不能进入嵌入检索
+        if not has_visible_content(query or ""):
             if strict:
                 raise ValueError("查询内容为空")
             return []
@@ -1508,10 +1510,10 @@ class RAGKnowledgeAgent(AgentBase):
         # 尝试解析 JSON 输入 (来自 Orchestrator)，取出检索问题
         user_query = extract_user_query(content)
 
-        if not str(user_query or "").strip():
-            # 空白问题不是知识库故障：按「没有可检索内容」返回。走到
-            # strict 检索会抛 ValueError，被下方宽泛的 except 映射成
-            # 「知识库暂时不可用」，与「空查询视为无结果」的约定不符
+        if not has_visible_content(user_query or ""):
+            # 空白 / 仅不可见字符的问题不是知识库故障：按「没有可检索内容」
+            # 返回。走到 strict 检索会抛 ValueError，被下方宽泛的 except 映射
+            # 成「知识库暂时不可用」，与「空查询视为无结果」的约定不符
             result = {
                 "status": "no_knowledge",
                 "query": user_query,

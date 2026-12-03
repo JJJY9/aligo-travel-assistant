@@ -5952,7 +5952,51 @@ def test_trip_whitespace_destination_rejected():
         assert response.status_code == 422
         chat = client.post("/api/chat", json={"message": "   ", "user_id": user_id})
         assert chat.status_code == 422, "纯空白消息不应进入 LLM 调用"
+        invisible = client.post(
+            "/api/trips",
+            json={
+                "user_id": user_id,
+                "destination": "​",
+                "start_date": "2026-12-01",
+            },
+        )
+        assert invisible.status_code == 422, "仅不可见字符的目的地也不应落库"
+        updated = client.put(
+            "/api/trips/trip_1",
+            json={"user_id": user_id, "destination": "​"},
+        )
+        assert updated.status_code == 422, "编辑行程同样拒绝不可见目的地"
         print("✓ 纯空白目的地 / 消息被拒绝")
+    finally:
+        _cleanup(user_id)
+
+
+def test_chat_invisible_only_message_rejected():
+    """仅零宽 / 控制字符的消息与纯空白同口径 422，不消耗 LLM 回合。"""
+    client = _client()
+    user_id = _unique_user("web_test_invisible_chat")
+    try:
+        for message in (
+            "​",
+            "‎",
+            "‌",
+            "⁠",
+            "﻿",
+            "­",
+            "\x01\x02",
+            " ​\n",
+        ):
+            response = client.post(
+                "/api/chat", json={"message": message, "user_id": user_id}
+            )
+            assert response.status_code == 422, (message, response.text)
+        # 不可见字符与可见文字混合、emoji 仍应正常接受
+        for message in ("​你好", "🙂"):
+            response = client.post(
+                "/api/chat", json={"message": message, "user_id": user_id}
+            )
+            assert response.status_code == 200, (message, response.text)
+        print("✓ 仅不可见字符的消息被拒绝，混合文本不受影响")
     finally:
         _cleanup(user_id)
 
@@ -6001,6 +6045,16 @@ def test_preference_put_strips_type_and_rejects_blank():
             json={"user_id": user_id, "value": "x"},
         )
         assert blank.status_code == 422, blank.text
+        invisible_value = client.put(
+            "/api/preferences/home_location",
+            json={"user_id": user_id, "value": "​"},
+        )
+        assert invisible_value.status_code == 422, "仅不可见字符的偏好值应视为空"
+        invisible_type = client.put(
+            "/api/preferences/%E2%80%8B",
+            json={"user_id": user_id, "value": "上海"},
+        )
+        assert invisible_type.status_code == 422, "仅不可见字符的偏好键应被拒绝"
         trail = client.put(
             "/api/preferences/home_location%20",
             json={"user_id": user_id, "value": "北京"},
@@ -15389,6 +15443,15 @@ def test_session_rename():
         ).json()["sessions"]
         assert [item["session_id"] for item in hits] == ["sess-title"], "自定义标题应可被搜索"
 
+        for invisible in ("​", "​‎‍", "⁠", "﻿", "\x01"):
+            rejected = client.put(
+                "/api/sessions/sess-title/title",
+                json={"user_id": user_id, "title": invisible},
+            )
+            assert rejected.status_code == 422, (invisible, rejected.text)
+        sessions = client.get("/api/sessions", params={"user_id": user_id}).json()["sessions"]
+        assert sessions[0]["title"] == "杭州出差计划", "被拒绝的标题不应压掉现有标题"
+
         cleared = client.put(
             "/api/sessions/sess-title/title",
             json={"user_id": user_id, "title": ""},
@@ -16764,6 +16827,12 @@ def test_knowledge_search_api(monkeypatch):
     blank = client.get("/api/knowledge/search", params={"q": "   "})
     assert blank.status_code == 422, "纯空白应判为客户端输入错误（422）"
     assert calls == {}, "空白查询不应触发检索（也不应消耗限流额度）"
+    for invisible in ("​", "‎", "﻿", "‍", "​  "):
+        calls.clear()
+        response = client.get("/api/knowledge/search", params={"q": invisible})
+        assert response.status_code == 422, (invisible, response.text)
+        assert calls == {}, "仅不可见字符的查询不应触发检索"
+        assert "X-RateLimit-Remaining" not in response.headers, "校验应先于限流"
     assert (
         client.get(
             "/api/knowledge/search", params={"q": "住宿", "top_k": 0}

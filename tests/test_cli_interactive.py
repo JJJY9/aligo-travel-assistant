@@ -144,6 +144,66 @@ def test_repl_error_markup_is_escaped(monkeypatch):
     print("✓ 主循环兜底错误按原文显示并脱敏（不再二次 MarkupError）")
 
 
+def test_repl_invisible_only_lines_are_skipped(monkeypatch):
+    """仅零宽 / 控制字符的行与空白行同口径跳过，不触发 LLM 回合。"""
+    import types
+
+    agent = cli.AligoCLI()
+    buffer = io.StringIO()
+    agent.console = Console(file=buffer, force_terminal=False, width=100)
+    agent._prompt_stderr_console = agent.console
+
+    async def fake_init():
+        agent.user_id = "u1"
+        agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
+
+    calls = []
+
+    async def record(text):
+        calls.append(text)
+
+    monkeypatch.setattr(agent, "initialize_system", fake_init)
+    monkeypatch.setattr(agent, "print_banner", lambda: None)
+    monkeypatch.setattr(agent, "process_query", record)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO("​\n　\n﻿\n‎\n\x01\n\x1b\n⁠\n‍\nexit\n"),
+    )
+    asyncio.run(agent.run())
+    assert calls == [], calls
+    print("✓ REPL 仅不可见 / 控制字符的行按空行跳过")
+
+
+def test_repl_command_with_invisible_suffix_still_matches(monkeypatch):
+    """从网页粘贴带入的零宽后缀不能让 help / status 变成一次 LLM 回合。"""
+    import types
+
+    agent = cli.AligoCLI()
+    buffer = io.StringIO()
+    agent.console = Console(file=buffer, force_terminal=False, width=100)
+
+    async def fake_init():
+        agent.user_id = "u1"
+        agent.memory_manager = types.SimpleNamespace(end_session=lambda: None)
+
+    calls = []
+    helped = []
+
+    async def record(text):
+        calls.append(text)
+
+    monkeypatch.setattr(agent, "initialize_system", fake_init)
+    monkeypatch.setattr(agent, "print_banner", lambda: None)
+    monkeypatch.setattr(agent, "process_query", record)
+    monkeypatch.setattr(agent, "print_help", lambda: helped.append(True))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("help﻿\nexit\n"))
+    asyncio.run(agent.run())
+    assert helped == [True], "带不可见后缀的 help 应正常执行命令"
+    assert calls == [], calls
+    print("✓ 带不可见后缀的 REPL 命令仍正常命中")
+
+
 def test_history_table_strips_terminal_controls():
     """存储的行程字段含 OSC 序列时不能原样送达终端（剪贴板/伪链接注入）。"""
     import types
@@ -2056,6 +2116,16 @@ if __name__ == "__main__":
     else:
         print("跳过 GBK 管道用例（仅 Windows）")
     test_utf8_piped_input_not_mojibake()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_repl_invisible_only_lines_are_skipped(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_repl_command_with_invisible_suffix_still_matches(_mp)
+    finally:
+        _mp.undo()
     test_human_response_escapes_markup()
     test_markup_safe_strips_controls_before_escaping()
     test_human_response_tolerates_malformed_itinerary()

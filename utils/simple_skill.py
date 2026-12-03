@@ -79,8 +79,10 @@ def _pick_envelope_value(
             for key in (result_key, *_ENVELOPE_KEYS, "status", "skill")
         )
         # 只有一层 data 包裹的信封（{"data": {"answer": …}}）同样按信封
-        # 形状处理：缺少该分支时空 / 占位内层会原样当正文返回
+        # 形状处理：缺少该分支时空 / 占位内层会原样当正文返回；非 dict 的
+        # 空内层（[] / null / ""）与 {} 同口径，交给重试链路
         or isinstance(data.get("data"), dict)
+        or ("data" in data and data.get("data") in (None, "", [], {}))
         # 裸元信息对象（{"message": ...}）没有任何正文键：按空信封处理，
         # 交给既有重试 / 错误链路，不能把契约 JSON 原样当成功答案展示
         or (
@@ -368,6 +370,19 @@ def unwrap_answer_envelope(text: str, result_key: str = "answer") -> str:
         matched.sort(key=lambda item: item[0])
 
     if not matched:
+        # 整段输出就是裸空 JSON（'null' / '[]' / '""'）：与 '{}' 空信封
+        # 同口径按空响应处理，不能把字面量当成功答案展示。'false' / '0'
+        # 可能是有效标量答案，保持展示
+        bare = stripped.strip()
+        if bare[:1] in ("[", "n", '"'):
+            try:
+                bare_value = json.loads(bare)
+            except (json.JSONDecodeError, ValueError):
+                pass
+            else:
+                if bare_value is None or bare_value == [] or bare_value == "":
+                    return ""
+
         def _leading_span(start: int) -> bool:
             # 去掉围栏行后前缀为空：这段空信封就是整个输出（或围栏内
             # 唯一内容），不是散文里夹带的 `{}` / `{"status": 200}`

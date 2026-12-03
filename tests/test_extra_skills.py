@@ -95,6 +95,37 @@ def test_extra_skill_empty_model_response_is_retriable():
     print("✓ 扩展技能空响应按可重试错误上抛")
 
 
+def test_extra_skill_bare_empty_json_and_data_wrapper_are_retriable():
+    """裸空 JSON（null / [] / ""）与空 data 包裹都按空信封重试，不展示字面量。"""
+    agent_class = _load("trip-budget", "TripBudgetAgent")
+    message = Msg(
+        name="orchestrator",
+        content=json.dumps({"context": {"rewritten_query": "预算"}}),
+        role="user",
+    )
+    for response in (
+        "null",
+        "[]",
+        "[ ]",
+        '""',
+        '{"data": []}',
+        '{"data": null}',
+        '{"data": ""}',
+    ):
+        agent = agent_class(model=_Model(response=response))
+        with pytest.raises(ConnectionError):
+            asyncio.run(agent.reply(message))
+    for response, expected in (
+        ('["护照"]', "护照"),
+        ('{"data": {"answer": "带伞"}}', "带伞"),
+    ):
+        agent = agent_class(model=_Model(response=response))
+        data = json.loads(asyncio.run(agent.reply(message)).content)
+        assert data["status"] == "success", (response, data)
+        assert expected in str(data["answer"]), (response, data)
+    print("✓ 空 JSON / 空 data 包裹按可重试错误上抛，非空答案保留")
+
+
 def test_extra_skill_permanent_llm_error_propagates():
     """401/402 等永久模型故障必须上抛给熔断器，不能吞成普通错误结果。"""
 
@@ -954,6 +985,7 @@ if __name__ == "__main__":
     _stdio.ensure_utf8()
     test_extra_skills_reply_with_uniform_result()
     test_extra_skill_empty_model_response_is_retriable()
+    test_extra_skill_bare_empty_json_and_data_wrapper_are_retriable()
     test_extra_skill_permanent_llm_error_propagates()
     test_extra_skill_non_transient_error_returns_error()
     test_extra_skill_error_log_is_redacted()

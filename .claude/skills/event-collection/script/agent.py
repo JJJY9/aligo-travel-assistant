@@ -20,6 +20,7 @@ from agentscope.message import Msg
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../..")))
 
 from utils.access_log import _safe_log_text
+from utils.invisible_text import has_visible_content
 from utils.llm_resilience import (
     is_permanent_llm_error,
     is_retriable_error,
@@ -106,7 +107,8 @@ def _has_event_value(value: object) -> bool:
     if value is None:
         return False
     if isinstance(value, str):
-        return bool(value.strip())
+        # 仅零宽 / 控制字符的「目的地」与空白同样视为未提供
+        return has_visible_content(value)
     if isinstance(value, (list, tuple, dict)):
         return bool(value)
     return True

@@ -123,6 +123,7 @@ from utils.doctor import (
 )
 from utils.identifiers import is_valid_web_id, is_valid_web_session_id
 from utils.idempotency import IdempotencyCache, make_key
+from utils.invisible_text import has_visible_content
 from utils.knowledge_admin import (
     JOINED_MAX_CHARS,
     METADATA_KEY_MAX_CHARS,
@@ -1728,8 +1729,9 @@ class ChatRequest(BaseModel):
     @field_validator("message")
     @classmethod
     def _message_not_blank(cls, value: str) -> str:
-        # min_length 在 strip 之前校验，"   " 会通过并浪费一次 LLM 调用
-        if not value.strip():
+        # min_length 在 strip 之前校验，"   " 会通过并浪费一次 LLM 调用；
+        # 仅零宽 / 控制字符的消息同样不可见，一并按空消息拒绝
+        if not has_visible_content(value):
             raise ValueError("消息不能为空")
         problem = _text_write_problem(value)
         if problem:
@@ -1944,9 +1946,10 @@ class TripPayload(BaseModel):
     @field_validator("destination")
     @classmethod
     def _destination_not_blank(cls, value: str) -> str:
-        # 纯空白通过 min_length，但去重按空目的地跳过，会不断产生重复记录
+        # 纯空白与仅不可见字符都通过 min_length；去重按空目的地跳过，
+        # 会不断产生重复记录，统计里还会出现「有行程无城市」
         cleaned = value.strip()
-        if not cleaned:
+        if not has_visible_content(cleaned):
             raise ValueError("目的地不能为空")
         problem = _text_write_problem(cleaned)
         if problem:
@@ -2003,7 +2006,7 @@ class TripUpdatePayload(BaseModel):
         if value is None:
             return None
         cleaned = value.strip()
-        if not cleaned:
+        if not has_visible_content(cleaned):
             raise ValueError("目的地不能为空")
         problem = _text_write_problem(cleaned)
         if problem:
@@ -2050,6 +2053,10 @@ class SessionTitlePayload(BaseModel):
     @field_validator("title")
     @classmethod
     def _title_text_is_writable(cls, value: str) -> str:
+        # 空串是「清除自定义标题、恢复自动标题」的合法语义；非空但仅由
+        # 空白 / 不可见字符组成的标题会渲染成空白按钮并永久压掉自动标题
+        if value and not has_visible_content(value):
+            raise ValueError("标题需要包含可见字符")
         problem = _text_write_problem(value)
         if problem:
             raise ValueError(f"标题{problem}")
@@ -7889,9 +7896,10 @@ def create_app(model: Any = None) -> FastAPI:
         """语义检索知识片段（向量相似度排序；首次调用会加载嵌入模型）。"""
         _reject_cross_site_side_effect(request)
         query = q.strip()
-        if not query:
-            # 纯空白是客户端输入错误，不能被后面的「查询内容为空」映射成 503
-            # 服务端故障；校验放在限流之前，避免无效请求消耗知识库额度
+        if not has_visible_content(query):
+            # 纯空白 / 仅不可见字符是客户端输入错误，不能被后面的「查询内容
+            # 为空」映射成 503 服务端故障；校验放在限流之前，避免无效请求
+            # 消耗知识库额度并触发嵌入检索
             raise HTTPException(status_code=422, detail="查询内容不能为空")
         response.headers.update(_enforce_kb_rate_limit(state, request))
         try:
