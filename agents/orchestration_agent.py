@@ -442,6 +442,20 @@ def _trip_identity_date(value: Any) -> str:
     return _trip_date(normalized)
 
 
+def _trip_end_identity(trip: dict[str, Any]) -> str:
+    """历史行程的返程身份：9999「返程未定」占位按出发日折叠。
+
+    存储去重与 utils.trip_conflicts.find_saved_trip 已按
+    ``normalize_identity_end`` 比较；编排的补出发地 / 补返程分支若按字面
+    ``9999-12-31`` 比较，会认不出同一趟行程，重规划时再插一条重复行。
+    """
+    from utils.trip_export import normalize_identity_end
+
+    return normalize_identity_end(
+        trip.get("end_date"), _trip_identity_date(trip.get("start_date"))
+    )
+
+
 def _trip_id_occurs_once(history: list[dict[str, Any]], trip_id: Any) -> bool:
     """``trip_id`` 在同一份历史里是否唯一。
 
@@ -2338,9 +2352,7 @@ class OrchestrationAgent(AgentBase):
                 continue
             if _trip_identity_date(trip.get("start_date")) != start_date:
                 continue
-            if (
-                _trip_identity_date(trip.get("end_date")) or start_date
-            ) != want_end:
+            if _trip_end_identity(trip) != want_end:
                 continue
             existing = _trip_field(trip.get("origin"))
             if existing:
@@ -2766,14 +2778,7 @@ class OrchestrationAgent(AgentBase):
                                                 old.get("start_date")
                                             )
                                             == start_date
-                                            and (
-                                                _trip_identity_date(
-                                                    old.get("end_date")
-                                                )
-                                                or _trip_identity_date(
-                                                    old.get("start_date")
-                                                )
-                                            )
+                                            and _trip_end_identity(old)
                                             == (end_date or start_date)
                                             and not str(
                                                 old.get("origin") or ""
@@ -2833,9 +2838,7 @@ class OrchestrationAgent(AgentBase):
                                         old_start = _trip_identity_date(
                                             old.get("start_date")
                                         )
-                                        old_end = _trip_identity_date(
-                                            old.get("end_date")
-                                        )
+                                        old_end = _trip_end_identity(old)
                                         old_origin = normalize_city(
                                             str(old.get("origin") or "")
                                         )

@@ -11,6 +11,7 @@ sys.path.insert(0, project_root)
 
 from utils.entity_normalize import (
     normalize_city,
+    normalize_city_display,
     normalize_date,
     normalize_event_data,
 )
@@ -339,6 +340,81 @@ def test_dot_dates_and_long_time_suffix_guard():
     print("✓ 点号日期归一与超长时间后缀护栏")
 
 
+def test_city_province_prefix_and_autonomous_region_aliases():
+    """省 + 市全称与自治区民族名残留折叠成与简称同一身份。"""
+    assert normalize_city("浙江省杭州市") == "杭州"
+    assert normalize_city("江苏省南京市") == "南京"
+    assert normalize_city("广西壮族自治区桂林市") == "桂林"
+    # 对话路径旧版本已经落过的半截形态（浙江省杭州）也要折回
+    assert normalize_city("浙江省杭州") == "杭州"
+    assert normalize_city("新疆维吾尔自治区") == "新疆"
+    assert normalize_city("广西壮族自治区") == "广西"
+    assert normalize_city("宁夏回族自治区") == "宁夏"
+    assert normalize_city("内蒙古自治区") == "内蒙古"
+    assert normalize_city("西藏自治区") == "西藏"
+    assert normalize_city("香港特别行政区") == "香港"
+    # 两字市名守卫不受省级前缀折叠影响
+    assert normalize_city("云南省芒市") == "芒市"
+    print("✓ 省级前缀与自治区别名折叠")
+
+
+def test_city_traditional_and_cjk_internal_spaces():
+    """繁体写法与汉字之间的空白与简体同一身份（拉丁词空格保留）。"""
+    assert normalize_city("香港特別行政區") == "香港"
+    assert normalize_city("臺北") == "台北"
+    assert normalize_city("烏魯木齊") == "乌鲁木齐"
+    assert normalize_city("廈門") == "厦门"
+    assert normalize_city("上 海") == "上海"
+    assert normalize_city("上\t海") == "上海"
+    assert normalize_city("上　海") == "上海"
+    assert normalize_city("北京 上海") == "北京上海"
+    assert normalize_city("New York") == "New York"
+    print("✓ 繁简与 CJK 内部空白折叠")
+
+
+def test_city_control_projection_and_display_normalization():
+    """控制符投影与身份层同口径；展示键额外做 NFKC / 零宽折叠。"""
+    assert normalize_city("上海\x01") == "上海"
+    assert normalize_city("北京\r\n西城") == "北京\n西城"
+    assert normalize_city("﻿杭州市") == "杭州"
+    # 存储身份不做 NFKC（PG SQL 投影无法复刻），展示键负责合并 chip
+    assert normalize_city("Ｔｏｋｙｏ") == "Ｔｏｋｙｏ"
+    assert normalize_city_display("Ｔｏｋｙｏ") == "Tokyo"
+    assert normalize_city_display("北​京") == "北京"
+    print("✓ 控制符投影与展示键 NFKC 折叠")
+
+
+def test_date_internal_whitespace_and_day_suffix():
+    """空格写法中文日期、未补零数字分隔 + 日/号 与既有写法同口径。"""
+    base = date(2026, 1, 1)
+    assert normalize_date("3 月 4 日", base) == "2026-03-04"
+    assert normalize_date("2026 年 3 月 4 日", base) == "2026-03-04"
+    assert normalize_date("3 月4日", base) == "2026-03-04"
+    assert normalize_date("2026/3/4号", base) == "2026-03-04"
+    assert normalize_date("2026-3-4日", base) == "2026-03-04"
+    assert normalize_date("2026.3.4号", base) == "2026-03-04"
+    assert normalize_date("3 . 4", base) == "2026-03-04"
+    assert normalize_date("下个月 3 号", base) == "2026-02-03"
+    # 多写一位日号的错写日期仍不能被静默改写
+    assert normalize_date("2026-11-100日", base) is None
+    print("✓ 日期内部空白与日/号尾注")
+
+
+def test_event_range_with_clock_suffix_keeps_year_anchor():
+    """区间一侧带时间后缀时仍按整体区间锚定，不逐侧独立滚年。"""
+    for base in (date(2026, 1, 1), date(2027, 3, 1)):
+        data = {"start_date": "2026年12月30日", "end_date": "1月2日 18:00"}
+        assert normalize_event_data(data, base) == {
+            "start_date": "2026-12-30",
+            "end_date": "2027-01-02",
+        }
+    assert normalize_event_data(
+        {"start_date": "12月30日 18:00", "end_date": "2027年1月2日"},
+        date(2027, 3, 1),
+    ) == {"start_date": "2026-12-30", "end_date": "2027-01-02"}
+    print("✓ 带时间的混合年份区间保持整体锚定")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -361,4 +437,9 @@ if __name__ == "__main__":
     test_normalize_date_defaults_to_request_clock()
     test_date_accepts_fullwidth_separators()
     test_dot_dates_and_long_time_suffix_guard()
+    test_city_province_prefix_and_autonomous_region_aliases()
+    test_city_traditional_and_cjk_internal_spaces()
+    test_city_control_projection_and_display_normalization()
+    test_date_internal_whitespace_and_day_suffix()
+    test_event_range_with_clock_suffix_keeps_year_anchor()
     print("\n全部通过")

@@ -46,7 +46,7 @@ LLM 语义意图识别、两层记忆、Milvus Lite RAG 知识库、联网搜索
 ### 行程规划：约束求解与校验
 - 需求提取（预算 / 必去项 / 天数）→ 确定性求解分配必去项到每日时间窗（运行环境装有 ortools 时优先 CP-SAT，否则贪心）→ 五项校验（天数、时间冲突、预算、必去项、费用复核）
 - 校验未通过带原因重生成一次（`PLAN_REPAIR_ENABLED` 默认开、`PLAN_REPAIR_ATTEMPTS` 默认 1 次、上限 3），仍失败保留原行程并返回 `validation`，回复附「⚠️ 未通过行程校验」
-- 中文日期 / 预算 / 必去项等解析口径与去重身份统一（`2026-1-5`、`2026/3/12`、`2026年3月12日`；「杭州市」≈「杭州」；9999-12-31 返程占位按单日）
+- 中文日期 / 预算 / 必去项等解析口径与去重身份统一（`2026-1-5`、`2026/3/12`、`2026年3月12日`；「浙江省杭州市」「杭州市」≈「杭州」，繁体与汉字间空白同口径；9999-12-31 返程占位按单日）
 
 ### 调度与执行
 - Plan-and-Execute：IntentionAgent → OrchestrationAgent → 技能子智能体；同优先级 asyncio 并行，固定 DAG 依赖只上调优先级不下调
@@ -257,7 +257,7 @@ python cli.py
 - **知识维护**：`kb-list [关键词]`、`kb-categories`、`kb-search <关键词> [--top-k N]`、`kb-show <id>`、`kb-add <file> [--category X] [--title Y]` / `kb-update <id> <file> [--category X] [--title Y]`（长内容自动拆分、整组替换；单篇上限 20000 字）、`kb-delete <id> [--group]`、`kb-duplicates [limit]`（只读查重）、`kb-dedupe [--dry-run]`（每组保留最小 id）、`kb-export [path] [--stdout] [--force]`（默认 `exports/knowledge-export.json`） / `kb-import <file> [--dry-run] [--json]`（单次不限条数，但受全局 5 万条知识片段上限约束——知识管理导入 / `kb-import` / 面板添加写入前预检，越限拒绝；空库时导出失败与 `cli kb` 同口径）
 - **偏好**：`preferences <user_id>`（列表值用「、」拼接）、`pref-set <user_id> <类型> <值> [--json-value]`（序列化上限 10000 字符，`--json-value` 写带类型值）、`pref-delete <user_id> <类型>`（只做精确删除，未设置返回 1）
 - **行程**：`trips <user_id> [--query 关键词] [--status active|upcoming|past] [--today YYYY-MM-DD] [--json]` 按出发日期新→旧列出（带状态徽标与日期重叠提示）；`trip-add <user_id> --destination X --start YYYY-MM-DD [--origin X] [--end X] [--purpose X] [--json]`（日期严格 `YYYY-MM-DD`，与面板同一存储路径，自动去重）；`trip-update <user_id> <trip_id> [--origin X] [--destination X] [--start X] [--end X] [--purpose X] [--json]`（只改提供的字段，`--origin ""` / `--purpose ""` / `--end ""` 可清空，`--end ""` 把多日行程改回单日）；`trip-delete <user_id> <trip_id> [--json]`（同 id 多条时拒绝并提示先 `trips-dedupe`）
-- **行程去重**：`trips-dedupe <user_id> [--dry-run] [--json]` 删除同路线 + 同起止日期的重复行程（保留最早一条；身份折叠首尾空白与大小写与行政后缀；歧义 id 拒绝并提示人工处理，`--dry-run` 与正式执行同样以退出码 1 结束）
+- **行程去重**：`trips-dedupe <user_id> [--dry-run] [--json]` 删除同路线 + 同起止日期的重复行程（保留最早一条；身份折叠首尾空白、大小写、行政后缀、省级前缀与繁简；歧义 id 拒绝并提示人工处理，`--dry-run` 与正式执行同样以退出码 1 结束）
 - **行程导出**：`trips-export <user_id> [path] [--stdout] [--force] [--ics|--html] [--query 关键词] [--status ...] [--today ...]` 导出 CSV（UTF-8 BOM）/ iCalendar / 可打印 HTML 台账，与 Web 同一实现（默认 `exports/aligo_<用户>_trips.csv|.ics|.html`，已存在需 `--force`）；导出后用真实导入解析器做回导自检，提示会被跳过 / 按单日导出 / 重复 UID / 超过导入上限的条目（导出本身仍成功）。无法解析的原始返程日期经 `X-ALIGO-TRIP-END` 属性保真回导；日历 UID 为每条行程一次发放、永不改写（ICS 导入的行程复用文件里的完整 UID，换机 / 重建库后重导不产生新事件；升级前历史行程保持旧公式，直到下一次真正改动日期 / 路线）
 - **行程导入**：`trips-import <user_id> <path> [--ics] [--dry-run] [--json]` 读取 CSV / iCalendar（自动识别；RFC 5545 折行 / 转义、排他 DTEND、`DURATION`、时区换算），同路线 + 同起止日期沿用去重；单次最多 5000 行，非法行 / 事件列出并跳过，`--json` 输出 `{ok, format, rows, created, updated, skipped, skipped_total, warnings, warnings_total}`；写入与备份恢复共用导入互斥并复核 50MB 导出体积；没有可导入项时退出码 1
 - **单条行程日历**：`trip-calendar <user_id> <trip_id> [path] [--stdout] [--force]` 与 Web 同一渲染口径（含前一天提醒；默认 `exports/aligo_<用户>_<trip_id>.ics`）；同 id 多条时拒绝，缺出发日期返回 1
