@@ -112,6 +112,9 @@ def test_model_dir_follows_rag_config(monkeypatch):
     from utils.doctor import _default_model_dir
     from utils.skill_paths import resolve_skills_root
 
+    # 断言源码 checkout 的仓库内路径：清除测试夹具注入的数据根
+    monkeypatch.delenv("ALIGO_DATA_DIR", raising=False)
+
     # 用与 doctor 硬编码 fallback 不同的值：删掉「读取 RAG_CONFIG」分支
     # 后回退到默认目录，断言必然失败
     monkeypatch.setitem(
@@ -177,6 +180,9 @@ def test_model_dir_fallback_accepts_any_relative_outside_checkout(
     from utils import paths as paths_module
     from utils.doctor import _default_model_dir
     from utils.skill_paths import resolve_skills_root
+
+    # 后半段断言源码 checkout 的仓库内路径：清除测试夹具注入的数据根
+    monkeypatch.delenv("ALIGO_DATA_DIR", raising=False)
 
     monkeypatch.setattr(paths_module, "default_data_root", lambda: tmp_path)
     monkeypatch.setattr(paths_module, "is_source_checkout", lambda *a, **k: False)

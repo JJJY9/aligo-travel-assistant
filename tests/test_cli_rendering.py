@@ -290,14 +290,12 @@ def test_status_converts_aware_timestamp_to_local():
             raise AssertionError("status 不应读取长期记忆")
 
     if not hasattr(time, "tzset"):
-        from datetime import datetime
-
-        if not datetime.now().astimezone().utcoffset():
-            pytest.skip("需要非 UTC 本地时区或 time.tzset")
+        # Windows 无 time.tzset：TZ 环境变量不生效，下面的 +08 字面量
+        # 只在本地时区恰为东八区时成立；与其它时区用例同口径无条件跳过
+        pytest.skip("当前平台不支持动态时区（time.tzset）")
     previous_tz = os.environ.get("TZ")
-    if hasattr(time, "tzset"):
-        os.environ["TZ"] = "Asia/Shanghai"
-        time.tzset()
+    os.environ["TZ"] = "Asia/Shanghai"
+    time.tzset()
     try:
         instance = _new_cli()
         instance.memory_manager = _Memory()
@@ -915,7 +913,13 @@ if __name__ == "__main__":
     test_local_timestamp_text_tolerates_extreme_years()
     test_local_timestamp_text_parses_iso_variants()
     test_agent_error_message_fallback()
-    test_status_converts_aware_timestamp_to_local()
+    direct_skipped = 0
+    try:
+        test_status_converts_aware_timestamp_to_local()
+    except pytest.skip.Exception as exc:
+        # Windows 无 time.tzset：条件跳过不得中断整份直跑清单
+        direct_skipped += 1
+        print(f"直跑跳过 test_status_converts_aware_timestamp_to_local（{exc}）")
     test_status_renders_assistant_plaintext()
     test_status_table_single_lines_multiline_message()
     test_preferences_table_keeps_zero_and_lists()
@@ -928,7 +932,10 @@ if __name__ == "__main__":
     test_itinerary_missing_day_matches_web_placeholder()
     test_itinerary_null_fields_match_web()
     test_non_dict_agent_data_rendered_as_text()
-    print("全部通过（capsys 相关用例请用 pytest 运行）")
     test_agent_error_uses_aggregated_message()
+    if direct_skipped:
+        print(f"执行完成（按条件跳过 {direct_skipped} 个；capsys 相关用例请用 pytest 运行）")
+    else:
+        print("全部通过（capsys 相关用例请用 pytest 运行）")
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")

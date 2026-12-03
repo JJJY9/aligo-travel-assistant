@@ -613,6 +613,67 @@ def test_direct_run_kb_isolate_patches_path():
     print("✓ 直跑知识库隔离 helper 实际生效")
 
 
+def _test_defs_after_main(source: str) -> list[str]:
+    """返回定义在顶层 ``__main__`` 块之后的 test_* 函数名。
+
+    直跑清单的 globals() 自动发现按顺序执行到块时，块之后才定义的
+    ``def test_*`` 尚不存在，会被既不执行也不计入 total 地静默漏跑，
+    汇总却仍打印「全部通过」。
+    """
+    tree = ast.parse(source)
+    block = _find_main_block(tree)
+    if block is None or block.end_lineno is None:
+        return []
+    return [
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+        and node.lineno > block.end_lineno
+    ]
+
+
+def test_main_block_precedes_no_test_definitions():
+    """__main__ 块之后不得再定义 test_*（含 globals() 自动发现清单）。
+
+    test_manual_lists_cover_all_tests 对 globals() 循环整体豁免，无法
+    发现「块在文件中途、后续用例未定义」这一类漏跑；这里按定义位置
+    单独检查，并先用合成源码验证规则本身。
+    """
+    bad = (
+        "def test_a(monkeypatch):\n    pass\n"
+        'if __name__ == "__main__":\n'
+        "    for name, func in sorted(globals().items()):\n"
+        "        pass\n"
+        "def test_b(monkeypatch):\n    pass\n"
+    )
+    good = (
+        "def test_a(monkeypatch):\n    pass\n"
+        'if __name__ == "__main__":\n'
+        "    for name, func in sorted(globals().items()):\n"
+        "        pass\n"
+    )
+    assert _test_defs_after_main(bad) == ["test_b"]
+    assert _test_defs_after_main(good) == []
+
+    problems: list[str] = []
+    for path in sorted(TESTS_DIR.glob("test_*.py")):
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            later = _test_defs_after_main(source)
+        except SyntaxError:  # 语法问题交给 ruff / pytest
+            continue
+        if later:
+            problems.append(f"{path.name}: {', '.join(later)}")
+    assert not problems, "定义在 __main__ 块之后、直跑会静默漏跑：" + chr(10).join(
+        problems
+    )
+    print("✓ __main__ 块之后没有直跑漏跑的 test_* 定义")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -637,4 +698,5 @@ if __name__ == "__main__":
     test_direct_run_kb_fixture_is_isolated()
     test_direct_run_kb_isolate_patches_path()
     test_direct_run_files_install_tmp_registry()
+    test_main_block_precedes_no_test_definitions()
     print("\n全部通过")

@@ -4699,120 +4699,6 @@ def test_deferred_commit_consumes_exception_after_waiter_cancel():
     print("✓ 等待方取消后延迟提交异常被消费")
 
 
-if __name__ == "__main__":
-    # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
-    # conftest 回收，登记后在进程退出时统一清理
-    import _tmp_registry
-
-    _tmp_registry.install()
-    import sys
-
-    # Windows 控制台 / 重定向管道默认 GBK：✓ 等字符会抛 UnicodeEncodeError，
-    # 断言通过也会以 traceback 退出；先切 UTF-8（不支持时保持原状）
-    try:
-        for _stream in (sys.stdout, sys.stderr):
-            _reconfigure = getattr(_stream, "reconfigure", None)
-            if callable(_reconfigure):
-                _reconfigure(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
-        pass
-
-    # 自动发现：手写清单曾漏登记 12 个用例（其中 9 个无需任何夹具）
-    # 却仍打印「全部通过」；caplog 用直跑替身真正执行，其余需 pytest
-    # 专用夹具的用例计入跳过并列出名单
-    import asyncio
-    import inspect
-    import pathlib
-    import shutil
-    import tempfile
-
-    ran = 0
-    skipped = 0
-    skipped_names: list[str] = []
-    for name, func in sorted(globals().items()):
-        if not name.startswith("test_") or not callable(func):
-            continue
-        params = inspect.signature(func).parameters
-        fixture = None
-        caplog_shim = None
-        kwargs: dict = {}
-        tmp_dir_paths: list[pathlib.Path] = []
-        unsupported = False
-        for param, spec in params.items():
-            if param == "monkeypatch":
-                fixture = pytest.MonkeyPatch()
-                kwargs[param] = fixture
-            elif param == "tmp_path":
-                _tmp_dir = pathlib.Path(tempfile.mkdtemp())
-                tmp_dir_paths.append(_tmp_dir)
-                kwargs[param] = _tmp_dir
-            elif param == "caplog":
-                import _caplog_shim
-
-                caplog_shim = _caplog_shim.CaplogShim()
-                kwargs[param] = caplog_shim
-            else:
-                unsupported = True
-                break
-        if unsupported:
-            if caplog_shim is not None:
-                caplog_shim.close()
-            if fixture is not None:
-                fixture.undo()
-            for _tmp_dir in tmp_dir_paths:
-                shutil.rmtree(_tmp_dir, ignore_errors=True)
-            skipped += 1
-            skipped_names.append(name)
-            continue
-        storage_snapshot: dict | None = None
-        try:
-            from config import STORAGE_CONFIG
-
-            storage_snapshot = dict(STORAGE_CONFIG)
-        except Exception:  # noqa: BLE001 - 配置不可用时不快照
-            storage_snapshot = None
-        try:
-            if inspect.iscoroutinefunction(func):
-                asyncio.run(func(**kwargs))
-            else:
-                func(**kwargs)
-            ran += 1
-        except pytest.skip.Exception:
-            skipped += 1
-            skipped_names.append(name)
-        finally:
-            if caplog_shim is not None:
-                caplog_shim.close()
-            if storage_snapshot is not None:
-                from typing import cast
-
-                from config import STORAGE_CONFIG
-
-                _cfg = cast(dict, STORAGE_CONFIG)
-                _cfg.clear()
-                _cfg.update(storage_snapshot)
-            if fixture is not None:
-                fixture.undo()
-            # 直跑模式自建的临时目录要自己清：否则每跑一次清单就在系统
-            # 临时目录里留下一批带记忆文件的目录
-            for _tmp_dir in tmp_dir_paths:
-                shutil.rmtree(_tmp_dir, ignore_errors=True)
-    total = sum(
-        1
-        for name, func in globals().items()
-        if name.startswith("test_") and callable(func)
-    )
-    if skipped_names:
-        print("直跑跳过（需 pytest 专用夹具）：" + "、".join(skipped_names))
-    if skipped:
-        print(
-            f"\n执行完成（{ran} 个通过；{skipped} 个按条件跳过 / "
-            "需 pytest 专用夹具）"
-        )
-    else:
-        print(f"\n全部通过（{ran}/{total} 个用例）")
-
-
 def test_agent_timeout_ceiling_warns_when_llm_timeout_budget_exceeds(caplog):
     """LLM_REQUEST_TIMEOUT_SEC × 尝试次数超过 300 秒时应明确告警（不改上限）。"""
     import logging
@@ -5789,3 +5675,116 @@ def test_update_memory_clears_trip_conflicts_when_batch_persist_fails():
     assert orchestrator._last_trip_conflicts == []
     assert orchestrator._last_trip_conflict_total == 0
     print("✓ 批量落盘失败清空行程冲突提示")
+
+if __name__ == "__main__":
+    # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
+    # conftest 回收，登记后在进程退出时统一清理
+    import _tmp_registry
+
+    _tmp_registry.install()
+    import sys
+
+    # Windows 控制台 / 重定向管道默认 GBK：✓ 等字符会抛 UnicodeEncodeError，
+    # 断言通过也会以 traceback 退出；先切 UTF-8（不支持时保持原状）
+    try:
+        for _stream in (sys.stdout, sys.stderr):
+            _reconfigure = getattr(_stream, "reconfigure", None)
+            if callable(_reconfigure):
+                _reconfigure(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        pass
+
+    # 自动发现：手写清单曾漏登记 12 个用例（其中 9 个无需任何夹具）
+    # 却仍打印「全部通过」；caplog 用直跑替身真正执行，其余需 pytest
+    # 专用夹具的用例计入跳过并列出名单
+    import asyncio
+    import inspect
+    import pathlib
+    import shutil
+    import tempfile
+
+    ran = 0
+    skipped = 0
+    skipped_names: list[str] = []
+    for name, func in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(func):
+            continue
+        params = inspect.signature(func).parameters
+        fixture = None
+        caplog_shim = None
+        kwargs: dict = {}
+        tmp_dir_paths: list[pathlib.Path] = []
+        unsupported = False
+        for param, spec in params.items():
+            if param == "monkeypatch":
+                fixture = pytest.MonkeyPatch()
+                kwargs[param] = fixture
+            elif param == "tmp_path":
+                _tmp_dir = pathlib.Path(tempfile.mkdtemp())
+                tmp_dir_paths.append(_tmp_dir)
+                kwargs[param] = _tmp_dir
+            elif param == "caplog":
+                import _caplog_shim
+
+                caplog_shim = _caplog_shim.CaplogShim()
+                kwargs[param] = caplog_shim
+            else:
+                unsupported = True
+                break
+        if unsupported:
+            if caplog_shim is not None:
+                caplog_shim.close()
+            if fixture is not None:
+                fixture.undo()
+            for _tmp_dir in tmp_dir_paths:
+                shutil.rmtree(_tmp_dir, ignore_errors=True)
+            skipped += 1
+            skipped_names.append(name)
+            continue
+        storage_snapshot: dict | None = None
+        try:
+            from config import STORAGE_CONFIG
+
+            storage_snapshot = dict(STORAGE_CONFIG)
+        except Exception:  # noqa: BLE001 - 配置不可用时不快照
+            storage_snapshot = None
+        try:
+            if inspect.iscoroutinefunction(func):
+                asyncio.run(func(**kwargs))
+            else:
+                func(**kwargs)
+            ran += 1
+        except pytest.skip.Exception:
+            skipped += 1
+            skipped_names.append(name)
+        finally:
+            if caplog_shim is not None:
+                caplog_shim.close()
+            if storage_snapshot is not None:
+                from typing import cast
+
+                from config import STORAGE_CONFIG
+
+                _cfg = cast(dict, STORAGE_CONFIG)
+                _cfg.clear()
+                _cfg.update(storage_snapshot)
+            if fixture is not None:
+                fixture.undo()
+            # 直跑模式自建的临时目录要自己清：否则每跑一次清单就在系统
+            # 临时目录里留下一批带记忆文件的目录
+            for _tmp_dir in tmp_dir_paths:
+                shutil.rmtree(_tmp_dir, ignore_errors=True)
+    total = sum(
+        1
+        for name, func in globals().items()
+        if name.startswith("test_") and callable(func)
+    )
+    if skipped_names:
+        print("直跑跳过（需 pytest 专用夹具）：" + "、".join(skipped_names))
+    if skipped:
+        print(
+            f"\n执行完成（{ran} 个通过；{skipped} 个按条件跳过 / "
+            "需 pytest 专用夹具）"
+        )
+    else:
+        print(f"\n全部通过（{ran}/{total} 个用例）")

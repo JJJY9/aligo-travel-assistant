@@ -3,8 +3,10 @@
 测试智能体协调系统
 """
 import asyncio
+import atexit
 import json
 import os
+import shutil
 import sys
 import tempfile
 import uuid
@@ -23,6 +25,19 @@ RUN_SESSION_ID = f"orchestration-session-{RUN_TAG}"
 RUN_STORAGE_PATH = os.path.join(
     tempfile.gettempdir(), "chailv_test_memory", "orchestration", RUN_TAG
 )
+
+
+def _cleanup_run_storage() -> None:
+    """本进程专属的 RUN_TAG 目录退出时删除，避免每次运行都留下记忆样本。"""
+    shutil.rmtree(RUN_STORAGE_PATH, ignore_errors=True)
+    # 父目录只在空时删除（其它 RUN_TAG / 并发运行不受影响）
+    try:
+        os.rmdir(os.path.dirname(RUN_STORAGE_PATH))
+    except OSError:
+        pass
+
+
+atexit.register(_cleanup_run_storage)
 
 from agentscope.message import Msg
 

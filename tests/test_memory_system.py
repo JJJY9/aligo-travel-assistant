@@ -11,6 +11,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 import asyncio
+import atexit
 import logging
 import tempfile
 import uuid
@@ -45,6 +46,21 @@ RUN_SESSION_SECOND = f"session-second-{RUN_TAG}"
 # 本次运行的独立存储目录（放在系统临时目录，避免污染仓库）：
 # 同一用户的两个会话仍共享长期记忆，但不与上一次运行或仓库里已有的数据互相污染
 RUN_STORAGE_PATH = str(Path(tempfile.gettempdir()) / "chailv_test_memory" / RUN_TAG)
+
+
+def _cleanup_run_storage() -> None:
+    """本进程专属的 RUN_TAG 目录退出时删除，避免每次运行都留下记忆样本。"""
+    import shutil
+
+    shutil.rmtree(RUN_STORAGE_PATH, ignore_errors=True)
+    # 父目录只在空时删除（其它 RUN_TAG / 并发运行不受影响）
+    try:
+        Path(RUN_STORAGE_PATH).parent.rmdir()
+    except OSError:
+        pass
+
+
+atexit.register(_cleanup_run_storage)
 
 
 def print_section(title):

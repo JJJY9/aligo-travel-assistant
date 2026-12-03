@@ -220,6 +220,19 @@ if __name__ == "__main__":
 
     _stdio.ensure_utf8()
     _tmp_registry.install()
+    # 直跑没有 conftest 的 MEMORY_DIR 隔离：指到临时目录（已登记自动清理）
+    import tempfile
+    from pathlib import Path as _TempPath
+
+    from webapp import server as _server_module
+
+    _memory_root = _TempPath(tempfile.mkdtemp(prefix="aligo_test_memory_")) / "memory"
+    # ConversationRuntime 按 default_data_root() 自行拼路径：数据根同指临时目录
+    import os as _os
+
+    _os.environ["ALIGO_DATA_DIR"] = str(_memory_root.parent)
+    _server_module.MEMORY_DIR = _memory_root
+    MEMORY_DIR = _memory_root
     # 模块级 pytestmark=skipif(not TEST_REDIS_URL) 只对 pytest 生效：
     # 直跑必须自己守卫，否则无 Redis 时 4 个用例全部连接失败退出码 1
     if not TEST_REDIS_URL:

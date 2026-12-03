@@ -370,6 +370,19 @@ if __name__ == "__main__":
 
     _stdio.ensure_utf8()
     _tmp_registry.install()
+    # 直跑没有 conftest 的 MEMORY_DIR 隔离：指到临时目录（已登记自动清理）
+    import tempfile
+    from pathlib import Path as _TempPath
+
+    from webapp import server as _server_module
+
+    _memory_root = _TempPath(tempfile.mkdtemp(prefix="aligo_test_memory_")) / "memory"
+    # ConversationRuntime 按 default_data_root() 自行拼路径：数据根同指临时目录
+    import os as _os
+
+    _os.environ["ALIGO_DATA_DIR"] = str(_memory_root.parent)
+    _server_module.MEMORY_DIR = _memory_root
+    MEMORY_DIR = _memory_root
     print("该测试需要 TEST_REDIS_URL，请通过 pytest 运行")
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")

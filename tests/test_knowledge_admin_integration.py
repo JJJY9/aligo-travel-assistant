@@ -50,9 +50,9 @@ def test_add_search_and_delete_roundtrip():
 
     first = add_document(first_marker, {"category": "临时测试"})
     first_id = first.get("id")
-    assert first_id, f"新增后应返回片段 id：{first}"
 
     try:
+        assert first_id, f"新增后应返回片段 id：{first}"
         found = list_documents(query=first_marker)["items"]
         assert any(item["id"] == first_id for item in found), "新增片段应能在列表中查到"
 
@@ -62,7 +62,8 @@ def test_add_search_and_delete_roundtrip():
             f"新增片段应能被语义检索命中，实际：{hits}"
         )
     finally:
-        assert delete_document(first_id) == 1
+        if first_id:
+            assert delete_document(first_id) == 1
 
     remaining = list_documents(query=first_marker)["items"]
     assert not any(item["id"] == first_id for item in remaining), "删除后不应再检索到"
@@ -177,7 +178,6 @@ def test_multipart_group_roundtrip():
         f"{marker}第{i}段内容。" + "补充说明文字。" * 8 for i in range(30)
     )
     created = add_document(long_text, {"category": "临时测试"})
-    assert created.get("parts", 1) > 1, f"长内容应拆成多片：{created}"
 
     def group_docs(group_id: str) -> list[dict]:
         return [
@@ -186,17 +186,17 @@ def test_multipart_group_roundtrip():
             if item["metadata"].get("group") == group_id
         ]
 
-    first_docs = [
-        item
-        for item in list_documents(query=marker)["items"]
-        if item["metadata"].get("group")
-    ]
-    group_id = first_docs[0]["metadata"]["group"] if first_docs else ""
-    assert group_id, "拆分应写入 group 元数据"
-    assert len(group_docs(group_id)) == created["parts"]
-    target = first_docs[0]
-
     try:
+        assert created.get("parts", 1) > 1, f"长内容应拆成多片：{created}"
+        first_docs = [
+            item
+            for item in list_documents(query=marker)["items"]
+            if item["metadata"].get("group")
+        ]
+        group_id = first_docs[0]["metadata"]["group"] if first_docs else ""
+        assert group_id, "拆分应写入 group 元数据"
+        assert len(group_docs(group_id)) == created["parts"]
+        target = first_docs[0]
         new_text = "".join(
             f"{marker}替换后第{i}段。" + "更新内容。" * 8 for i in range(30)
         )
