@@ -1303,14 +1303,84 @@ def test_kb_search_state_machine():
     assert limited["moreHidden"] is True, "条件与列表不一致时不能显示加载更多"
     assert any("过于频繁" in item for item in limited["toasts"]), limited
     assert data["moreBlocked"] is True, "不一致状态下点加载更多不能发请求"
+    notice = limited["notice"]
+    assert notice["hidden"] is False, "旧结果必须标注属于上次筛选"
+    assert "上次" in notice["text"], notice
 
     retried = data["afterRetry"]
     assert retried["query"] == retried["loaded"] == "bar", retried
     assert retried["items"] == 1, retried
+    assert retried["noticeHidden"] is True, "重试成功后「上次结果」提示必须消失"
 
     assert data["composeBlocked"] is True, "输入法合成期间按回车不能发请求"
     assert "q=baz" in data["composedUrl"], data
     print("✓ 知识库搜索状态机（429 / 分页对齐 / 重试 / 输入法）")
+
+
+def test_error_semantics_and_recovery_r111():
+    """错误语义与失败恢复跨层一致性的前端部分（第 111 轮复审）。"""
+    data = _run_harness("errorSemanticsR111")
+
+    # getJSON 透传机器可读错误码与部分成功头
+    parsed = data["getJSON"]
+    assert parsed["threw"] is True and parsed["status"] == 409, parsed
+    assert parsed["code"] == "capacity", parsed
+    assert parsed["partial"] is True, parsed
+    assert parsed["created"] == 3 and parsed["removed"] is None, parsed
+
+    # 知识保存 409 细分：容量上限不提示「重新编辑」
+    for key in ("kbCapacityNew", "kbCapacityEdit"):
+        item = data[key]
+        assert "重新编辑" not in item["toasts"][0], item
+        assert "先删除" in item["toasts"][0], item
+        assert item["refreshes"] == 1, item
+    conflict = data["kbConflictEdit"]
+    assert "可取消后重新编辑" in conflict["toasts"][0], conflict
+
+    # 偏好行内保存容量 409：编辑器与草稿保留，不按并发冲突关闭
+    pref = data["prefCapacity"]
+    assert pref["closed"] == 0, pref
+    assert pref["refreshes"] == 0, pref
+    assert pref["value"] == "汉庭、锦江", "用户已编辑内容不能丢失"
+
+    # 404 幽灵行：本地移除、计数校正、静默刷新
+    for key in ("pin404", "archive404"):
+        item = data[key]
+        assert item["ids"] == ["B"], item
+        assert item["total"] == 1 and item["offset"] == 1, item
+        assert item["loads"] == 1, "应触发一次对账刷新"
+        assert "已从列表移除" in item["toasts"][0], item
+    assert data["archive404"]["archivedCount"] == 0, "归档计数要同步"
+    renamed = data["rename404"]
+    assert renamed["ids"] == ["s2"] and renamed["inputRemoved"] is True, renamed
+    assert "已从列表移除" in renamed["toasts"][0], renamed
+
+    # 删除成功路径的视图守卫：新查询列表不含该行时不得递减计数
+    after_change = data["deleteAfterViewChange"]
+    assert after_change["ids"] == ["X", "Y", "Z"], after_change
+    assert after_change["total"] == 3 and after_change["offset"] == 3, after_change
+    same_view = data["deleteSameView"]
+    assert same_view["ids"] == ["B"], same_view
+    assert same_view["total"] == 1 and same_view["offset"] == 1, same_view
+
+    # 搜索框清空后回车：失败按 keepCleared 处理
+    enter = data["enterCleared"]
+    assert enter["calls"] == [
+        {"query": "", "keepCleared": True, "reset": True}
+    ], enter
+
+    # 行程去重成功后的本地对账：幽灵行不再残留
+    dedupe = data["tripDedupe"]
+    assert dedupe["tripIds"] == ["trip_1", "trip_3"], dedupe
+    assert dedupe["allIds"] == ["trip_1", "trip_3"], dedupe
+    assert dedupe["count"] == 2 and dedupe["allTotal"] == 2, dedupe
+    assert dedupe["refreshes"] == 1, dedupe
+
+    # 部分成功响应头：文案被改也按部分写入对账并刷新
+    partial = data["partialImportHeader"]
+    assert "不同的文案" in partial["toasts"][0], partial
+    assert partial["refreshes"] == 1, "部分写入必须触发收尾刷新"
+    print("✓ 错误语义与失败恢复前端部分（409 / 404 / 视图守卫 / 去重对账）")
 
 
 def test_download_suppresses_concurrency_and_times_out():
@@ -2885,4 +2955,5 @@ if __name__ == "__main__":
     test_new_session_clears_rendered_window_start()
     test_memory_sheet_clears_user_field_error()
     test_time_labels_and_assistant_timestamp()
+    test_error_semantics_and_recovery_r111()
     print("\n全部通过")

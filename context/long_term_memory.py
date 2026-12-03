@@ -76,6 +76,24 @@ _ORPHAN_SCAN_LOCK = threading.Lock()
 _READ_RETRY_WINDOW_SEC = 1.5
 _READ_RETRY_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EBUSY})
 
+# 写盘时的永久本地 I/O 失败（磁盘满 / 配额耗尽 / 只读文件系统 / 文件名
+# 过长 / I/O 错误 / 目标被目录占位）：重试不会自愈，必须给出「数据目录
+# 不可写」的可执行指引，而不是通用「稍后再试」。刻意不含 EACCES /
+# EBUSY：Windows 共享冲突（WinError 5 → EACCES）是瞬时占用，与
+# utils/atomic_write 的可重试分类同口径
+_PERMANENT_WRITE_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.ENOSPC,
+        getattr(errno, "EDQUOT", None),
+        getattr(errno, "EROFS", None),
+        getattr(errno, "ENAMETOOLONG", None),
+        errno.EIO,
+        getattr(errno, "EISDIR", None),
+    )
+    if code is not None
+)
+
 # 本线程已持有的跨进程文件锁路径：Windows 字节锁在另一个句柄上重复
 # 锁同一区段会失败（6 秒超时），同线程的嵌套获取必须直接放行
 _FILE_LOCK_HELD = threading.local()
@@ -2139,6 +2157,16 @@ class LongTermMemory:
             logger.error(
                 "Failed to save long-term memory: %s", redacted_exc_text(e)
             )
+            if (
+                isinstance(e, OSError)
+                and getattr(e, "errno", None) in _PERMANENT_WRITE_ERRNOS
+            ):
+                # 磁盘满 / 只读文件系统等永久故障：带上 cause 与固定前缀，
+                # Web 的 _persistence_failure_detail 按前缀给出可执行指引
+                # （重试不会成功，不能继续报「存储暂时不可用，请稍后再试」）
+                raise MemoryPersistenceError(
+                    "长期记忆写盘失败（数据目录不可写：磁盘空间不足或目录只读）"
+                ) from e
             return False
 
     def _persist(self) -> None:

@@ -138,11 +138,13 @@ def test_load_failure_is_remembered_with_cooldown(monkeypatch):
         assert calls["n"] == 1, "冷却期内不得重试加载"
 
         # 冷却过期后允许重试（仍失败说明确实在重新加载）
-        failed_at, error = embedding_model._FAILURES["fake/model"]
+        failed_at, error, permanent = embedding_model._FAILURES["fake/model"]
         assert isinstance(error, str), "失败冷却只存文本，不钉住异常/traceback"
+        assert permanent is False, "OSError 是瞬时失败，不按永久配置错误处理"
         embedding_model._FAILURES["fake/model"] = (
             failed_at - embedding_model._LOAD_FAILURE_COOLDOWN_SEC - 1,
             error,
+            permanent,
         )
         with pytest.raises(OSError):
             embedding_model.get_embedding_model("fake/model")
@@ -150,6 +152,40 @@ def test_load_failure_is_remembered_with_cooldown(monkeypatch):
     finally:
         embedding_model.reset_embedding_models()
     print("✓ 加载失败在冷却窗口内快速失败")
+
+
+def test_model_config_valueerror_maps_to_permanent_error(monkeypatch):
+    """本地模型目录文件不完整时 transformers 抛 ValueError（含绝对路径）：
+    转成固定文案的 EmbeddingModelError，不当作「稍后重试」，也不回显路径。"""
+    embedding_model.reset_embedding_models()
+    calls = {"n": 0}
+
+    class BadConfig:
+        def __init__(self, path):
+            calls["n"] += 1
+            raise ValueError(
+                "Unrecognized model in C:\\Users\\someone\\models\\empty. "
+                "Should have a `model_type` key in its config.json."
+            )
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = BadConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+    try:
+        with pytest.raises(embedding_model.EmbeddingModelError) as excinfo:
+            embedding_model.get_embedding_model("bad/model")
+        message = str(excinfo.value)
+        assert "嵌入模型不可用" in message
+        assert "C:\\Users" not in message, "异常文案不得回显本机路径"
+        assert isinstance(excinfo.value.__cause__, ValueError)
+        # 冷却期内保持同一永久语义（不再引导「稍后重试」）
+        with pytest.raises(embedding_model.EmbeddingModelError):
+            embedding_model.get_embedding_model("bad/model")
+        assert calls["n"] == 1, "冷却期内不得重试加载"
+        assert embedding_model._FAILURES["bad/model"][2] is True
+    finally:
+        embedding_model.reset_embedding_models()
+    print("✓ 永久配置错误映射为 EmbeddingModelError")
 
 
 def test_loading_wait_is_bounded(monkeypatch):
@@ -249,6 +285,11 @@ if __name__ == "__main__":
         test_load_failure_is_remembered_with_cooldown(mp2)
     finally:
         mp2.undo()
+    mp2b = pytest.MonkeyPatch()
+    try:
+        test_model_config_valueerror_maps_to_permanent_error(mp2b)
+    finally:
+        mp2b.undo()
     mp3 = pytest.MonkeyPatch()
     try:
         test_loading_wait_is_bounded(mp3)

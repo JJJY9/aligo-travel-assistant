@@ -80,7 +80,11 @@ except (ImportError, OSError) as e:
     logger.warning("Install with: pip install pymilvus sentence-transformers")
     DEPENDENCIES_AVAILABLE = False
 
-from utils.embedding_model import embedding_dimension, get_embedding_model
+from utils.embedding_model import (
+    EmbeddingModelError,
+    embedding_dimension,
+    get_embedding_model,
+)
 from utils.hybrid_retrieval import (
     BM25Index,
     annotate_hybrid_scores,
@@ -327,7 +331,9 @@ class RAGKnowledgeAgent(AgentBase):
             # 路径缺失必须报错**——静默换成 BAAI 会让查询向量与库内向量
             # 来自不同模型（维度检查抓不到同维模型），检索静默失真。
             if embedding_model != default_local_model:
-                raise RuntimeError(
+                # 与嵌入层同一异常类型：Web 管理接口据此返回「嵌入模型
+                # 不可用」指引，而不是通用「稍后再试」
+                raise EmbeddingModelError(
                     f"配置的本地嵌入模型路径不存在：{embedding_model}"
                     "（请下载该模型，或修改 RAG_CONFIG['embedding_model']）"
                 )

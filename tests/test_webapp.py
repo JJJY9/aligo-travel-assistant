@@ -707,10 +707,15 @@ def test_export_concurrency_guard():
             "/api/sessions/export",
             "/api/sessions/s1/export",
             "/api/knowledge/export",
+            "/api/trips/export",
+            "/api/trips/calendar",
         ):
             response = client.get(path, params={"user_id": user_id})
             assert response.status_code == 503, (path, response.text)
             assert "导出任务过多" in response.json()["detail"]
+            # 与其它并发槽（知识读 / 数据读 / 会话详情 / doctor）同口径：
+            # 「稍后再试」必须带退避提示
+            assert response.headers.get("retry-after") == "5", path
     finally:
         for _ in acquired:
             state.export_slots.release()
@@ -745,6 +750,7 @@ def test_knowledge_update_conflict_maps_409(monkeypatch):
     )
     assert response.status_code == 409, response.text[:300]
     assert response.headers.get("retry-after") == "1"
+    assert response.headers.get("x-aligo-error-code") == "document_conflict"
     assert captured == {
         "expect_content": "旧内容",
         "expect_parts": 1,
@@ -7152,6 +7158,39 @@ def test_open_long_term_failure_maps_503(monkeypatch):
     print("✓ 长期记忆打开失败映射 503")
 
 
+def test_open_long_term_data_dir_oserror_gives_guidance(monkeypatch):
+    """数据目录不可建 / 只读（OSError）→ 503 带 ALIGO_DATA_DIR / doctor 指引。
+
+    与聊天路径同文案；ConnectionError 等瞬时 OSError 仍走通用「存储暂不可用」。
+    """
+    from webapp import server as server_module
+
+    def _oserror_open(*args, **kwargs):
+        raise FileExistsError(17, "File exists", "Z:/aligo/memory")
+
+    monkeypatch.setattr(server_module, "create_long_term_memory", _oserror_open)
+    client = _client()
+    for path in ("/api/sessions", "/api/trips", "/api/export"):
+        response = client.get(path, params={"user_id": "u-data-dir-err"})
+        assert response.status_code == 503, (path, response.text)
+        detail = response.json()["detail"]
+        assert "ALIGO_DATA_DIR" in detail and "doctor" in detail, detail
+        assert "Z:/aligo" not in detail, "不得回显本机绝对路径"
+        assert "存储暂不可用" not in detail, "部署问题不能报成通用可重试状态"
+
+    # 瞬时 OSError（连接错误）不误标为部署配置问题
+    def _conn_error(*args, **kwargs):
+        raise ConnectionError("storage down")
+
+    monkeypatch.setattr(server_module, "create_long_term_memory", _conn_error)
+    response = client.get(
+        "/api/sessions", params={"user_id": "u-data-dir-err"}
+    )
+    assert response.status_code == 503
+    assert "存储暂不可用" in response.json()["detail"]
+    print("✓ 数据目录 OSError 给出可执行指引")
+
+
 def test_session_lru_eviction():
     app = create_app(model=UsageTrackingModel(_FakeModel()))
     state = app.state.aligo
@@ -7881,6 +7920,41 @@ def test_chat_maps_circuit_open_and_storage_errors(monkeypatch):
     )
     assert response.status_code == 503
     assert "存储暂时不可用" in response.json()["detail"]
+    # 503 文案自称「稍后再试」：与导入 / 锁忙路径同口径带退避提示
+    assert response.headers.get("retry-after") == "5"
+
+    # 打开会话阶段失败（任何 LLM 调用之前）：同样 503 + Retry-After
+    original_get_marked = server_module._get_session_marked
+
+    def fail_open(*args, **kwargs):
+        raise MemoryPersistenceError("PostgreSQL 处于故障冷却期")
+
+    async def must_not_ask(self, *args, **kwargs):
+        raise AssertionError("打开会话失败时不应进入回合")
+
+    monkeypatch.setattr(server_module, "_get_session_marked", fail_open)
+    monkeypatch.setattr(server_module.ConversationRuntime, "ask", must_not_ask)
+    response = client.post(
+        "/api/chat", json={"message": "你好", "user_id": user_id}
+    )
+    assert response.status_code == 503, response.text[:300]
+    assert "存储暂时不可用" in response.json()["detail"]
+    assert response.headers.get("retry-after") == "5"
+
+    # 条数硬上限是永久状态（409）：不能带「稍后重试」的退避提示
+    monkeypatch.setattr(
+        server_module, "_get_session_marked", original_get_marked
+    )
+
+    async def cap_ask(self, message, on_event=None, turn_id="", **_kwargs):
+        raise MemoryPersistenceError("聊天消息总数已达上限（20 万条）")
+
+    monkeypatch.setattr(server_module.ConversationRuntime, "ask", cap_ask)
+    response = client.post(
+        "/api/chat", json={"message": "你好", "user_id": user_id}
+    )
+    assert response.status_code == 409, response.text[:300]
+    assert "retry-after" not in response.headers
     print("✓ /api/chat 熔断 / 存储错误映射 503")
 
 
@@ -8206,6 +8280,9 @@ def test_import_partial_error_reports_counts(monkeypatch):
     detail = response.json()["detail"]
     assert "已提交 1 条新增、1 条更新" in detail, detail
     assert "可安全重跑" in detail
+    assert response.headers.get("x-aligo-partial") == "1"
+    assert response.headers.get("x-aligo-created") == "1"
+    assert response.headers.get("x-aligo-updated") == "1"
     print("✓ /api/import 部分提交如实报告条数")
 
 
@@ -8241,6 +8318,8 @@ def test_trips_import_partial_error_reports_counts(monkeypatch):
     detail = response.json()["detail"]
     assert "已提交 1 条新增、0 条更新" in detail, detail
     assert "可安全重跑" in detail
+    assert response.headers.get("x-aligo-partial") == "1"
+    assert response.headers.get("x-aligo-created") == "1"
     print("✓ /api/trips/import 部分提交如实报告条数")
 
 
@@ -11893,6 +11972,9 @@ def test_trips_dedupe_failure_detail_redacts_paths(monkeypatch):
     assert "已删除 0 条" in detail, detail
     for secret in ("aligo_trips", "PostgreSQL", "DELETE", "LINE 1"):
         assert secret not in detail, detail
+    # 部分完成的机器可读信号（客户端不能靠解析中文文案判断）
+    assert response.headers.get("x-aligo-partial") == "1"
+    assert response.headers.get("x-aligo-removed") == "0"
     print("✓ 去重失败详情不回显内部 SQL / 表名")
 
 
@@ -16830,6 +16912,41 @@ def test_knowledge_api_maps_backend_errors(monkeypatch):
     response = client.post("/api/knowledge/documents", json={"content": "新知识"})
     assert response.status_code == 503
     assert "初始化" in response.json()["detail"]
+
+    # 嵌入模型不可用（文件不完整 / 配置错误）：永久配置问题，503 带可执行
+    # 指引而不是 400「请求内容非法」，也不回显本机绝对路径
+    from utils.embedding_model import EmbeddingModelError
+
+    def embedding_down(*args, **kwargs):
+        raise EmbeddingModelError(
+            "嵌入模型不可用（模型文件不完整或配置错误），"
+            "请检查 RAG_CONFIG['embedding_model'] 或重新下载模型"
+        )
+
+    monkeypatch.setattr(server_module, "add_document", embedding_down)
+    response = client.post("/api/knowledge/documents", json={"content": "新知识"})
+    assert response.status_code == 503, response.text[:300]
+    detail = response.json()["detail"]
+    assert "嵌入模型不可用" in detail and "RAG_CONFIG" in detail, detail
+    assert "C:\\" not in detail
+
+    def embedding_missing_path(*args, **kwargs):
+        raise EmbeddingModelError(
+            "配置的本地嵌入模型路径不存在：D:\\models\\bge"
+            "（请下载该模型，或修改 RAG_CONFIG['embedding_model']）"
+        )
+
+    monkeypatch.setattr(
+        server_module, "update_document", embedding_missing_path
+    )
+    response = client.put(
+        "/api/knowledge/documents/7",
+        json={"content": "改动", "metadata": {}},
+    )
+    assert response.status_code == 503, response.text[:300]
+    detail = response.json()["detail"]
+    assert "本地嵌入模型路径不存在" in detail, detail
+    assert "D:\\models" not in detail, "响应不得回显本机绝对路径"
     print("✓ 知识接口把后端故障映射为 503")
 
 
@@ -17297,6 +17414,9 @@ def test_kb_import_partial_and_capacity_mapping(monkeypatch):
     detail = response.json()["detail"]
     assert "已提交 500 条" in detail and "跳过已导入" in detail, detail
     assert "milvus down" not in detail, detail
+    # 机器可读的部分成功信号：客户端不应解析中文 detail 判断「已写入一部分」
+    assert response.headers.get("x-aligo-partial") == "1"
+    assert response.headers.get("x-aligo-created") == "500"
 
     def capacity(documents, dry_run=False):
         raise AccountCapacityError("知识库片段总数已达上限（200000），请先删除旧片段")
@@ -17307,6 +17427,8 @@ def test_kb_import_partial_and_capacity_mapping(monkeypatch):
     )
     assert response.status_code == 409, response.text[:300]
     assert "上限" in response.json()["detail"]
+    # 容量 409 与并发冲突 409 用错误码区分（前端据此给出不同处置）
+    assert response.headers.get("x-aligo-error-code") == "capacity"
 
     def add_capacity(content, metadata=None):
         raise AccountCapacityError("知识库片段总数已达上限（200000），请先删除旧片段")
@@ -17317,6 +17439,7 @@ def test_kb_import_partial_and_capacity_mapping(monkeypatch):
         json={"content": "x", "metadata": {"category": "c"}},
     )
     assert response.status_code == 409, response.text[:300]
+    assert response.headers.get("x-aligo-error-code") == "capacity"
     print("✓ 知识导入部分提交 503 / 容量上限 409")
 
 
@@ -19987,6 +20110,22 @@ def test_persistence_failure_detail_keeps_quarantine_hint():
     )
     assert "另一个导入正在进行" in import_busy, import_busy
     assert "存储暂时不可用" not in import_busy, import_busy
+
+
+def test_persistence_failure_detail_data_write_gives_guidance():
+    """磁盘满 / 只读等永久写盘失败：可执行指引，不报通用「稍后再试」。"""
+    from utils.errors import MemoryPersistenceError
+    from webapp import server as server_module
+
+    exc = MemoryPersistenceError(
+        "长期记忆写盘失败（数据目录不可写：磁盘空间不足或目录只读）"
+    )
+    detail = server_module._persistence_failure_detail(exc, "rid-9")
+    assert "磁盘空间" in detail and "ALIGO_DATA_DIR" in detail, detail
+    assert "存储暂时不可用" not in detail, detail
+    assert "rid-9" in detail
+    # 状态码仍为 503（部署问题与其它数据目录指引同口径），只是给出原因
+    assert server_module._persistence_failure_status(exc) == 503
 
 
 def test_persistence_detail_prefix_only():

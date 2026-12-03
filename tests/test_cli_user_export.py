@@ -507,6 +507,51 @@ def test_interactive_export_uses_restore_shape_check(monkeypatch, tmp_path):
     print("✓ 交互导出按恢复后形状复核 50MB")
 
 
+def test_interactive_export_rejects_marker_only_quarantine(monkeypatch, tmp_path):
+    """REPL export 在「标记损坏且无可用隔离备份」时拒绝导出。
+
+    存储层的 MemoryPersistenceError 文案把隔离标记文件本身称作「备份」，
+    与 standalone / Web 的拒绝对话矛盾：用户按提示去 user-import 只会
+    得到 JSON 解析失败。统一隔离门禁后必须给出「未找到可用隔离备份」。
+    """
+    from rich.console import Console
+
+    from config import STORAGE_CONFIG
+    from context.long_term_memory import LongTermMemory
+    from utils import exporter as exporter_module
+
+    monkeypatch.setitem(STORAGE_CONFIG, "postgres_dsn", "")
+    marker = tmp_path / "u-marker.json.quarantine"
+    marker.write_text("{trunc", encoding="utf-8")
+
+    monkeypatch.setattr(
+        storage,
+        "create_long_term_memory",
+        # export_memory 传 strict=True（PG 配置时拒绝回退）：JSON 存储没有
+        # 该参数，替身忽略它即可
+        lambda user_id, path, **kwargs: LongTermMemory(user_id, str(tmp_path)),
+    )
+    written: list = []
+    monkeypatch.setattr(
+        exporter_module,
+        "export_files",
+        lambda data, out: written.append(data) or [],
+    )
+    agent = cli.AligoCLI()
+    buffer = io.StringIO()
+    agent.console = Console(file=buffer, force_terminal=False, width=120)
+    agent.user_id = "u-marker"
+    agent.export_memory()
+    output = buffer.getvalue()
+    assert "导出中止" in output, output
+    assert "未找到可用隔离备份" in output, output
+    assert "已隔离备份到" not in output, "不能把隔离标记文件当备份路径展示"
+    assert agent._command_failed is True
+    assert written == [], "损坏状态不能写出空备份"
+    assert marker.exists()
+    print("✓ REPL 导出拒绝仅标记的隔离状态")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -594,6 +639,13 @@ if __name__ == "__main__":
     mp = pytest.MonkeyPatch()
     try:
         test_interactive_export_uses_restore_shape_check(
+            mp, Path(tempfile.mkdtemp())
+        )
+    finally:
+        mp.undo()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_interactive_export_rejects_marker_only_quarantine(
             mp, Path(tempfile.mkdtemp())
         )
     finally:

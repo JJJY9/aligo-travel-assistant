@@ -4876,7 +4876,7 @@ def test_update_memory_normalizes_city_suffix():
         orchestrator._infer_trip_origin(
             "", "杭州市", "2026-03-11", "2026-03-18"
         )
-        == "北京"
+        == ("北京", False)
     )
     print("✓ 城市行政后缀归一，避免重复建档")
 
@@ -5375,6 +5375,83 @@ def test_failed_event_collection_without_entities_reports_unsaved():
     assert len(trips) == 1, trips
     assert "行程" not in orchestrator._last_memory_write_failures
     print("✓ 事项失败未落库时提示用户")
+
+
+def test_trip_origin_inference_read_failure_skips_save():
+    """推断出发地读取失败且本轮无出发地：跳过错位落库并提示。
+
+    空出发地与既有同趟行程身份不等，落库即插入重复行（统计翻倍、
+    日期互相冲突）；「读取失败」必须与「确实没有历史」区分。
+    """
+    memory = _StubMemory()
+    inner = memory.long_term
+    inner.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "杭州",
+            "start_date": "2026-03-11",
+            "end_date": "2026-03-18",
+        }
+    )
+
+    class _ReadFail:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+            self.saves = 0
+
+        def get_trip_history(self, *args, **kwargs):
+            raise RuntimeError("存储冷却中")
+
+        def get_preference(self, *args, **kwargs):
+            raise RuntimeError("存储冷却中")
+
+        def save_trip_history(self, record):
+            self.saves += 1
+            return self._wrapped.save_trip_history(record)
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    wrapper = _ReadFail(inner)
+    memory.long_term = wrapper
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {
+                "status": "success",
+                "data": {
+                    "destination": "杭州",
+                    "start_date": "2026-03-11",
+                    "end_date": "2026-03-18",
+                },
+            },
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {
+                "status": "success",
+                "data": {"itinerary": {"title": "trip"}},
+            },
+        },
+    ]
+    orchestrator._last_memory_write_failures = []
+    orchestrator._update_memory({}, results)
+    assert wrapper.saves == 0, "读取失败时不得落库空出发地"
+    assert "行程" in orchestrator._last_memory_write_failures
+    assert len(inner.get_trip_history(limit=None)) == 1
+
+    # 对照：读取成功且确实无历史 / 无偏好时保持旧行为（空出发地照常落库）
+    memory2 = _StubMemory()
+    orchestrator2 = OrchestrationAgent(agent_registry={}, memory_manager=memory2)
+    orchestrator2._last_memory_write_failures = []
+    orchestrator2._update_memory({}, results)
+    trips2 = memory2.long_term.get_trip_history(limit=None)
+    assert len(trips2) == 1 and trips2[0]["origin"] == ""
+    assert "行程" not in orchestrator2._last_memory_write_failures
+    print("✓ 出发地推断读取失败时跳过落库")
 
 
 class _SlowCheckpointStore:

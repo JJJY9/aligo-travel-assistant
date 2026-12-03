@@ -540,6 +540,7 @@ const els = {
   knowledgeChip: byId("knowledgeChip"),
   kbList: byId("kbList"),
   kbListStatus: byId("kbListStatus"),
+  kbStaleNotice: byId("kbStaleNotice"),
   kbSearch: byId("kbSearch"),
   kbCategoryFilter: byId("kbCategoryFilter"),
   kbMore: byId("kbMore"),
@@ -895,6 +896,30 @@ async function getJSON(url, options, timeoutMs = 120000) {
     if (!response.ok) {
       const error = new Error(await errorMessage(response));
       error.status = response.status;
+      // 机器可读错误码（容量上限 / 并发冲突等 409 细分）与部分成功信号：
+      // 调用方不应解析自然语言 detail 判断失败类别，文案调整会让它们
+      // 把「已写入一部分」当成完全失败。测试替身 / 代理的合成响应可能
+      // 没有 headers：读取失败按「无该头」处理，不能污染原有错误文案
+      const headerValue = (name) => {
+        try {
+          return response.headers ? response.headers.get(name) : null;
+        } catch {
+          return null;
+        }
+      };
+      error.code = headerValue("X-Aligo-Error-Code") || "";
+      error.partial = headerValue("X-Aligo-Partial") === "1";
+      if (error.partial) {
+        const headerCount = (name) => {
+          const raw = headerValue(name);
+          if (raw === null || raw === "") return null;
+          const value = Number(raw);
+          return Number.isFinite(value) ? value : null;
+        };
+        error.created = headerCount("X-Aligo-Created");
+        error.updated = headerCount("X-Aligo-Updated");
+        error.removed = headerCount("X-Aligo-Removed");
+      }
       throw error;
     }
     // 2xx 也可能是非 JSON：session_id=export 会被静态导出路由截获并 200
@@ -2453,9 +2478,13 @@ async function importTripsFromFile(file) {
     } catch (error) {
       const status = Number((error && error.status) || 0);
       const message = String((error && error.message) || error);
-      if (status === 503 && message.includes("导入部分失败")) {
+      if (
+        status === 503 &&
+        ((error && error.partial) || message.includes("导入部分失败"))
+      ) {
         // 服务端逐行提交后中途失败：已提交部分必须对账，否则面板停在
-        // 旧列表。服务端文案已含已提交条数与「可安全重跑」，不再加前缀
+        // 旧列表。服务端文案已含已提交条数与「可安全重跑」，不再加前缀。
+        // 优先用 X-Aligo-Partial 响应头（旧服务端没有该头时回退文本匹配）
         toast(message + switchNote());
         reconcile = true;
       } else if (!status && message.includes("超时")) {
@@ -3071,8 +3100,12 @@ async function _runUserBackupImport(file, targetUser) {
     if (status === 408) {
       // 408 = 请求体读取超时：服务端尚未解析、零写入，可安全重试
       toast("上传超时：备份未写入服务器，请重试（网络较慢时可换更小的备份）");
-    } else if (status === 503 && errorText.startsWith("恢复部分完成")) {
+    } else if (
+      status === 503 &&
+      (error.partial || errorText.startsWith("恢复部分完成"))
+    ) {
       // 批量写入中途失败：部分数据已落库，如实展示服务端文案并刷新视图
+      // （优先用 X-Aligo-Partial 响应头，旧服务端回退文本匹配）
       toast(errorText);
       if (state.userId === targetUser) {
         await Promise.allSettled([
@@ -3813,11 +3846,12 @@ function focusButtonIfBlurred(button) {
 }
 
 async function togglePin(session) {
+  const requestUserId = state.userId;
   try {
     await getJSON(`/api/sessions/${encodeURIComponent(session.session_id)}/pin`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user_id: state.userId, pinned: !session.pinned }),
+      body: JSON.stringify({ user_id: requestUserId, pinned: !session.pinned }),
     });
     toast(session.pinned ? "已取消置顶" : "已置顶会话");
     // 先本地同步置顶位：收尾静默刷新若失败（旧数据保留策略）也必须与
@@ -3831,6 +3865,25 @@ async function togglePin(session) {
     await loadSessions(state.searchQuery, { silentFailure: true });
   } catch (error) {
     const status = Number((error && error.status) || 0);
+    if (status === 404) {
+      // 会话已在其它标签页 / CLI 删除：幽灵行不能继续留在侧栏里
+      // （每次点击都重复失败）。与删除路径同口径先本地移除再静默
+      // 刷新，刷新失败也不残留；迟到 404 不改写切换后账号的列表
+      if (state.userId === requestUserId) {
+        const beforeCount = state.sessions.length;
+        state.sessions = state.sessions.filter(
+          (item) => item.session_id !== session.session_id,
+        );
+        if (state.sessions.length !== beforeCount) {
+          state.sessionTotal = Math.max(0, state.sessionTotal - 1);
+          state.sessionsOffset = Math.max(0, state.sessionsOffset - 1);
+          renderHistory();
+        }
+        toast("会话已不存在，已从列表移除");
+        await loadSessions(state.searchQuery, { silentFailure: true });
+      }
+      return;
+    }
     if (status && status < 500) {
       toast(`操作失败：${error.message}`);
       return;
@@ -3865,13 +3918,14 @@ async function togglePin(session) {
 
 async function toggleArchive(session) {
   const archived = !session.archived;
+  const requestUserId = state.userId;
   try {
     await getJSON(
       `/api/sessions/${encodeURIComponent(session.session_id)}/archive`,
       {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: state.userId, archived }),
+        body: JSON.stringify({ user_id: requestUserId, archived }),
       },
     );
     toast(archived ? "会话已归档" : "会话已恢复");
@@ -3899,12 +3953,35 @@ async function toggleArchive(session) {
     await Promise.all([refresh, refreshStatus({ silentFailure: true })]);
   } catch (error) {
     const status = Number((error && error.status) || 0);
+    if (status === 404) {
+      // 会话已在别处删除：与删除 / 置顶路径同口径移除幽灵行并静默刷新
+      if (state.userId === requestUserId) {
+        const beforeCount = state.sessions.length;
+        state.sessions = state.sessions.filter(
+          (item) => item.session_id !== session.session_id,
+        );
+        if (state.sessions.length !== beforeCount) {
+          state.sessionTotal = Math.max(0, state.sessionTotal - 1);
+          state.sessionsOffset = Math.max(0, state.sessionsOffset - 1);
+          if (session.archived) {
+            // 被移除的是归档视图里的行：同步「已归档（N）」计数
+            state.archivedCount = Math.max(
+              0,
+              Number(state.archivedCount || 0) - 1,
+            );
+            updateArchivedToggle();
+          }
+          renderHistory();
+        }
+        toast("会话已不存在，已从列表移除");
+        await loadSessions(state.searchQuery, { silentFailure: true });
+      }
+      return;
+    }
     if (status && status < 500) {
       toast(`操作失败：${error.message}`);
       return;
     }
-    // 超时 / 5xx：归档可能已生效（生效时该行不在当前列表）。按服务端
-    // 列表 + 状态对账后再给结论，避免用户重复归档 / 恢复
     const reconciled = await loadSessions(state.searchQuery, {
       silentFailure: true,
     });
@@ -4633,13 +4710,14 @@ function startRenameSession(item, session, initialValue) {
       return;
     }
     settled = true;
+    const requestUserId = state.userId;
     try {
       const saved = await getJSON(
         `/api/sessions/${encodeURIComponent(session.session_id)}/title`,
         {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: state.userId, title: value }),
+          body: JSON.stringify({ user_id: requestUserId, title: value }),
         },
       );
       toast(value ? "会话已重命名" : "已恢复自动标题");
@@ -4673,6 +4751,27 @@ function startRenameSession(item, session, initialValue) {
       }
     } catch (error) {
       const status = Number((error && error.status) || 0);
+      if (status === 404) {
+        // 会话已在其它标签页 / CLI 删除：退出编辑态并按删除路径移除
+        // 幽灵行（否则每次重命名都重复失败，直到某次无关刷新）
+        if (input.isConnected) input.remove();
+        if (state.userId === requestUserId) {
+          const beforeCount = state.sessions.length;
+          state.sessions = state.sessions.filter(
+            (item) => item.session_id !== session.session_id,
+          );
+          if (state.sessions.length !== beforeCount) {
+            state.sessionTotal = Math.max(0, state.sessionTotal - 1);
+            state.sessionsOffset = Math.max(0, state.sessionsOffset - 1);
+            renderHistory();
+          }
+          toast("会话已不存在，已从列表移除");
+          await loadSessions(state.searchQuery, { silentFailure: true });
+        } else {
+          toast(`重命名失败：${error.message}`);
+        }
+        return;
+      }
       if (!status || status >= 500) {
         // 超时 / 断连 / 5xx（写入成功但读回失败、或响应在回程丢失）：
         // 标题可能已在服务端保存，不能当作确定失败。刷新列表对账，
@@ -4774,11 +4873,19 @@ async function deleteSession(sessionId) {
     clearDeletedSessionView(sessionId);
     // 先本地移除会话行：随后刷新若失败（旧数据保留策略），不能留下
     // 一条点击后切到「新对话」的幽灵会话
+    const beforeCount = state.sessions.length;
     state.sessions = state.sessions.filter(
       (item) => item.session_id !== sessionId,
     );
-    state.sessionTotal = Math.max(0, state.sessionTotal - 1);
-    state.sessionsOffset = Math.max(0, state.sessionsOffset - 1);
+    // 只有当前列表确实包含这行时才调整总数 / 游标：DELETE 在途期间
+    // 用户改了搜索词 / 切换归档视图并完成新查询时，列表与计数属于新
+    // 查询，已删除的会话不在其中，不能凭旧意图再减一；同查询刷新已把
+    // 该行移除时也不能双重递减。与 toggleArchive 的 beforeCount 守卫
+    // 同口径，交给随后的静默刷新对齐
+    if (state.sessions.length !== beforeCount) {
+      state.sessionTotal = Math.max(0, state.sessionTotal - 1);
+      state.sessionsOffset = Math.max(0, state.sessionsOffset - 1);
+    }
     renderHistory();
     // 静默：收尾刷新失败不能覆盖「会话已删除」的成功提示
     await loadSessions(state.searchQuery, { silentFailure: true });
@@ -7262,6 +7369,14 @@ function startEditPreference(row, type, currentValue) {
     } catch (error) {
       const status = Number((error && error.status) || 0);
       if (status === 409) {
+        if (error && error.code === "capacity") {
+          // 容量上限与乐观并发冲突同为 409：容量只能先删旧偏好，关闭
+          // 编辑器并刷新只会丢弃用户已编辑内容，重试也不会有别的结果
+          settled = false;
+          toast(error.message);
+          input.focus();
+          return;
+        }
         // 打开编辑期间该偏好在其它标签页 / 对话侧被修改（expect 快照
         // 已过期）：不整值覆盖，关闭编辑器并刷新，让用户基于最新列表
         // 重新编辑。保留编辑器会让旧 expect 反复冲突
@@ -7781,6 +7896,7 @@ async function refreshKnowledgeDocuments(
     state.kbLoadedQuery = query;
     state.kbLoadedCategory = category;
     state.kbListFailed = false;
+    setKbStaleNotice(false);
     renderKnowledgeDocuments(data.items || [], false);
     announceKbListSummary();
     // 恢复滚动位置：重建 DOM 后浏览器会把 overflow 容器归零
@@ -7794,7 +7910,13 @@ async function refreshKnowledgeDocuments(
       // 已渲染的列表：内容仍在屏幕上，错误只作为提示；静默刷新（恢复 /
       // 导入 / 删除后的收尾）连 toast 也不弹，避免覆盖操作结果摘要
       if (!silentFailure) toast(error.message);
+      // 列表与新筛选条件不一致时（失败前用户改了搜索词 / 分类），旧结果
+      // 继续显示会冒充新条件的结果：与行程面板「列表为上次结果」同口径
+      setKbStaleNotice(
+        query !== state.kbLoadedQuery || category !== state.kbLoadedCategory,
+      );
     } else {
+      setKbStaleNotice(false);
       els.kbList.textContent = error.message;
       if (els.kbListStatus) els.kbListStatus.textContent = error.message;
       state.kbItems = [];
@@ -7929,6 +8051,20 @@ function announceKbListSummary() {
   // 内容相同不重复播报：刷新 / 翻页频繁触发，重复写入会反复朗读
   if (els.kbListStatus.textContent !== next) {
     els.kbListStatus.textContent = next;
+  }
+}
+
+// 关键词列表刷新失败但保留了上次结果：列表与搜索框 / 分类筛选不再对应，
+// 必须持续标注（toast 2 秒就消失），否则用户把旧结果当成新筛选的结果
+function setKbStaleNotice(active) {
+  if (!els.kbStaleNotice) return;
+  els.kbStaleNotice.hidden = !active;
+  if (active) {
+    const text = "刷新失败，以下为上次筛选的结果";
+    if (els.kbStaleNotice.textContent !== text) {
+      els.kbStaleNotice.textContent = text;
+    }
+    if (els.kbListStatus) els.kbListStatus.textContent = text;
   }
 }
 
@@ -8074,6 +8210,7 @@ async function runSemanticSearch({ silent = false, silentFailure = false } = {})
   const previousSemanticQuery = state.kbSemanticQuery;
   state.kbSemanticMode = true;
   state.kbSemanticQuery = query;
+  setKbStaleNotice(false);
   els.kbSemantic.disabled = true;
   els.kbSemantic.textContent = "检索中…";
   // 语义检索期间隐藏「加载更多」：它属于关键词列表，点击结果不应掺入语义视图
@@ -8940,10 +9077,22 @@ async function addKnowledgeDocument(event) {
     ]);
   } catch (error) {
     if (error && error.status === 409) {
-      // 并发编辑冲突：刷新列表让用户看到库内最新内容；保留表单草稿
-      // （不 reset），用户可对照后重新载入再保存
-      toast(`${error.message}（已刷新列表，可取消后重新编辑）`);
-      refreshKnowledgeDocuments({ silentFailure: true });
+      if (error.code === "capacity") {
+        // 容量上限（需先删除旧片段）：反复重新编辑不可能成功，保留表单
+        // 草稿并如实给出服务端原因（不追加「重新编辑」后缀）
+        toast(error.message);
+        refreshKnowledgeDocuments({ silentFailure: true });
+      } else if (editingId) {
+        // 并发编辑冲突：刷新列表让用户看到库内最新内容；保留表单草稿
+        // （不 reset），用户可对照后重新载入再保存
+        toast(`${error.message}（已刷新列表，可取消后重新编辑）`);
+        refreshKnowledgeDocuments({ silentFailure: true });
+      } else {
+        // 新增路径的 409 只可能是容量上限（POST 不存在并发编辑冲突）：
+        // 旧服务端没有错误码时也不能提示「取消后重新编辑」
+        toast(error.message);
+        refreshKnowledgeDocuments({ silentFailure: true });
+      }
     } else if (error && error.status === 404 && editingId) {
       // 编辑目标已被删除（另一标签页 / 清理重复）：退出编辑态，保留草稿
       toast(`${error.message}（该片段已被删除，已退出编辑，可重新添加）`);
@@ -9219,8 +9368,11 @@ async function importKnowledgeFile() {
       // 「已有知识库导入任务在处理…」）精确对应；本函数只请求知识库导入
       message.includes("导入任务在处理");
     // 只有 PartialImportError（服务端已提交部分批次）才是「已部分写入」的
-    // 503；写锁忙 / 库未初始化 / 集合缺失都在写入前抛出，零写入
-    const partialWrite = status === 503 && message.includes("导入部分失败");
+    // 503；写锁忙 / 库未初始化 / 集合缺失都在写入前抛出，零写入。
+    // 优先用 X-Aligo-Partial 响应头，旧服务端回退文本匹配
+    const partialWrite =
+      status === 503 &&
+      (error.partial || message.includes("导入部分失败"));
     if (imported > 0) {
       toast(`已导入 ${imported} 条后失败：${error.message}（重试会跳过已导入内容）`);
       await Promise.all([
@@ -9874,7 +10026,10 @@ function bindEvents() {
     if (event.key === "Enter" && !isImeConfirmEnter(event)) {
       event.preventDefault();
       clearTimeout(searchTimer);
-      loadSessions(els.historySearch.value, { reset: true });
+      // 与输入防抖路径同口径：有意清空后回车失败不能把旧查询词回滚
+      // 写回输入框（keepCleared），否则用户刚清掉的词又自动恢复
+      const value = els.historySearch.value;
+      loadSessions(value, { reset: true, keepCleared: !value.trim() });
     }
   });
 
@@ -10114,6 +10269,20 @@ function bindEvents() {
           );
           // 去重可能删掉正在编辑的行程：退出编辑态，避免「保存修改」永远 404
           if (removedCount > 0 && state.tripEditingId) resetTripForm();
+          const duplicates = Array.isArray(result.duplicates)
+            ? result.duplicates
+            : [];
+          if (removedCount > 0 && duplicates.length === removedCount) {
+            // 收尾刷新失败会按「保留旧数据」重绘：先按服务端计划把已删除
+            // 的行从本地状态移除（与单条删除 / 知识去重同口径），否则已
+            // 清理的重复行程仍显示在面板里，点击只会以 404 收场。
+            // 计划条数与 removed 不一致（服务端跳过了部分条目）时无法
+            // 确定删了哪些，保持现状等刷新对账，避免隐藏仍在库里的行
+            for (const item of duplicates) {
+              const tripId = item && item.trip_id;
+              if (tripId) forgetTripInLocalState(tripId);
+            }
+          }
           await refreshStatus({ silentFailure: true });
         }
       } catch (error) {

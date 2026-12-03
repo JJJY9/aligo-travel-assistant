@@ -2307,20 +2307,29 @@ class OrchestrationAgent(AgentBase):
         destination: str,
         start_date: str,
         end_date: str | None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         """本轮未抽取到出发地时推断：既有同趟行程的 origin → 常住地偏好。
 
         行程身份包含 origin：以空串落库会把同一趟行程拆成两条（统计 /
         常去目的地翻倍、两条互相报日期冲突，trips-dedupe 因 origin 不同
         也无法归组），因此能从历史或偏好推断时不要用空串。
+
+        返回 ``(origin, degraded)``：``degraded`` 表示读取历史或偏好失败、
+        推断结果不可信（与「确实没有数据」区分）。调用方据此避免把空
+        出发地落库成与既有行程身份不等的重复行。
         """
         if origin:
-            return origin
+            return origin, False
+        degraded = False
         destination = normalize_city(destination)
         want_end = end_date or start_date
         try:
             trips = self.memory_manager.long_term.get_trip_history(limit=None)
-        except Exception:  # noqa: BLE001 - 推断失败退回空串（行为与旧版一致）
+        except Exception as exc:  # noqa: BLE001 - 推断失败退回空串
+            logger.warning(
+                "推断出发地读取历史失败（%s），按无历史处理", type(exc).__name__
+            )
+            degraded = True
             trips = []
         for trip in trips:
             if normalize_city(_trip_field(trip.get("destination"))) != destination:
@@ -2333,12 +2342,17 @@ class OrchestrationAgent(AgentBase):
                 continue
             existing = _trip_field(trip.get("origin"))
             if existing:
-                return existing
+                return existing, degraded
         try:
             home = self.memory_manager.long_term.get_preference("home_location")
-        except Exception:  # noqa: BLE001 - 推断失败退回空串
+        except Exception as exc:  # noqa: BLE001 - 推断失败退回空串
+            logger.warning(
+                "推断出发地读取常住地偏好失败（%s），按无偏好处理",
+                type(exc).__name__,
+            )
+            degraded = True
             home = None
-        return _trip_field(home)
+        return _trip_field(home), degraded
 
     def _record_trip_conflicts(
         self,
@@ -2716,11 +2730,12 @@ class OrchestrationAgent(AgentBase):
                         # 未保存提示，不能静默缺失
                         self._last_memory_write_failures.append("行程")
                     if destination and start_date:
-                        origin = normalize_city(
+                        inferred_origin, origin_read_failed = (
                             self._infer_trip_origin(
                                 origin, destination, start_date, end_date
                             )
                         )
+                        origin = normalize_city(inferred_origin)
                         # 上一轮缺出发地已落库的同趟行程：本轮补出发地时
                         # 按身份（目的地 + 起止日期）找到旧行补齐 origin。
                         # 否则 origin 不同会被当成新行程再插一条，统计与
@@ -2880,6 +2895,16 @@ class OrchestrationAgent(AgentBase):
                             # 重复 trip_id 下的补齐危险已记录：不保存本次
                             # 行程，避免改错既有行或插入重复身份
                             pass
+                        elif origin_read_failed and not origin:
+                            # 出发地推断因存储读取失败而缺失：空出发地与
+                            # 既有同趟行程身份不等，落库即插入一条重复行
+                            # （统计翻倍、日期互相冲突）。本轮跳过保存并
+                            # 明确提示，下一轮读取恢复后可正常补全
+                            logger.warning(
+                                "出发地推断读取失败且本轮无出发地，"
+                                "跳过保存行程以免产生重复行"
+                            )
+                            self._last_memory_write_failures.append("行程")
                         else:
                             try:
                                 trip_id = self.memory_manager.long_term.save_trip_history(
