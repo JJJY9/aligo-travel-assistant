@@ -758,12 +758,33 @@ def test_milvus_lite_faiss_requirement_follows_major_version(monkeypatch):
 def test_dependencies_without_faiss_on_milvus_lite_2(monkeypatch):
     """2.x 安装缺 faiss 不应把 RAG 报成不可用。"""
     import importlib
+    import importlib.util
 
     from utils import doctor as doctor_module
 
-    _fake_rag_present(monkeypatch, hidden={"faiss"})
-    # CI 精简环境不装 pymilvus / milvus-lite（doctor 会对它们做实际 import）：
-    # find_spec 假命中之后仍要让 import 视为成功，才能构造「健康安装」场景
+    # CI 精简环境不装 RAG 依赖：整套子依赖按「已找到」伪造，只缺 faiss，
+    # 才能构造「健康安装」场景；pymilvus / milvus-lite 会被实际 import，
+    # find_spec 假命中之后同样要让 import 视为成功
+    present = {
+        "pymilvus",
+        "sentence_transformers",
+        "milvus_lite",
+        "torch",
+        "transformers",
+        "sklearn",
+        "scipy",
+        "numpy",
+    }
+    real_spec = importlib.util.find_spec
+
+    def fake_spec(name, *args, **kwargs):
+        if name == "faiss":
+            return None
+        if name in present:
+            return object()
+        return real_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     real_import = importlib.import_module
 
     def fake_import(name, *args, **kwargs):
