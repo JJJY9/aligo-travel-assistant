@@ -8873,22 +8873,19 @@ def test_pg_recent_trips_by_date_prefers_departure_date():
 
     def _fetchall(sql, params=None):
         queries.append(" ".join(sql.split()))
-        if "start_date ~" in sql:
-            return [
-                (
-                    1,
-                    "t-recent",
-                    "上海",
-                    "杭州",
-                    "2026-06-01",
-                    None,
-                    "出差",
-                    None,
-                    None,
-                    datetime(2026, 6, 1, 8, 0, 0),
-                )
-            ]
         return [
+            (
+                1,
+                "t-recent",
+                "上海",
+                "杭州",
+                "2026-06-01",
+                None,
+                "出差",
+                None,
+                None,
+                datetime(2026, 6, 1, 8, 0, 0),
+            ),
             (
                 2,
                 "t-old",
@@ -8900,14 +8897,19 @@ def test_pg_recent_trips_by_date_prefers_departure_date():
                 None,
                 None,
                 datetime(2026, 6, 2, 8, 0, 0),
-            )
+            ),
         ]
 
     memory._fetchall = _fetchall  # type: ignore[method-assign]
     trips = memory.get_recent_trips_by_date(2)
     assert [trip["start_date"] for trip in trips] == ["2019-01-01", "2026-06-01"]
     assert trips[-1]["destination"] == "杭州", "最近行程必须取日期最新的"
-    assert any("ORDER BY start_date DESC" in query for query in queries), queries
+    # 一次全量读取后在 Python 侧按 trip_sort_key 复排：SQL 侧不能再用
+    # start_date 前缀 / 字典序预取（带时间后缀等前缀有效但身份无效的行
+    # 会占满候选槽）
+    assert len(queries) == 1, queries
+    assert "ORDER BY id" in queries[0]
+    assert "start_date ~" not in queries[0]
     print("✓ PG 按出发日期取最近行程")
 
 
@@ -9647,11 +9649,8 @@ def test_pg_recent_trips_by_date_includes_legacy_dates_when_iso_pool_full():
     )
 
     def _fetchall(sql, params=None):
-        if "start_date !~" in sql:
-            return [legacy_row]
-        if "start_date ~" in sql:
-            return iso_rows
-        return []
+        # 一次全量读取（与 JSON 后端同集合）；旧格式日期由 Python 排序纳入
+        return [*iso_rows, legacy_row]
 
     memory._fetchall = _fetchall  # type: ignore[method-assign]
     trips = memory.get_recent_trips_by_date(20)
@@ -9659,6 +9658,116 @@ def test_pg_recent_trips_by_date_includes_legacy_dates_when_iso_pool_full():
         "归一日期更新的旧格式行程必须进入最近窗口"
     )
     print("✓ PG 最近行程在 ISO 候选充足时仍纳入旧格式日期")
+
+
+def test_pg_recent_trips_by_date_prefix_invalid_rows_do_not_crowd_window():
+    """前缀成立但身份日期无效的行不能挤掉真实近期行程（与 JSON 同口径）。
+
+    ``2026-12-01T08:00:00`` / ``2026-13-40`` 在 SQL 前缀正则与字典序里
+    排在真实日期之后，旧实现按 ``LIMIT`` 预取时会被它们占满候选槽；
+    全量取回后 ``trip_sort_key`` 把无日期键排最前，最近窗口才能落到
+    真实行程上。
+    """
+    from datetime import datetime
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+    from utils.trip_sort import trip_sort_key
+
+    memory = object.__new__(PostgresLongTermMemory)
+    memory.user_id = "u-trip-prefix-invalid"
+    memory._ensure_trip_uid_column = lambda: None  # type: ignore[method-assign]
+
+    rows = []
+    for index in range(25):
+        day = index % 28 + 1
+        start = (
+            f"2026-12-{day:02d}T08:00:00" if index % 2 else f"2026-13-{day:02d}"
+        )
+        rows.append(
+            (
+                index + 1,
+                f"bad-{index}",
+                "上海",
+                "北京",
+                start,
+                None,
+                None,
+                None,
+                None,
+                datetime(2025, 1, 1, 8, 0, 0),
+            )
+        )
+    rows.extend(
+        [
+            (
+                100,
+                "recent-new",
+                "上海",
+                "杭州",
+                "2026-11-05",
+                None,
+                None,
+                None,
+                None,
+                datetime(2026, 11, 5, 8, 0, 0),
+            ),
+            (
+                101,
+                "recent-old",
+                "上海",
+                "南京",
+                "2026-11-04",
+                None,
+                None,
+                None,
+                None,
+                datetime(2026, 11, 4, 8, 0, 0),
+            ),
+        ]
+    )
+
+    memory._fetchall = (  # type: ignore[method-assign]
+        lambda sql, params=None: list(rows)
+    )
+    trips = memory.get_recent_trips_by_date(20)
+    ids = [trip["trip_id"] for trip in trips]
+    assert "recent-new" in ids and "recent-old" in ids, (
+        f"真实近期行程被前缀无效行挤出窗口：{ids}"
+    )
+    assert ids[-1] == "recent-new", "窗口尾部应为出发日期最新的行程"
+    # 与 JSON 后端同一排序键时的集合一致性（取尾部 limit 条）
+    expected = sorted(
+        (
+            {
+                "trip_id": row[1],
+                "origin": row[2],
+                "destination": row[3],
+                "start_date": row[4],
+                "end_date": row[5],
+                "purpose": row[6],
+                "timestamp": row[9].isoformat(),
+            }
+            for row in rows
+        ),
+        key=trip_sort_key,
+    )[-20:]
+    assert ids == [item["trip_id"] for item in expected]
+
+    # 反向：有效行程少于 limit 时无日期行仍要入窗（不能按空键提前剔除）
+    memory._fetchall = (  # type: ignore[method-assign]
+        lambda sql, params=None: [
+            rows[-2],
+            rows[-1],
+            (200, "nodate-1", "上海", "成都", "", None, None, None, None,
+             datetime(2026, 1, 1, 8, 0, 0)),
+            (201, "nodate-2", "上海", "成都", None, None, None, None, None,
+             datetime(2026, 1, 2, 8, 0, 0)),
+            (202, "nodate-3", "上海", "成都", "not-a-date", None, None, None,
+             None, datetime(2026, 1, 3, 8, 0, 0)),
+        ]
+    )
+    assert len(memory.get_recent_trips_by_date(20)) == 5
+    print("✓ PG 最近行程不被前缀无效行挤占窗口")
 
 
 def test_pg_export_snapshot_reconnects_under_conn_lock():

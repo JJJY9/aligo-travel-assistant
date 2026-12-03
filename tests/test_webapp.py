@@ -9935,6 +9935,66 @@ def test_ics_export_reports_skipped_dateless_trips():
         _cleanup(user_id)
 
 
+def test_ics_export_over_limit_counts_events_not_trips(monkeypatch):
+    """ICS 回导上限按事件数判定：缺日期行程多时不能对可回导文件报假阳性。"""
+    from webapp import server as server_module
+
+    user_id = _unique_user("web_test_ics_event_limit")
+    dated = [
+        {
+            "origin": "北京",
+            "destination": f"城市{i % 40}",
+            "start_date": f"2026-11-{(i % 28) + 1:02d}",
+            "end_date": None,
+            "purpose": "出差",
+        }
+        for i in range(900)
+    ]
+    undated = [
+        {
+            "origin": "北京",
+            "destination": f"待定{i}",
+            "start_date": "",
+            "end_date": "",
+            "purpose": "待定",
+        }
+        for i in range(4201)
+    ]
+    trips = dated + undated
+
+    class _TripStore:
+        def get_trip_history(self, limit=None):
+            return list(trips)
+
+    monkeypatch.setattr(
+        server_module, "_open_long_term", lambda uid, *a, **k: _TripStore()
+    )
+    monkeypatch.setattr(server_module, "_close_long_term", lambda store: None)
+    try:
+        for path, extra in (
+            ("/api/trips/calendar", {}),
+            ("/api/trips/export", {"format": "ics"}),
+        ):
+            response = _client().get(
+                path, params={"user_id": user_id, **extra}
+            )
+            assert response.status_code == 200, response.text
+            assert response.headers.get("x-aligo-export-over-limit") is None, (
+                path,
+                "事件数 900 未超 5000，不能提示回导会被整份拒绝",
+            )
+            assert response.headers.get("x-aligo-export-skipped") == "4201"
+        # CSV 导入上限按解析行数：5101 行仍应报 rows，不能误改
+        csv = _client().get(
+            "/api/trips/export", params={"user_id": user_id, "format": "csv"}
+        )
+        assert csv.status_code == 200
+        assert csv.headers.get("x-aligo-export-over-limit") == "rows"
+        print("✓ ICS 导出回导上限按事件数而非行程条数")
+    finally:
+        _cleanup(user_id)
+
+
 def test_trips_export_reports_truncated_end_and_unimportable():
     """返程日期无法解析 / 回导会被拒绝的数据：Web 导出用响应头提前提示。"""
     from context.storage import create_long_term_memory

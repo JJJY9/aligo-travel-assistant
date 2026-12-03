@@ -1206,7 +1206,14 @@ def test_history_empty_state_when_all_archived():
     assert data["no_archived"]["text"] == "还没有历史对话", data
     assert data["search"]["text"] == "没有匹配的对话", data
     assert data["archived_view"]["text"] == "还没有归档的会话", data
-    print("✓ 全部归档时空态文案与播报一致")
+    refreshed = data["count_refresh"]
+    assert refreshed["signatureChanged"] is True, (
+        "仅归档计数变化也必须改变渲染签名"
+    )
+    assert "已归档 1 条" in refreshed["text"], refreshed
+    assert refreshed["status"] == refreshed["text"], refreshed
+    assert refreshed["chip"] == "已归档（1）", refreshed
+    print("✓ 全部归档时空态文案与播报一致（含仅计数变化）")
 
 
 def test_sse_eof_tail_frame_is_dispatched():
@@ -1360,6 +1367,27 @@ def test_kb_search_state_machine():
     print("✓ 知识库搜索状态机（429 / 分页对齐 / 重试 / 输入法）")
 
 
+def test_kb_load_more_reconciles_total_drift():
+    """知识库加载更多：total 漂移 / 同 total 窗口后移时整窗重取，
+    按钮显隐同时看条目数（否则列表仍缺项却隐藏按钮）。"""
+    data = _run_harness("kbPaginationDrift")
+    assert data["initialHidden"] is False, data
+    drift = data["afterDrift"]
+    assert drift["total"] == 51 and drift["items"] == 20, drift
+    assert drift["offset"] == 20, "漂移后不能按旧游标前进，应整窗重取"
+    assert drift["hidden"] is False, "20/51 时加载更多必须可见"
+    assert "offset=0" in data["driftUrl"], data
+    shift = data["afterShift"]
+    assert shift["total"] == 40 and shift["items"] == 20, shift
+    assert shift["offset"] == 20, "同 total 窗口后移后应整窗重取"
+    assert shift["hidden"] is False, shift
+    assert data["partialHidden"] is False, (
+        "offset 到 total 但条目不足时按钮不能隐藏"
+    )
+    assert data["fullHidden"] is True, "条目已满时才隐藏按钮"
+    print("✓ 知识库加载更多对账 total 漂移并兜底按钮显隐")
+
+
 def test_error_semantics_and_recovery_r111():
     """错误语义与失败恢复跨层一致性的前端部分（第 111 轮复审）。"""
     data = _run_harness("errorSemanticsR111")
@@ -1418,6 +1446,13 @@ def test_error_semantics_and_recovery_r111():
     assert dedupe["allIds"] == ["trip_1", "trip_3"], dedupe
     assert dedupe["count"] == 2 and dedupe["allTotal"] == 2, dedupe
     assert dedupe["refreshes"] == 1, dedupe
+
+    # 计划含同 trip_id 多副本：跳过本地移除，不能抹掉服务端保留行
+    same_id = data["tripDedupeSameId"]
+    assert same_id["tripIds"] == ["trip_1", "trip_2", "trip_2", "trip_2"], same_id
+    assert same_id["allIds"] == ["trip_1", "trip_2", "trip_2", "trip_2"], same_id
+    assert same_id["count"] == 4 and same_id["allTotal"] == 4, same_id
+    assert same_id["refreshes"] == 1, "仍要触发收尾刷新对账"
 
     # 部分成功响应头：文案被改也按部分写入对账并刷新
     partial = data["partialImportHeader"]
@@ -1591,6 +1626,7 @@ def test_knowledge_group_delete_syncs_local_rows_on_refresh_failure():
     assert removed == {"10": True, "9": True, "8": True, "5": False}, data
     assert data["items"] == [5], data
     assert data["total"] == 1, data
+    assert data["offset"] == 1, "本地删除后游标要随已渲染前缀回收"
     assert data["note"] == "共 1 条，已显示 1 条", data
     print("✓ 整组删除本地同步同组分片（刷新失败无幽灵行）")
 
@@ -1602,6 +1638,7 @@ def test_kb_dedupe_success_removes_rows_locally():
     assert removed == {"3": False, "2": True, "1": True}, data
     assert data["items"] == [3], data
     assert data["total"] == 1, data
+    assert data["offset"] == 1, "去重本地移除后游标要随已渲染前缀回收"
     assert data["note"] == "共 1 条，已显示 1 条", data
     assert "已清理 2 条" in data["result"], data
     print("✓ 清理重复后本地移除已删行（刷新失败仍可操作）")
@@ -2920,6 +2957,7 @@ if __name__ == "__main__":
     test_retry_checks_turn_persisted_first()
     test_download_suppresses_concurrency_and_times_out()
     test_kb_search_state_machine()
+    test_kb_load_more_reconciles_total_drift()
     test_kb_semantic_refresh_quiet_keeps_mode()
     test_kb_category_change_keeps_unsubmitted_query()
     test_kb_import_busy_not_reported_as_partial_write()

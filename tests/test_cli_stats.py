@@ -204,6 +204,36 @@ def test_stats_archived_dedupes_equivalent_ids(monkeypatch):
     print("✓ stats 归档按字符串去重计数")
 
 
+def test_stats_archived_strips_whitespace_refs(monkeypatch):
+    """历史脏归档条目 " s1 " 按 strip 后计一次（与面板 / CLI sessions 同口径）。"""
+    store = _FakeStore(
+        history=[_message("s1")], archived=[" s1 ", "s1"]
+    )
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    code, out = _run("u-stats", as_json=True)
+    assert code == 0
+    data = json.loads(out)
+    assert data["sessions"]["archived"] == 1, data
+    print("✓ stats 归档计数 strip 首尾空白")
+
+
+def test_stats_archived_skips_none_refs(monkeypatch):
+    """None 归档条目不能折成 "None" 误配真实会话（与 Web _id_set 一致）。"""
+    store = _FakeStore(
+        history=[_message("None")], archived=[None]
+    )
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    code, out = _run("u-stats", as_json=True)
+    assert code == 0
+    data = json.loads(out)
+    assert data["sessions"]["archived"] == 0, data
+    print("✓ stats 归档计数跳过 None")
+
+
 def test_stats_empty_and_failures(monkeypatch):
     store = _FakeStore()
     monkeypatch.setattr(
@@ -421,6 +451,16 @@ if __name__ == "__main__":
     _mp = pytest.MonkeyPatch()
     try:
         test_stats_corrupt_backup_without_path_is_null(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_stats_archived_strips_whitespace_refs(_mp)
+    finally:
+        _mp.undo()
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_stats_archived_skips_none_refs(_mp)
     finally:
         _mp.undo()
     test_stats_today_argument_parse()

@@ -3508,11 +3508,14 @@ class PostgresLongTermMemory:
         """按出发日期取最近 ``limit`` 条行程。
 
         存储按插入序保存（``ORDER BY id``），备份恢复会把旧行程追加到表
-        尾：直接按插入序取尾部会漏掉/挤掉真实近期行程。先按 ISO 出发日期
-        取头部候选（覆盖常规数据），再**无条件**补取一段有界的非 ISO /
-        空日期行（备份保真保留的 ``2026/3/12`` / ``2026年3月12日`` 不在
-        ISO 正则候选里，候选充足时也必须合并，否则它们永远不会进入窗口），
-        最后在 Python 侧用与 JSON 后端同一的归一排序键复排取最近窗口。
+        尾：直接按插入序取尾部会漏掉/挤掉真实近期行程，因此全量取回后在
+        Python 侧用与 JSON 后端同一的归一排序键复排取最近窗口。
+
+        不能在 SQL 侧按 ``start_date`` 前缀 / 字典序预取候选：前缀成立
+        但身份日期无效的行（``2026-03-12T10:00:00``、``2026-13-01``）在
+        SQL 里参与排序却会被 ``normalized_date_key`` 当成无日期排到最前，
+        候选槽被占满时真实近期行程会被挤出窗口，与 JSON 后端集合分叉。
+        单账号行程有 ``MAX_TOTAL_TRIPS`` 上限（5000），全量读取可接受。
         """
         if not limit or limit <= 0:
             return self.get_trip_history(limit=None)
@@ -3522,27 +3525,7 @@ class PostgresLongTermMemory:
             "purpose, session_id, uid_token, created_at "
             "FROM aligo_trips WHERE user_id = %s"
         )
-        rows = self._fetchall(
-            base
-            + " AND start_date ~ '^\\d{4}-\\d{2}-\\d{2}'"
-            # 同日行程超过 limit 时按 (created_at, trip_id) 选取，与
-            # trip_sort_key 的第二、三键同口径，避免按 id 选人造成
-            # 两后端「最近行程」集合分叉
-            + " ORDER BY start_date DESC, created_at DESC, trip_id DESC LIMIT %s",
-            (self.user_id, limit),
-        )
-        # 非 ISO / 空日期行无条件补取（有界）：只补「候选不足」时会让
-        # 已有 >= limit 条 ISO 行程的账号永远看不到斜杠 / 中文日期的近期
-        # 行程，而 JSON 后端能排序纳入
-        extra = self._fetchall(
-            base
-            + " AND (start_date IS NULL"
-            + " OR start_date !~ '^\\d{4}-\\d{2}-\\d{2}')"
-            + " ORDER BY id DESC LIMIT %s",
-            (self.user_id, max(limit * 10, 200)),
-        )
-        seen = {row[0] for row in rows}
-        rows.extend(row for row in extra if row[0] not in seen)
+        rows = self._fetchall(base + " ORDER BY id", (self.user_id,))
 
         records: list[dict[str, Any]] = []
         for (

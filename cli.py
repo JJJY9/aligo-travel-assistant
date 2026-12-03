@@ -4491,8 +4491,15 @@ def run_stats_standalone(
 
     # 与面板 archived_count 同口径：只统计仍有消息的归档会话，幽灵归档
     # （会话已删 / 从未落库）不计入，否则统计永久偏大且 CLI 无法清理；
-    # 重复条目（整数 42 与字符串 "42" 并存）按字符串去重只计一次
-    archived_alive = {str(sid) for sid in archived if str(sid) in session_ids}
+    # 重复条目（整数 42 与字符串 "42" 并存）按字符串去重只计一次。
+    # 首尾空白 strip 与 _session_summaries / session-show / Web _id_set
+    # 一致（历史脏条目 " s1 " 在存储层也按已归档处理）；None 跳过，
+    # 不能把 None 折成 "None" 误配真实会话
+    archived_alive = {
+        text
+        for sid in archived
+        if sid is not None and (text := str(sid).strip()) in session_ids
+    }
     travel = summarize_travel(trips, today=today)
     # 与面板 / 状态接口同口径：null / 空白 / 全空列表与不可寻址脏键
     # 不计入偏好条数（与 webapp 的 /api/status 同一函数）

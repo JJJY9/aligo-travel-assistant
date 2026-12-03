@@ -1808,6 +1808,108 @@ async function scenarioKbSearchFlow(source) {
   };
 }
 
+async function scenarioKbPaginationDrift(source) {
+  // 知识库「加载更多」的集合对账：total 漂移 / 同 total 窗口后移时整窗
+  // 重取；按钮显隐必须同时看条目数，不能只看 offset（否则列表仍缺项却
+  // 隐藏「加载更多」）
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const rows = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `${prefix}${i}`,
+      content: `${prefix}${i}`,
+      metadata: {},
+    }));
+  run(`
+    els.kbList = {
+      textContent: "",
+      innerHTML: "",
+      scrollTop: 0,
+      children: [],
+      querySelector: () => null,
+      prepend() {},
+      appendChild() {},
+      focus() {},
+    };
+    els.kbMore = { hidden: true, disabled: false, focus() {} };
+    els.kbListStatus = { textContent: "" };
+    globalThis.__renders = 0;
+    renderKnowledgeDocuments = (items, append) => {
+      __renders += 1;
+      if (!append) {
+        state.kbItems = items.map((doc) => doc.id);
+        return;
+      }
+      const seen = new Set(state.kbItems.map((id) => String(id)));
+      for (const doc of items) seen.add(String(doc.id));
+      state.kbItems = Array.from(seen);
+    };
+    refreshKnowledgeCategories = () => {};
+    announceKbListSummary = () => {};
+    state.kbQuery = "";
+    state.kbCategory = "";
+    state.kbLoadedQuery = "";
+    state.kbLoadedCategory = "";
+    state.kbSemanticMode = false;
+    state.kbListLoading = false;
+    state.kbItems = [];
+    for (let i = 0; i < 20; i += 1) state.kbItems.push("d-" + i);
+    state.kbOffset = 20;
+    state.kbTotal = 50;
+    updateKnowledgeMore();
+  `);
+  const initialHidden = run("els.kbMore.hidden");
+
+  // 1) total 漂移（其它标签页新增 1 条）：不能追加，必须整窗重取
+  run("loadMoreKnowledgeDocuments();");
+  const driftRequest = await waitRequest(env);
+  driftRequest.resolve({ total: 51, items: rows("d-", 20) });
+  const driftRefresh = await waitRequest(env);
+  driftRefresh.resolve({ total: 51, items: rows("d-", 20) });
+  await tick();
+  const afterDrift = run(
+    '({ items: state.kbItems.length, offset: state.kbOffset, total: state.kbTotal, hidden: els.kbMore.hidden })'
+  );
+  const driftUrl = String(driftRefresh.args[0] || "");
+
+  // 2) total 不变但窗口整体后移（一增一删）：本页全被去重吞掉，游标
+  //    已到 total 而条目不足——同样整窗重取而不是隐藏按钮
+  run(`
+    state.kbItems = [];
+    for (let i = 0; i < 20; i += 1) state.kbItems.push("d-" + i);
+    state.kbOffset = 20;
+    state.kbTotal = 40;
+    state.kbListLoading = false;
+    els.kbMore.hidden = false;
+    loadMoreKnowledgeDocuments();
+  `);
+  const shiftRequest = await waitRequest(env);
+  shiftRequest.resolve({ total: 40, items: rows("d-", 20) });
+  const shiftRefresh = await waitRequest(env);
+  shiftRefresh.resolve({ total: 40, items: rows("d-", 20) });
+  await tick();
+  const afterShift = run(
+    '({ items: state.kbItems.length, offset: state.kbOffset, total: state.kbTotal, hidden: els.kbMore.hidden })'
+  );
+
+  // 3) 按钮显隐兜底：offset 已到 total 但条目不足时仍要可见
+  run(
+    'state.kbItems = new Array(20).fill("x"); state.kbOffset = 40; state.kbTotal = 40; updateKnowledgeMore();'
+  );
+  const partialHidden = run("els.kbMore.hidden");
+  run('state.kbItems = new Array(40).fill("y"); updateKnowledgeMore();');
+  const fullHidden = run("els.kbMore.hidden");
+  return {
+    initialHidden,
+    afterDrift,
+    driftUrl,
+    afterShift,
+    partialHidden,
+    fullHidden,
+  };
+}
+
+
 async function scenarioRetryGuard(source) {
   const env = buildEnv(source);
   const run = (code) => runIn(env, code);
@@ -3202,6 +3304,7 @@ async function scenarioKbDeleteGroupGhost(source) {
     confirm = () => true;
     state.kbItems = [10, 9, 8, 5];
     state.kbTotal = 4;
+    state.kbOffset = 4;
     state.kbQuery = "";
     state.kbDeleting = new Set();
     refreshKnowledge = async () => {};
@@ -3218,6 +3321,7 @@ async function scenarioKbDeleteGroupGhost(source) {
     removed: env.__rows.map((row) => [row.dataset.id, row.removed]),
     items: run("state.kbItems.slice()"),
     total: run("state.kbTotal"),
+    offset: run("state.kbOffset"),
     note: run("__note.textContent"),
     toasts: run("__toasts.slice()"),
   };
@@ -3259,6 +3363,7 @@ async function scenarioKbDedupeLocalRemoval(source) {
     state.kbEditingId = null;
     state.kbItems = [3, 2, 1];
     state.kbTotal = 3;
+    state.kbOffset = 3;
     state.kbQuery = "";
     refreshKnowledge = async () => {};
     refreshKnowledgeDocuments = async () => {};
@@ -3280,6 +3385,7 @@ async function scenarioKbDedupeLocalRemoval(source) {
     removed: env.__rows.map((row) => [row.dataset.id, row.removed]),
     items: run("state.kbItems.slice()"),
     total: run("state.kbTotal"),
+    offset: run("state.kbOffset"),
     note: run("__note.textContent"),
     result: run("els.kbEvalResult.textContent"),
   };
@@ -3893,11 +3999,53 @@ async function scenarioHistoryEmptyArchived(source) {
       status: els.historyStatus.textContent,
     };
   })()`);
+  const countRefresh = await run(`(async () => {
+    state.sessions = [];
+    state.sessionTotal = 0;
+    state.showArchived = false;
+    state.searchQuery = "";
+    state.sessionsLoadedQuery = "";
+    state.sessionsLoadedArchived = false;
+    state.archivedMatches = 0;
+    state.archivedCount = 2;
+    els.history = document.createElement("div");
+    // 桩的 querySelector 默认返回新节点：让它按真实 DOM 语义找到空态节点，
+    // 才能观察 updateArchivedToggle 对空态文案的原地刷新
+    els.history.querySelector = (selector) => {
+      if (selector === ".history-empty") {
+        return (
+          els.history.children.find(
+            (n) => n && String(n.className || "").includes("history-empty"),
+          ) || null
+        );
+      }
+      return null;
+    };
+    els.historyStatus = { textContent: "" };
+    renderHistory = __origRenderHistory;
+    renderHistory();
+    const before = historyRenderSignature();
+    state.archivedCount = 1;
+    const after = historyRenderSignature();
+    // 恢复旧值模拟 /api/status 携带新计数到达 updateArchivedToggle
+    state.archivedCount = 2;
+    updateArchivedToggle(1);
+    const empty = els.history.children.find(
+      (n) => n && String(n.className || "").includes("history-empty"),
+    );
+    return {
+      signatureChanged: before !== after,
+      text: empty ? empty.textContent : "",
+      status: els.historyStatus.textContent,
+      chip: els.archivedLabel.textContent,
+    };
+  })()`);
   return {
     all_archived: await renderOnce(3, false, ""),
     no_archived: await renderOnce(0, false, ""),
     search: await renderOnce(3, false, "行程"),
     archived_view: await renderOnce(3, true, ""),
+    count_refresh: countRefresh,
   };
 }
 
@@ -9697,6 +9845,56 @@ async function scenarioErrorSemanticsR111(source) {
       refreshes: __refreshCalls,
     })`);
   }
+  // (i2) 行程去重计划含同 trip_id 多副本（旧版本按长度重算编号产生的
+  // 同内容副本）：无法逐行对齐保留行，必须跳过本地移除交给刷新对账，
+  // 不能把服务端保留的那一行也抹掉或让 tripsAllTotal 少减
+  {
+    const { run } = runEnv();
+    run(`
+      state.userId = "u1";
+      state.tripEditingId = null;
+      state.tripsExpanded = false;
+      const sameIdTrips = [
+        { trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01" },
+        { trip_id: "trip_2", origin: "北京", destination: "杭州", start_date: "" },
+        { trip_id: "trip_2", origin: "北京", destination: "杭州", start_date: "" },
+        { trip_id: "trip_2", origin: "北京", destination: "杭州", start_date: "" },
+      ];
+      state.tripsAll = sameIdTrips.map((item) => ({ ...item }));
+      state.tripsAllTotal = 4;
+      state.status = {
+        trip_count: 4,
+        preferences: {},
+        trips: sameIdTrips.map((item) => ({ ...item })),
+      };
+      globalThis.__refreshCalls = 0;
+      refreshStatus = async () => { __refreshCalls += 1; return false; };
+      renderOverview = () => {};
+      bindEvents();
+      globalThis.__pendingReq = [];
+      getJSON = (url, options) => new Promise((resolve, reject) => {
+        __pendingReq.push({ url, options, resolve, reject });
+      });
+    `);
+    run("els.tripsDedupe.click();");
+    await tick();
+    run('__pendingReq[0].resolve({ would_remove: 2, ambiguous_ids: [] });');
+    await tick();
+    run(
+      '__pendingReq[1].resolve({ removed: 2, duplicates: [{ trip_id: "trip_2" }, { trip_id: "trip_2" }] });'
+    );
+    for (let i = 0; i < 30; i += 1) {
+      await tick();
+      if (!run("els.tripsDedupe.disabled")) break;
+    }
+    out.tripDedupeSameId = run(`({
+      tripIds: state.status.trips.map((item) => item.trip_id),
+      allIds: state.tripsAll.map((item) => item.trip_id),
+      count: state.status.trip_count,
+      allTotal: state.tripsAllTotal,
+      refreshes: __refreshCalls,
+    })`);
+  }
   // (j) 行程导入：X-Aligo-Partial 头（文案被改）也按部分写入对账并刷新
   {
     const { run } = runEnv();
@@ -9790,6 +9988,8 @@ async function main() {
     payload = await scenarioSessionSearchFailure(source);
   } else if (scenario === "kbSearchFlow") {
     payload = await scenarioKbSearchFlow(source);
+  } else if (scenario === "kbPaginationDrift") {
+    payload = await scenarioKbPaginationDrift(source);
   } else if (scenario === "kbSemanticRefreshQuiet") {
     payload = await scenarioKbSemanticRefreshQuiet(source);
   } else if (scenario === "kbCategoryDraft") {
