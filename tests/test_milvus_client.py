@@ -442,6 +442,56 @@ def test_lock_probe_detects_and_releases(monkeypatch):
     print("✓ LOCK 探测：持有为 True、释放为 False")
 
 
+def test_cooldown_rebuild_keeps_pymilvus_message(monkeypatch):
+    """冷却期重建 MilvusException 子类必须用 message 关键字。
+
+    pymilvus 的 ConnectionConfigException 签名是 (code, message)：位置传参
+    会把描述文本塞进 code、message 变空串，冷却期内用户只看到空错误。
+    """
+    from utils import milvus_client as mc
+
+    pymilvus = pytest.importorskip("pymilvus")
+    kind = pymilvus.exceptions.ConnectionConfigException
+    db_path = "rebuild-test.db"
+    try:
+        with mc._LOCK:
+            mc._FAILED_UNTIL[db_path] = mc.time.monotonic() + 60
+            mc._LAST_ERRORS[db_path] = (kind, "知识库正被另一个进程使用")
+            exc = mc._cached_error_locked(db_path)
+        assert isinstance(exc, kind)
+        assert "知识库正被另一个进程使用" in str(exc)
+        assert not isinstance(exc.code, str), "描述文本不能落进 code 字段"
+    finally:
+        with mc._LOCK:
+            mc._FAILED_UNTIL.pop(db_path, None)
+            mc._LAST_ERRORS.pop(db_path, None)
+    print("✓ 冷却期重建异常保留 message")
+
+
+def test_has_cached_client_reflects_cache(monkeypatch):
+    """has_cached_milvus_client 只在缓存命中时为 True（重连路径据此决定
+    是否 reset；连接从未成功时 reset 会清掉失败冷却）。"""
+    from utils import milvus_client as mc
+
+    path = "cached-check.db"
+    assert mc.has_cached_milvus_client(path) is False
+
+    class _Client:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mc, "_create_client", lambda _path: _Client())
+    try:
+        mc.get_milvus_client(path)
+        assert mc.has_cached_milvus_client(path) is True
+        mc.reset_milvus_client(path)
+        assert mc.has_cached_milvus_client(path) is False
+    finally:
+        mc.reset_milvus_client(path)
+        mc.shutdown_milvus_clients()
+    print("✓ has_cached_milvus_client 跟随缓存状态")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -469,6 +519,8 @@ if __name__ == "__main__":
         test_milvus_locked_error_has_actionable_message,
         test_lock_probe_detects_and_releases,
         test_reset_and_shutdown_release_local_server,
+        test_cooldown_rebuild_keeps_pymilvus_message,
+        test_has_cached_client_reflects_cache,
     ):
         mp = pytest.MonkeyPatch()
         try:

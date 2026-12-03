@@ -88,8 +88,44 @@ def _dependency_install_command(force: bool = False) -> str:
         return "pip install -r requirements.txt"
 
 
+def _milvus_lite_needs_faiss() -> bool:
+    """已安装的 milvus-lite 是否要求 faiss。
+
+    3.x（Windows 唯一可用分支）的元数据硬依赖 faiss-cpu；2.x 的合法安装
+    不要求 faiss，按平台写死要求会把健康的 Linux 部署误报为 RAG 不可用。
+    版本无法解析时按旧行为（要求）处理。
+    """
+    try:
+        import importlib.metadata as metadata
+
+        major = int(str(metadata.version("milvus-lite")).split(".", 1)[0])
+    except Exception:  # noqa: BLE001 - 元数据缺失 / 损坏按保守要求
+        return True
+    return major >= 3
+
+
+def _check_timezone_data() -> CheckResult:
+    """功能探测时区数据库（zoneinfo / tzdata）。
+
+    缺 tzdata 时 ICS 导入的 ``TZID`` 会被静默按浮动时间处理，行程可能
+    记错一天；依赖已声明，这里给出可操作的安装提示而不是等用户发现。
+    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo("UTC")
+    except Exception as exc:  # noqa: BLE001 - 缺库本身就是检查结果
+        return CheckResult(
+            "时区数据",
+            STATUS_WARN,
+            f"时区数据库不可用（{str(exc)[:80]}）；ICS 导入的 TZID 会按浮动"
+            "时间处理（pip install tzdata）",
+        )
+    return CheckResult("时区数据", STATUS_OK, "zoneinfo / tzdata 可用")
+
+
 def check_dependencies() -> list[CheckResult]:
-    """检查核心依赖与 RAG 可选依赖。"""
+    """检查核心依赖、RAG 可选依赖与时区数据。"""
     core = {
         "agentscope": "agentscope",
         "rich": "rich",
@@ -161,7 +197,11 @@ def check_dependencies() -> list[CheckResult]:
                 "sklearn",
                 "scipy",
             ),
-            "milvus-lite": ("numpy", "faiss"),
+            # faiss 只在已安装的 milvus-lite 3.x 里是硬依赖（见
+            # _milvus_lite_needs_faiss），2.x 的合法安装不带也不缺
+            "milvus-lite": (
+                ("numpy", "faiss") if _milvus_lite_needs_faiss() else ("numpy",)
+            ),
         }
         broken_rag.extend(
             f"{pkg}（缺少 {missing}）"
@@ -179,15 +219,17 @@ def check_dependencies() -> list[CheckResult]:
                 + f"（RAG 功能不可用；{_dependency_install_command(force=True)}）",
             )
         else:
+            probed = "torch / transformers / scikit-learn / scipy / numpy"
+            if _milvus_lite_needs_faiss():
+                probed += " / faiss"
             rag_result = CheckResult(
                 "RAG 依赖",
                 STATUS_OK,
                 "pymilvus / sentence-transformers / milvus-lite 已找到"
-                "（子依赖 torch / transformers / scikit-learn / scipy / "
-                "numpy / faiss 探测通过）",
+                f"（子依赖 {probed} 探测通过）",
             )
 
-    return [core_result, rag_result]
+    return [core_result, rag_result, _check_timezone_data()]
 
 
 def _redact_secret(text: object) -> str:

@@ -193,6 +193,9 @@ def _get_redis_client(url: str, force: bool = False, wait: bool = True):
         try:
             import redis
         except ImportError:
+            # 缺 redis 包时同样进入失败冷却：否则每个回合都重新 import 并
+            # 打一条 WARNING（冷却到期后自动重探，装好即可恢复）
+            _mark_failed(f"redis:{url}")
             logger.warning("redis 未安装，短期记忆回退为进程内实现")
             return None
         try:
@@ -613,10 +616,12 @@ def reset_failure_cache() -> None:
 def _probe_postgres_backend(dsn: str) -> bool:
     """只读探测 PostgreSQL 连通性（不建表），供从未创建过长期记忆时上报。
 
-    与 ``create_long_term_memory`` 共用失败冷却：探测失败后 60 秒内健康 /
-    指标请求直接按回退上报，不再重复连接；探测成功写入 ``_ACTUAL_BACKEND``。
+    与 ``create_long_term_memory`` 用各自的失败冷却键：健康 / 指标轮询
+    的探测失败不能把真正的记忆写入一起推入冷却（探测用的只读连接失败
+    时，写入路径的首个请求仍应有机会自行建立连接）；探测成功写入
+    ``_ACTUAL_BACKEND``。
     """
-    key = f"postgres:{dsn}"
+    key = f"postgres-probe:{dsn}"
     with _pg_probe_lock:
         if _failed_recently(key):
             return False

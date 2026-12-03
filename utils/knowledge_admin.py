@@ -1397,10 +1397,13 @@ def update_document(
             # （TTL 只兜底其它进程）
             _invalidate_hybrid_cache()
             if failed_compensation:
+                from utils.skill_paths import cli_command_prefix
+
                 raise RuntimeError(
                     "更新失败且补偿删除未完成，残留分片 "
                     f"{failed_compensation}：请稍后重试，或运行 "
-                    f"`python cli.py kb-delete <id> --group` 删除整组后重新添加"
+                    f"`{cli_command_prefix()} kb-delete <id> --group` "
+                    "删除整组后重新添加"
                     "（kb-dedupe 不处理组内分片）"
                 ) from original
             raise

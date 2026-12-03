@@ -305,6 +305,66 @@ def test_empty_env_override_disables_bundled_skills(monkeypatch):
     print("✓ 空 ALIGO_SKILLS_DIR 按整目录替换（0 技能）")
 
 
+def test_dependency_install_command_wheel_uses_direct_url(monkeypatch):
+    """wheel 安装的依赖修复命令还原 direct_url.json 的本地 wheel 来源，
+    来源不可知时提示从 Releases 下载（发行包不在 PyPI）。"""
+    from utils import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "is_source_checkout", lambda *a, **k: False)
+
+    monkeypatch.setattr(
+        skill_paths,
+        "_wheel_reinstall_target",
+        lambda: r"D:\Downloads\aligo_travel_assistant-1.6.0-py3-none-any.whl",
+    )
+    command = skill_paths.dependency_install_command()
+    assert "aligo_travel_assistant-1.6.0" in command, command
+    assert command.startswith("pip install --force-reinstall"), command
+
+    monkeypatch.setattr(skill_paths, "_wheel_reinstall_target", lambda: None)
+    fallback = skill_paths.dependency_install_command(force=True)
+    assert "Releases" in fallback, fallback
+    assert "pip install --force-reinstall aligo-travel-assistant" not in fallback
+    print("✓ wheel 依赖修复提示还原安装来源 / 指向 Releases")
+
+
+def test_wheel_reinstall_target_reads_direct_url(monkeypatch):
+    """PEP 610 direct_url.json 的 file / https 来源都被还原为可重装目标。"""
+    import importlib.metadata as metadata
+    import json
+
+    class _Dist:
+        def __init__(self, url):
+            self.url = url
+
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return json.dumps({"url": self.url, "archive_info": {}})
+
+    wheel = Path(project_root) / "wheel 路径（含空格）.whl"
+    expected = os.path.abspath(wheel)
+    monkeypatch.setattr(metadata, "distribution", lambda name: _Dist(wheel.as_uri()))
+    assert skill_paths._wheel_reinstall_target() == expected
+
+    monkeypatch.setattr(
+        metadata,
+        "distribution",
+        lambda name: _Dist("https://example.invalid/aligo.whl"),
+    )
+    assert (
+        skill_paths._wheel_reinstall_target()
+        == "https://example.invalid/aligo.whl"
+    )
+
+    class _Empty:
+        def read_text(self, name):
+            return None
+
+    monkeypatch.setattr(metadata, "distribution", lambda name: _Empty())
+    assert skill_paths._wheel_reinstall_target() is None
+    print("✓ direct_url.json 还原本地 / 远端 wheel 来源")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -366,6 +426,8 @@ if __name__ == "__main__":
         test_knowledge_init_command_per_install_mode,
         test_distribution_record_fallback_for_prefix_install,
         test_empty_env_override_disables_bundled_skills,
+        test_dependency_install_command_wheel_uses_direct_url,
+        test_wheel_reinstall_target_reads_direct_url,
     ):
         mp = pytest.MonkeyPatch()
         try:

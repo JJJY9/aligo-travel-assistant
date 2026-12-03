@@ -736,3 +736,64 @@ def test_cli_kb_dimension_unreadable_warns_without_failing(monkeypatch):
     payload = json.loads(out.getvalue())
     assert code == 0
     assert payload["dimension_unreadable"] is True
+
+
+# ---------- milvus-lite faiss 条件探测 / 时区数据 ----------
+
+
+def test_milvus_lite_faiss_requirement_follows_major_version(monkeypatch):
+    """milvus-lite 2.x 的合法安装不要求 faiss；3.x（Windows）硬依赖。"""
+    import importlib.metadata as metadata
+
+    from utils import doctor as doctor_module
+
+    monkeypatch.setattr(metadata, "version", lambda name: "2.4.15")
+    assert doctor_module._milvus_lite_needs_faiss() is False
+    monkeypatch.setattr(metadata, "version", lambda name: "3.2.2")
+    assert doctor_module._milvus_lite_needs_faiss() is True
+    monkeypatch.setattr(metadata, "version", lambda name: "not-a-version")
+    assert doctor_module._milvus_lite_needs_faiss() is True
+
+
+def test_dependencies_without_faiss_on_milvus_lite_2(monkeypatch):
+    """2.x 安装缺 faiss 不应把 RAG 报成不可用。"""
+    from utils import doctor as doctor_module
+
+    _fake_rag_present(monkeypatch, hidden={"faiss"})
+    monkeypatch.setattr(
+        doctor_module, "_milvus_lite_needs_faiss", lambda: False
+    )
+    rag = _rag_result(doctor_module.check_dependencies())
+    assert rag.status == STATUS_OK, rag.detail
+    assert "faiss" not in rag.detail
+
+
+def test_dependencies_without_faiss_on_milvus_lite_3_warns(monkeypatch):
+    from utils import doctor as doctor_module
+
+    _fake_rag_present(monkeypatch, hidden={"faiss"})
+    monkeypatch.setattr(
+        doctor_module, "_milvus_lite_needs_faiss", lambda: True
+    )
+    rag = _rag_result(doctor_module.check_dependencies())
+    assert rag.status == STATUS_WARN and "faiss" in rag.detail
+
+
+def test_timezone_data_check_reports_missing_tzdata(monkeypatch):
+    """zoneinfo 功能探测失败 → WARN 并提示安装 tzdata。"""
+    import zoneinfo
+
+    from utils import doctor as doctor_module
+
+    def boom(key):
+        raise zoneinfo.ZoneInfoNotFoundError("No time zone found")
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", boom)
+    results = doctor_module.check_dependencies()
+    tz = next(item for item in results if item.name == "时区数据")
+    assert tz.status == STATUS_WARN and "tzdata" in tz.detail
+
+    monkeypatch.undo()
+    results = doctor_module.check_dependencies()
+    tz = next(item for item in results if item.name == "时区数据")
+    assert tz.status == STATUS_OK

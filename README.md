@@ -240,7 +240,7 @@ python cli.py
 | `help` | 显示帮助信息 |
 | `status` | 查看当前状态和记忆 |
 | `health` | 检查 LLM 服务是否可用并显示熔断器状态 |
-| `doctor` | 环境自检：Python / 依赖 / API Key / 版本一致性 / 技能目录 / 数据目录 / 存储后端 / 嵌入模型 / 知识库 / LLM 连通性 |
+| `doctor` | 环境自检：Python / 依赖（含时区数据）/ API Key / 版本一致性 / 技能目录 / 数据目录 / 存储后端 / 嵌入模型 / 知识库 / LLM 连通性 |
 | `clear` | 清空当前任务（保留长期记忆） |
 | `history` | 查看历史行程 |
 | `preferences` | 查看用户偏好 |

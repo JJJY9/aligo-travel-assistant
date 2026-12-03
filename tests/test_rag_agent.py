@@ -405,6 +405,44 @@ def test_grouped_missing_parts_listing_is_bounded():
     print("✓ 缺失分片列表有界")
 
 
+def test_ensure_connection_resets_only_with_cached_client(monkeypatch):
+    """无缓存客户端（连接从未成功，例如库被其它进程占锁）时不 reset。
+
+    reset 会清掉失败冷却并作废在途创建：占锁场景下每次调用都重新付出
+    连接超时，且与真实原因无关。
+    """
+    globals_ = RAGKnowledgeAgent.search_knowledge.__globals__
+    reset_calls = []
+
+    class _Flaky:
+        def __init__(self):
+            self.calls = 0
+
+        def has_collection(self, name):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Open local milvus failed")
+            return True
+
+    flaky = _Flaky()
+    monkeypatch.setitem(globals_, "get_milvus_client", lambda _p: flaky)
+    monkeypatch.setitem(globals_, "reset_milvus_client", reset_calls.append)
+
+    agent = object.__new__(RAGKnowledgeAgent)
+    agent._milvus_db_path = "cooldown-kb/milvus_lite.db"
+    agent.collection_name = "knowledge"
+
+    monkeypatch.setitem(globals_, "has_cached_milvus_client", lambda _p: False)
+    RAGKnowledgeAgent._ensure_connection(agent)
+    assert reset_calls == [], "无缓存客户端时不得 reset（清冷却 / 作废在途创建）"
+
+    monkeypatch.setitem(globals_, "has_cached_milvus_client", lambda _p: True)
+    flaky = _Flaky()  # 第二段用新客户端：首次调用再失败一次
+    RAGKnowledgeAgent._ensure_connection(agent)
+    assert reset_calls == [agent._milvus_db_path], "持有坏客户端时照常重连"
+    print("✓ _ensure_connection 仅在有缓存客户端时 reset")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
 }
 
@@ -437,6 +475,11 @@ if __name__ == "__main__":
     finally:
         _mp.undo()
     test_strict_search_error_has_top_level_message()
+    _mp3 = pytest.MonkeyPatch()
+    try:
+        test_ensure_connection_resets_only_with_cached_client(_mp3)
+    finally:
+        _mp3.undo()
     import _caplog_shim
 
     _mp2 = pytest.MonkeyPatch()

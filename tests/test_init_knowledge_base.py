@@ -68,6 +68,7 @@ def test_main_returns_1_when_agent_not_initialized(monkeypatch):
     class FakeAgent:
         def __init__(self, **kwargs):
             self.initialized = False
+            self.init_error = "缺少 sentence-transformers（RAG 功能不可用）"
 
     with tempfile.TemporaryDirectory() as tmp:
         _prepare_dirs(module, tmp)
@@ -78,7 +79,10 @@ def test_main_returns_1_when_agent_not_initialized(monkeypatch):
             code = module.main()
         assert code == 1
         assert "初始化失败" in out.getvalue()
-    print("✓ 初始化失败返回 1")
+        assert "sentence-transformers" in out.getvalue(), (
+            "init_error 的具体原因必须回显，不能只报笼统失败"
+        )
+    print("✓ 初始化失败返回 1（回显 init_error）")
 
 
 def test_main_returns_1_when_add_documents_fails(monkeypatch):

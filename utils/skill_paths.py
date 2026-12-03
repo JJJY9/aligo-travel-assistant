@@ -166,12 +166,48 @@ def cli_command_prefix() -> str:
     return "aligo"
 
 
+def _wheel_reinstall_target() -> str | None:
+    """从 PEP 610 ``direct_url.json`` 还原本地 wheel 的安装来源。
+
+    发行包未发布到 PyPI，``pip install --force-reinstall
+    aligo-travel-assistant`` 在索引上永远找不到包：能用时必须还原用户
+    当初安装的那个 wheel（Releases 下载的本地文件或归档 URL），否则给出
+    可操作的通用提示。源码 / 可编辑安装由 ``is_source_checkout`` 先行
+    拦截，不会走到这里。
+    """
+    try:
+        import importlib.metadata as metadata
+        import json
+        from urllib.parse import unquote, urlparse
+        from urllib.request import url2pathname
+
+        dist = metadata.distribution("aligo-travel-assistant")
+        raw = dist.read_text("direct_url.json")
+        if not raw:
+            return None
+        info = json.loads(raw)
+        url = info.get("url") if isinstance(info, dict) else None
+        if not isinstance(url, str) or not url:
+            return None
+        parsed = urlparse(url)
+        if parsed.scheme == "file":
+            path = url2pathname(unquote(parsed.path))
+            return path or None
+        if parsed.scheme in ("http", "https"):
+            return url
+    except Exception:  # noqa: BLE001 - 元数据缺失 / 损坏按未知处理
+        return None
+    return None
+
+
 def dependency_install_command(force: bool = False) -> str:
     """当前安装形态下（重新）安装依赖的命令提示。
 
     源码 checkout 指向仓库的 requirements.txt；wheel 安装没有随包分发
-    requirements.txt，指向从 PyPI 重装发行包（``--force-reinstall`` 才能
-    真正修复已安装但损坏的依赖）。解析失败时按 wheel 形态回退。
+    requirements.txt，按 ``direct_url.json`` 还原安装来源重装同一个 wheel
+    （``--force-reinstall`` 才能真正修复已安装但损坏的依赖）。来源不可知
+    时提示从 Releases 下载——发行包不在 PyPI，指向 PyPI 的提示恒失败。
+    解析失败时按 wheel 形态回退。
     """
     try:
         from utils.paths import is_source_checkout
@@ -182,7 +218,13 @@ def dependency_install_command(force: bool = False) -> str:
             return "pip install -r requirements.txt"
     except Exception:  # noqa: BLE001 - 旧版本无 utils.paths
         pass
-    return "pip install --force-reinstall aligo-travel-assistant"
+    target = _wheel_reinstall_target()
+    if target:
+        return f'pip install --force-reinstall "{target}"'
+    return (
+        "pip install --force-reinstall <wheel 路径>"
+        "（发行包未发布到 PyPI，请从 Releases 下载）"
+    )
 
 
 def skill_scripts(root: Path | None = None) -> dict[str, Path]:
