@@ -2641,6 +2641,9 @@ function resetTripForm() {
   // form.reset 不发 input/change：字段级错误标记不会自己消失
   clearFieldError(els.tripDestination);
   clearFieldError(els.tripStart);
+  // 编辑态可能关闭过原生必填（存量脏数据）：回到新增语义必须恢复
+  els.tripStart.required = true;
+  els.tripDestination.required = true;
   els.tripSubmit.textContent = "保存行程";
 }
 
@@ -2722,6 +2725,11 @@ function startEditTrip(trip) {
     end: els.tripEnd.value,
     purpose: els.tripPurpose.value,
   };
+  // 原生 required 与 JS 缺省校验同口径：存量脏日期 / 空目的地无法回填时
+  // 不能让浏览器在 submit 前拦截（否则只改目的也发不出 PUT）；新增表单
+  // 由 resetTripForm 恢复 required
+  els.tripStart.required = Boolean(startDate);
+  els.tripDestination.required = Boolean(els.tripDestination.value.trim());
   if (!startDate || (trip.end_date && !endDate)) {
     toast("存在格式异常的日期，请核对后重新填写需要修改的日期（未修改的字段保留原值）");
   }
@@ -2743,9 +2751,18 @@ async function addTrip(event) {
   event.preventDefault();
   const destination = els.tripDestination.value.trim();
   const startDate = els.tripStart.value;
-  if (!destination || !startDate) {
-    if (!destination) markFieldError(els.tripDestination, "请填写目的地");
-    if (!startDate) markFieldError(els.tripStart, "请选择出发日期");
+  const editingId = state.tripEditingId;
+  const baseline = state.tripEditBaseline;
+  const editingPartial = Boolean(editingId && baseline);
+  // 编辑态只拦截「清空了原本有效的值」：备份恢复的脏出发日期无法回填到
+  // <input type=date>，后端的 PUT / CLI 都允许仅改其它字段，前端不能把
+  // 存量脏日期当成必填缺失挡住任何局部更新
+  const missingDestination =
+    !destination && (!editingPartial || Boolean(baseline.destination));
+  const missingStart = !startDate && (!editingPartial || Boolean(baseline.start));
+  if (missingDestination || missingStart) {
+    if (missingDestination) markFieldError(els.tripDestination, "请填写目的地");
+    if (missingStart) markFieldError(els.tripStart, "请选择出发日期");
     toast("请填写目的地与出发日期");
     return;
   }
@@ -2768,25 +2785,28 @@ async function addTrip(event) {
     toast("出发地 / 目的地 / 目的最多 100 个字符");
     return;
   }
-  const editingId = state.tripEditingId;
   const payload = { user_id: state.userId };
-  const baseline = state.tripEditBaseline;
   if (editingId && baseline) {
     // 只提交改动字段：整表单 PUT 会把刷新前表单里的旧值一起写回，静默
     // 回滚 CLI / 另一标签页刚保存的字段（服务端按 exclude_unset 保留
     // 未提交字段）。清空的返程日期 / 目的显式发 null；原日期格式异常时
     // 输入框为空、基线也是空串，未修改就不会提交——保留后端原值，不能
-    // 仅凭「无法回填」把存储里后端视为合法的日期静默清掉
+    // 仅凭「无法回填」把存储里后端视为合法的日期静默清掉。
+    // 比较用原始输入值 vs 原始基线：基线保留首尾空白（备份 / CSV 导入
+    // 保真），用 trim 后值与未剪枝基线比会把未改动字段误判为改动并重写，
+    // 旧备份行的 UID 输入随之变化（日历事件身份漂移）
     const originValue = els.tripOrigin.value.trim();
     const endValue = els.tripEnd.value || null;
     const purposeValue = els.tripPurpose.value.trim() || null;
-    if (originValue !== baseline.origin) payload.origin = originValue;
-    if (destination !== baseline.destination) payload.destination = destination;
+    if (els.tripOrigin.value !== baseline.origin) payload.origin = originValue;
+    if (els.tripDestination.value !== baseline.destination) {
+      payload.destination = destination;
+    }
     if (startDate !== baseline.start) payload.start_date = startDate;
     if ((endValue || "") !== baseline.end) {
       payload.end_date = endValue;
     }
-    if ((purposeValue || "") !== baseline.purpose) {
+    if (els.tripPurpose.value !== baseline.purpose) {
       payload.purpose = purposeValue;
     }
   } else {
@@ -2861,19 +2881,46 @@ async function addTrip(event) {
         message += `（${result.warning}）`;
       }
       // POST 不返回整行：用提交值拼出本地行，收尾刷新失败时列表仍显示
-      // 新行程（created===false 为去重更新，不增加总数）
+      // 新行程（created===false 为去重更新，不增加总数）。去重命中时
+      // 服务端会保留未提供的 purpose 等既有值，本地不能拿提交值整行覆盖
       if (result && result.trip_id && state.userId === requestUserId) {
-        rememberTripInLocalState(
-          {
+        const created = result.created !== false;
+        let localTrip = null;
+        if (created) {
+          localTrip = {
             trip_id: result.trip_id,
             origin: payload.origin,
             destination: payload.destination,
             start_date: payload.start_date,
             end_date: payload.end_date || "",
             purpose: payload.purpose || "",
-          },
-          result.created !== false,
-        );
+          };
+        } else {
+          const id = String(result.trip_id);
+          const known =
+            (state.tripLatest && typeof state.tripLatest.get === "function"
+              ? state.tripLatest.get(id)
+              : null) ||
+            (state.status && Array.isArray(state.status.trips)
+              ? state.status.trips.find(
+                  (item) => item && String(item.trip_id) === id,
+                )
+              : null) ||
+            (Array.isArray(state.tripsAll)
+              ? state.tripsAll.find(
+                  (item) => item && String(item.trip_id) === id,
+                )
+              : null);
+          // 只合并本次显式非空的目的：缺省目的 / 返程占位沿用服务端值；
+          // 本地没有该行时交给收尾刷新对账，不追加臆造的局部行
+          if (known) {
+            localTrip = { ...known, trip_id: result.trip_id };
+            if (payload.purpose) localTrip.purpose = payload.purpose;
+          }
+        }
+        if (localTrip) {
+          rememberTripInLocalState(localTrip, created);
+        }
       }
     }
     if (state.userId === requestUserId) toast(message);
@@ -2902,6 +2949,9 @@ async function addTrip(event) {
         toast(`${error.message}（该行程已被删除，已退出编辑，可重新添加）`);
         if (state.tripEditingId === editingId) {
           state.tripEditingId = null;
+          // 回到新增语义：恢复原生必填（编辑态可能因存量脏数据关闭过）
+          els.tripStart.required = true;
+          els.tripDestination.required = true;
           els.tripSubmit.textContent = "保存行程";
         }
       }
@@ -6207,22 +6257,33 @@ function rememberTripInLocalState(trip, created) {
   const hasRow = (list) =>
     list.some((item) => String(item && item.trip_id) === id);
   if (state.status && Array.isArray(state.status.trips)) {
-    // 状态接口按记录顺序（旧→新）返回最近 5 条：新增追加在末尾
-    state.status.trips = hasRow(state.status.trips)
-      ? state.status.trips.map(mergeRow)
-      : [...state.status.trips, trip].slice(-5);
+    // 状态接口按记录顺序（旧→新）返回最近 5 条：新增追加在末尾；
+    // 更新只合并既有行，缺行时不追加（局部字段会捏造出不完整的行）
+    if (hasRow(state.status.trips)) {
+      state.status.trips = state.status.trips.map(mergeRow);
+    } else if (created) {
+      state.status.trips = [...state.status.trips, trip].slice(-5);
+    }
   }
   if (Array.isArray(state.tripsAll) && state.tripsAll.length) {
     // 展开列表按 order=desc（新→旧）：新增插到最前
-    state.tripsAll = hasRow(state.tripsAll)
-      ? state.tripsAll.map(mergeRow)
-      : [trip, ...state.tripsAll];
+    if (hasRow(state.tripsAll)) {
+      state.tripsAll = state.tripsAll.map(mergeRow);
+    } else if (created) {
+      state.tripsAll = [trip, ...state.tripsAll];
+    }
   }
   if (state.status && created) {
     state.status.trip_count = Number(state.status.trip_count || 0) + 1;
   }
   if (state.tripLatest && typeof state.tripLatest.set === "function") {
-    state.tripLatest.set(id, trip);
+    // 更新走合并：PUT 返回整行时等价于替换，部分字段更新（去重命中）
+    // 不会把表单回填需要的其它字段清掉
+    const prev = state.tripLatest.get(id);
+    state.tripLatest.set(
+      id,
+      created || !prev || typeof prev !== "object" ? trip : { ...prev, ...trip },
+    );
   }
 }
 

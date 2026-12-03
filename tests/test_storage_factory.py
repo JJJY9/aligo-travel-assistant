@@ -4881,11 +4881,95 @@ def test_append_preference_merges_atomically():
     memory.save_preference("window_seat", False)
     assert memory.append_preference("window_seat", True) == [False, True]
 
+    # append 与 expect 同时给出：过期快照必须冲突，新鲜快照照常合并
+    memory.save_preference("hotel_brands", ["汉庭"])
+    try:
+        memory.append_preference(
+            "hotel_brands", "全季", expected_value=["万豪"]
+        )
+    except ValueError as exc:
+        assert "偏好已在其它会话被修改" in str(exc)
+    else:
+        raise AssertionError("过期的 expect 快照必须拒绝条件追加")
+    assert memory.get_preference("hotel_brands") == ["汉庭"]
+    assert memory.append_preference(
+        "hotel_brands", "全季", expected_value=["汉庭"]
+    ) == ["汉庭", "全季"]
+    # 规范键不存在时基线快照同样视为冲突（不能复活已删除偏好）
+    try:
+        memory.append_preference(
+            "deleted_type", "x", expected_value=["x"]
+        )
+    except ValueError as exc:
+        assert "偏好已在其它会话被修改" in str(exc)
+    else:
+        raise AssertionError("已删除偏好的过期基线必须冲突")
+    assert memory.get_preference("deleted_type") is None
+
     reopened = LongTermMemory("u-append", storage_dir)
-    assert reopened.get_preference("hotel_brands") == ["万豪", "希尔顿"]
+    assert reopened.get_preference("hotel_brands") == ["汉庭", "全季"]
     assert reopened.get_preference("airlines") == ["东航", "国航"]
     assert reopened.get_preference("budget_min") == [0, 500]
     print("✓ append_preference 原子合并（字符串→列表 / 列表逐项 / 去重 / 并发值 / 假值偏好保留）")
+
+
+def test_save_trip_history_identity_and_timestamp_merge():
+    """单条保存与 PG / 批量同口径：新增忽略调用方 trip_id/timestamp，
+    去重命中沿用合法时间戳，显式空串 purpose 不被默认值覆盖。"""
+    storage_dir = tempfile.mkdtemp()
+    memory = LongTermMemory("u-trip-merge", storage_dir)
+    first = memory.save_trip_history(
+        {
+            "trip_id": "trip_9",
+            "timestamp": "2020-01-01T00:00:00",
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+        }
+    )
+    second = memory.save_trip_history(
+        {
+            "trip_id": "trip_9",
+            "timestamp": "2020-01-01T00:00:00",
+            "origin": "广州",
+            "destination": "深圳",
+            "start_date": "2026-12-02",
+        }
+    )
+    trips = memory.get_trip_history(limit=None)
+    ids = [str(trip.get("trip_id")) for trip in trips]
+    assert len(ids) == len(set(ids)), f"调用方 trip_id 不能造成重复编号：{ids}"
+    assert first != second
+    assert trips[0]["timestamp"] != "2020-01-01T00:00:00", (
+        "新增行不能沿用备份时间戳"
+    )
+    # 同路线 + 同起止日期命中既有行：沿用调用方提供的合法时间戳
+    again = memory.save_trip_history(
+        {
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "timestamp": "2021-05-05T00:00:00",
+        }
+    )
+    assert again == first
+    assert trips[0]["timestamp"] == "2021-05-05T00:00:00"
+    # 显式空串 purpose 原样保留（与批量 / PG 同口径），不补默认「出差」
+    blank = memory.save_trip_history(
+        {
+            "origin": "成都",
+            "destination": "重庆",
+            "start_date": "2026-12-03",
+            "purpose": "",
+        },
+        default_new_purpose="出差",
+    )
+    blank_row = next(
+        trip for trip in memory.get_trip_history(limit=None)
+        if str(trip.get("trip_id")) == blank
+    )
+    assert blank_row["purpose"] == ""
+    print("✓ 单条行程保存的身份 / 时间戳 / 空目的合并口径")
 
 
 def test_summary_invalidated_by_trip_edit():

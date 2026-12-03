@@ -37,6 +37,10 @@ _PARSE_ERRORS_CAP = 1000
 # 的 _MAX_TRIPS 同一量级，避免一个文件把对话 / 行程写入阻塞数分钟。
 # 只读导出侧的回导检查可显式传 max_rows=None 关闭该上限。
 _MAX_IMPORT_ROWS = 5000
+# 新增行程的默认目的：体积预演与真实写入必须用同一字面值，否则预演按
+# purpose=None 估算、落库后每行多出该字段的字节，临近导出上限时会放行
+# 一次随后永久 413 的导入
+_IMPORT_DEFAULT_PURPOSE = "出差"
 
 
 class _BoundedErrors(list):
@@ -143,14 +147,25 @@ def parse_trips_csv(
             break
 
     mapping: dict[str, int] = {}
+    unknown_headers: list[str] = []
     for index, header_cell in enumerate(header):
         # 英文别名按 casefold 比较（Origin / START_DATE 等同小写），中文
         # 不含大小写、不受影响
         name = _normalize_header(header_cell).casefold()
+        matched = False
         for key, aliases in _HEADER_ALIASES.items():
             if name in aliases and key not in mapping:
                 mapping[key] = index
+                matched = True
                 break
+        # 非空且不匹配任何已知别名（含重复的已知列）的列会被静默丢弃：
+        # 必需列缺失有明确报错，可选列拼错却零告警——统一收集后提示
+        if (
+            not matched
+            and name
+            and not any(name in aliases for aliases in _HEADER_ALIASES.values())
+        ):
+            unknown_headers.append(str(header_cell))
     missing = {"destination", "start_date"} - set(mapping)
     if missing:
         # 回显实际表头（限量、去控制字符）：只报内部键名时用户无法判断
@@ -192,6 +207,25 @@ def parse_trips_csv(
     # 合法但可疑的跨行记录（错位引号被后文引号「闭合」时 csv 会把多条
     # 物理行解析成一条合法记录）：只告警、不拒绝，由调用方展示给用户
     warnings = _BoundedErrors()
+    if unknown_headers:
+        shown_unknown: list[str] = []
+        for header_cell_value in unknown_headers[:5]:
+            text_cell = " ".join(header_cell_value.split())
+            if text_cell:
+                shown_unknown.append(
+                    "".join(ch if ch.isprintable() else " " for ch in text_cell)[:40]
+                )
+        shown_unknown_text = "、".join(shown_unknown) or "（空列名）"
+        if len(unknown_headers) > 5:
+            shown_unknown_text += f" 等 {len(unknown_headers)} 列"
+        warnings.add(
+            (
+                header_line,
+                f"未识别的列已忽略：{shown_unknown_text}（支持 出发地/目的地/"
+                "出发日期/返程日期/目的 或 origin/destination/start_date/"
+                "end_date/purpose，英文不区分大小写）",
+            )
+        )
     last_error_line = -1
     while True:
         # 记录起始物理行：csv.reader.line_num 是上一条成功记录的最后一行
@@ -1051,7 +1085,10 @@ def import_trips_from_text(
 
     with _import_exclusion(store):
         volume_problem = merged_backup_limit_problem(
-            store, {"trips": rows}, crlf=False
+            store,
+            {"trips": rows},
+            crlf=False,
+            default_new_purpose=_IMPORT_DEFAULT_PURPOSE,
         )
         if volume_problem:
             raise ImportVolumeError(
@@ -1059,7 +1096,7 @@ def import_trips_from_text(
                 "（导入后账号导出的备份将超过上限，请先清理部分数据后重试）"
             )
         created, updated = store.save_trip_histories(
-            rows, default_new_purpose="出差"
+            rows, default_new_purpose=_IMPORT_DEFAULT_PURPOSE
         )
     result["created"], result["updated"] = int(created), int(updated)
     return result

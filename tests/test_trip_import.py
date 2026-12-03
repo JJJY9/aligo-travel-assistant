@@ -1211,6 +1211,46 @@ def test_csv_balanced_misquote_merge_warns():
     print("✓ 跨行错位引号告警（不拦截合法多行目的）")
 
 
+def test_csv_unknown_optional_columns_warn():
+    """可选列名拼错会被静默丢字段：必须列出未识别列而不是零告警成功。"""
+    text = (
+        "出发地,目的地,出发日期,结束日期,事由\n"
+        "北京,上海,2026-12-01,2026-12-02,客户会议\n"
+    )
+    rows, errors = parse_trips_csv(text)
+    assert len(rows) == 1 and errors == [], (rows, errors)
+    row = rows[0]
+    assert row["end_date"] == "" and row["purpose"] is None, row
+    warns = getattr(errors, "warnings")
+    assert warns.total == 1, list(warns)
+    assert "未识别的列" in warns[0][1]
+    assert "结束日期" in warns[0][1] and "事由" in warns[0][1]
+
+    # 重复的已知列在映射建立后被忽略，但列名受支持：不误报
+    _, dup_errors = parse_trips_csv(
+        "目的地,目的地,出发日期\n上海,杭州,2026-12-01\n"
+    )
+    assert getattr(dup_errors, "warnings").total == 0
+
+    # 导出文件恰好只含受支持表头：回导不产生新告警
+    from utils.trip_export import render_trips_csv
+
+    exported = render_trips_csv(
+        [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-12-01",
+                "end_date": "",
+                "purpose": "会议",
+            }
+        ]
+    )
+    _, export_errors = parse_trips_csv(exported)
+    assert getattr(export_errors, "warnings").total == 0
+    print("✓ 未识别的 CSV 列以警告提示（重复已知列 / 导出回导不误报）")
+
+
 def test_csv_unclosed_quote_reports_record_start_and_lost_lines():
     """未闭合引号吞掉文件尾部：行号指向记录起点，按丢失物理行计数。"""
     text = (
@@ -2283,6 +2323,7 @@ if __name__ == "__main__":
     test_parse_missing_columns_and_empty()
     test_csv_malformed_quote_reports_error_instead_of_merging()
     test_csv_error_does_not_drop_following_rows()
+    test_csv_unknown_optional_columns_warn()
     test_ics_roundtrip_matches_export()
     test_ics_roundtrip_escapes_machine_delimiters()
     test_ics_unfold_and_lf_only()

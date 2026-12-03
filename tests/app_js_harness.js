@@ -5785,6 +5785,132 @@ async function scenarioTripEditPartial(source) {
   };
 }
 
+async function scenarioTripPartialSemantics(source) {
+  // 局部更新语义：原始值基线、存量脏日期、POST 去重命中的本地行合并
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  const result = {};
+
+  // 1) 存量字段带首尾空白：未改动字段不能被 trim 后的值重写
+  run(`
+    state.userId = "u1";
+    globalThis.__puts = [];
+    __toasts = [];
+    toast = (message) => { __toasts.push(message); };
+    getJSON = async (url, options) => {
+      __puts.push({ url, body: JSON.parse(options.body || "{}") });
+      return { trip: {}, conflicts: [] };
+    };
+    refreshStatus = async () => {};
+    state.status = { preferences: {}, trips: [], statistics: {}, storage: {}, usage: {}, trip_count: 0 };
+    state.tripsAll = [];
+    state.tripLatest.clear();
+    resetTripForm();
+    startEditTrip({ trip_id: "trip_1", origin: " 北京 ", destination: " 上海 ", start_date: "2026-12-01", end_date: "", purpose: " 出差 " });
+    els.tripPurpose.value = "客户会议";
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  result.whitespace = run("__puts.map((item) => item.body)");
+
+  // 2) 未改动直接保存：不发请求
+  run(`
+    __puts = [];
+    resetTripForm();
+    startEditTrip({ trip_id: "trip_1", origin: " 北京 ", destination: " 上海 ", start_date: "2026-12-01", end_date: "", purpose: " 出差 " });
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  result.whitespaceNoop = run("__puts.length");
+
+  // 3) 存量脏出发日期：只改目的也应允许局部更新
+  run(`
+    __puts = [];
+    __toasts = [];
+    resetTripForm();
+    state.status = { preferences: {}, trips: [], statistics: {}, storage: {}, usage: {}, trip_count: 0 };
+    state.tripsAll = [];
+    state.tripLatest.clear();
+    getJSON = async (url, options) => {
+      __puts.push({ url, body: JSON.parse(options.body || "{}") });
+      return { trip: { trip_id: "trip_2" }, conflicts: [] };
+    };
+    startEditTrip({ trip_id: "trip_2", origin: "北京", destination: "上海", start_date: "待定", end_date: "", purpose: "出差" });
+    els.tripPurpose.value = "客户会议";
+  `);
+  result.dirtyRequired = run(
+    "({ start: els.tripStart.required, dest: els.tripDestination.required })",
+  );
+  await run("addTrip({ preventDefault() {} })");
+  result.dirty = run(`({
+    puts: __puts.map((item) => item.body),
+    editing: state.tripEditingId,
+    required: { start: els.tripStart.required, dest: els.tripDestination.required },
+    toasts: __toasts.slice(),
+  })`);
+
+  // 4) POST 去重命中后刷新失败：本地行沿用服务端保留的 purpose / end_date
+  run(`
+    __puts = [];
+    resetTripForm();
+    state.status = {
+      preferences: {},
+      trips: [{ trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01", end_date: "9999-12-31", purpose: "客户会议" }],
+      trip_count: 1,
+      statistics: {}, storage: {}, usage: {},
+    };
+    state.tripsAll = [];
+    state.tripLatest.clear();
+    refreshStatus = async () => { throw new Error("status down"); };
+    getJSON = async (url, options) => {
+      const body = JSON.parse(options.body || "{}");
+      __puts.push({ url, body });
+      return { trip_id: "trip_1", created: false, conflicts: [] };
+    };
+    els.tripOrigin.value = "北京";
+    els.tripDestination.value = "上海";
+    els.tripStart.value = "2026-12-01";
+    els.tripEnd.value = "";
+    els.tripPurpose.value = "";
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  result.dedupe = run(`({
+    row: state.status.trips[0],
+    latest: state.tripLatest.get("trip_1"),
+    count: state.status.trip_count,
+  })`);
+
+  // 5) 去重命中且显式提交目的：只合并该目的，返程等字段沿用快照
+  run(`
+    __puts = [];
+    resetTripForm();
+    state.status = {
+      preferences: {},
+      trips: [{ trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01", end_date: "9999-12-31", purpose: "客户会议" }],
+      trip_count: 1,
+      statistics: {}, storage: {}, usage: {},
+    };
+    state.tripsAll = [];
+    state.tripLatest.clear();
+    refreshStatus = async () => {};
+    getJSON = async (url, options) => {
+      const body = JSON.parse(options.body || "{}");
+      __puts.push({ url, body });
+      return { trip_id: "trip_1", created: false, conflicts: [] };
+    };
+    els.tripOrigin.value = "北京";
+    els.tripDestination.value = "上海";
+    els.tripStart.value = "2026-12-01";
+    els.tripEnd.value = "";
+    els.tripPurpose.value = "新目的";
+  `);
+  await run("addTrip({ preventDefault() {} })");
+  result.dedupePurpose = run(`({
+    row: state.status.trips[0],
+    latest: state.tripLatest.get("trip_1"),
+  })`);
+
+  return result;
+}
+
 async function scenarioPanelRound(source) {
   // 行程空态文案、筛选导出按钮文案、重叠徽标总数
   const results = {};
@@ -10134,6 +10260,8 @@ async function main() {
     payload = await scenarioTripDedupeSwitchGuard(source);
   } else if (scenario === "tripEditPartial") {
     payload = await scenarioTripEditPartial(source);
+  } else if (scenario === "tripPartialSemantics") {
+    payload = await scenarioTripPartialSemantics(source);
   } else if (scenario === "panelRound") {
     payload = await scenarioPanelRound(source);
   } else if (scenario === "theme") {

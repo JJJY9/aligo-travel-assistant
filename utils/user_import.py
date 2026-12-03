@@ -658,6 +658,7 @@ def merged_backup_limit_problem(
     existing: dict[str, Any] | None = None,
     crlf: bool | None = None,
     knowledge_unverified: dict[str, str] | None = None,
+    default_new_purpose: str | None = None,
 ) -> str | None:
     """恢复后「账号现有数据 + 备份」按导出格式是否仍可能超限。
 
@@ -799,6 +800,7 @@ def merged_backup_limit_problem(
                 existing_last_number=_existing_trip_number_watermark(
                     store, existing, pg_shape=pg_shape
                 ),
+                default_new_purpose=default_new_purpose,
             ),
             "preferences": merged_prefs,
             "knowledge": merged_knowledge,
@@ -1522,6 +1524,7 @@ def _merged_trip_rows(
     *,
     include_empty_keys: bool = False,
     existing_last_number: int | None = None,
+    default_new_purpose: str | None = None,
 ) -> list[Any]:
     """恢复后行程表的形状：按 ``save_trip_histories`` 的索引语义预演。
 
@@ -1600,6 +1603,12 @@ def _merged_trip_rows(
             # 序列化）；JSON 后端没有这两个键
             record.setdefault("purpose", None)
             record.setdefault("session_id", None)
+        # 写入层会给新增行补默认目的（行程导入 save_trip_histories 传
+        # 「出差」）：预演必须计入，否则临近 50MB 上限的账号按 None 过检、
+        # 落库后每行多 4 字节使导出永久 413。只补「本批新增」行，同身份
+        # 更新走 _merge_trip_row（purpose=None 不覆盖，与两后端一致）
+        if record.get("purpose") is None and default_new_purpose is not None:
+            record["purpose"] = default_new_purpose
         created.append(record)
     return base + created
 

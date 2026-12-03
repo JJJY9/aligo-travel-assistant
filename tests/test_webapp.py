@@ -5971,6 +5971,53 @@ def test_trip_whitespace_destination_rejected():
         _cleanup(user_id)
 
 
+def test_create_trip_optional_origin_null_accepted():
+    """可选 origin 的显式 null 与 purpose / 省略同口径：按未提供处理。"""
+    client = _client()
+    user_id = _unique_user("web_test_trip_origin_null")
+    try:
+        response = client.post(
+            "/api/trips",
+            json={
+                "user_id": user_id,
+                "origin": None,
+                "destination": "上海",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-02",
+            },
+        )
+        assert response.status_code == 201, response.text
+        # 从 GET 拿到的空 origin 行也能原样 POST 回去（备份复制 / 重放）
+        listing = client.get("/api/trips", params={"user_id": user_id}).json()
+        trip = listing["trips"][0]
+        assert trip["origin"] in (None, ""), trip
+        replay = client.post(
+            "/api/trips",
+            json={
+                "user_id": user_id,
+                "origin": trip["origin"],
+                "destination": trip["destination"],
+                "start_date": trip["start_date"],
+                "end_date": trip["end_date"],
+            },
+        )
+        assert replay.status_code == 201, replay.text
+        null_purpose = client.post(
+            "/api/trips",
+            json={
+                "user_id": user_id,
+                "origin": "",
+                "destination": "杭州",
+                "start_date": "2026-12-03",
+                "purpose": None,
+            },
+        )
+        assert null_purpose.status_code == 201, null_purpose.text
+        print("✓ 新增行程的可选 origin / purpose 显式 null 按未提供处理")
+    finally:
+        _cleanup(user_id)
+
+
 def test_chat_invisible_only_message_rejected():
     """仅零宽 / 控制字符的消息与纯空白同口径 422，不消耗 LLM 回合。"""
     client = _client()
@@ -7768,6 +7815,52 @@ def test_preference_put_expect_conflict_protects_concurrent_append():
         assert legacy.status_code == 200, legacy.text
         assert legacy.json()["value"] == ["亚朵"]
         print("✓ 面板偏好编辑的乐观并发冲突返回 409")
+    finally:
+        _cleanup(user_id)
+
+
+def test_preference_append_with_expect_rejects_stale_snapshot():
+    """append 与 expect 同时给出时必须兑现并发校验，不能退化为无条件追加。"""
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_pref_append_expect")
+    try:
+        response = client.put(
+            "/api/preferences/hotel_brands",
+            json={"user_id": user_id, "value": ["汉庭"]},
+        )
+        assert response.status_code == 200, response.text
+        # 打开追加表单后，其它标签页 / 对话侧先追加了「如家」
+        store = server_module._open_long_term(user_id, strict=True)
+        try:
+            store.append_preference("hotel_brands", "如家")
+        finally:
+            server_module._close_long_term(store)
+        stale = client.put(
+            "/api/preferences/hotel_brands",
+            json={
+                "user_id": user_id,
+                "value": ["全季"],
+                "append": True,
+                "expect": ["汉庭"],
+            },
+        )
+        assert stale.status_code == 409, stale.text
+        status = client.get("/api/status", params={"user_id": user_id}).json()
+        assert status["preferences"]["hotel_brands"] == ["汉庭", "如家"]
+        fresh = client.put(
+            "/api/preferences/hotel_brands",
+            json={
+                "user_id": user_id,
+                "value": ["全季"],
+                "append": True,
+                "expect": ["汉庭", "如家"],
+            },
+        )
+        assert fresh.status_code == 200, fresh.text
+        assert fresh.json()["value"] == ["汉庭", "如家", "全季"]
+        print("✓ append 携带过期 expect 返回 409")
     finally:
         _cleanup(user_id)
 
@@ -16761,6 +16854,18 @@ def test_knowledge_document_write_api(monkeypatch):
         "title": "旧标题",
         "part": "1",
     }, updated["call"][2]
+    # 显式 null 不是「省略」：按同 API 的 null=清空直觉使用会 200 静默保留
+    # 旧元数据，必须明确 422 并指引用 {} 清空
+    null_meta = client.put(
+        "/api/knowledge/documents/7", json={"content": "x", "metadata": None}
+    )
+    assert null_meta.status_code == 422, null_meta.text
+    assert "空对象" in null_meta.json()["detail"]
+    assert updated["call"][2] == {
+        "category": "交通",
+        "title": "旧标题",
+        "part": "1",
+    }, "显式 null 不能落进「沿用现有元数据」的写路径"
     # 显式提交空字典仍按提交值覆盖（清空用户元数据）
     cleared = client.put(
         "/api/knowledge/documents/7", json={"content": "x", "metadata": {}}

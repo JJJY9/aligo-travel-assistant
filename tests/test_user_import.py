@@ -3576,6 +3576,63 @@ def test_merged_trip_rows_mirror_storage_semantics():
     print("✓ 合并预演与存储层的行程索引 / 更新语义一致（含补写字段）")
 
 
+def test_merged_trip_rows_default_purpose_matches_write_path():
+    """新增行的默认目的必须进入体积预演：临近 50MB 时预检与落库同形状。"""
+    from utils import user_import as module
+
+    rows = module._merged_trip_rows(
+        [],
+        [{"origin": "北京", "destination": "上海", "start_date": "2026-12-01"}],
+        default_new_purpose="出差",
+    )
+    assert rows[0]["purpose"] == "出差", rows[0]
+    # 同身份更新沿用库内目的，不被默认值覆盖
+    existing = [
+        {
+            "trip_id": "trip_1",
+            "origin": "北京",
+            "destination": "上海",
+            "start_date": "2026-12-01",
+            "purpose": "客户会议",
+        }
+    ]
+    updated = module._merged_trip_rows(
+        existing,
+        [{"origin": "北京", "destination": "上海", "start_date": "2026-12-01"}],
+        default_new_purpose="出差",
+    )
+    assert updated[0]["purpose"] == "客户会议"
+    # 显式目的优先
+    explicit = module._merged_trip_rows(
+        [],
+        [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-12-02",
+                "purpose": "面试",
+            }
+        ],
+        default_new_purpose="出差",
+    )
+    assert explicit[0]["purpose"] == "面试"
+
+    # 与真实写入层对照：预演形状（含默认目的）与落库一致
+    from context.long_term_memory import LongTermMemory
+
+    store = LongTermMemory("u-default-purpose-parity", tempfile.mkdtemp())
+    incoming = [
+        {"origin": "北京", "destination": "上海", "start_date": "2026-12-03"}
+    ]
+    preview = module._merged_trip_rows(
+        [], incoming, default_new_purpose="出差"
+    )
+    store.save_trip_histories(incoming, default_new_purpose="出差")
+    stored = store.get_trip_history(limit=None)
+    assert stored[0]["purpose"] == preview[0]["purpose"] == "出差"
+    print("✓ 体积预演计入新增行默认目的（与落库形状一致）")
+
+
 def test_import_without_user_data_keeps_quarantine_guidance():
     """隔离账号 + 备份不含任何用户数据：不重建主文件（重建会抹掉
     .corrupt-* / .quarantine 的恢复指引，让用户误以为已恢复），返回

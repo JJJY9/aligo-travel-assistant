@@ -48,7 +48,7 @@ from utils.preference_values import (
     has_preference_value,
     is_manageable_pref_type,
 )
-from utils.timestamps import chronological_key, to_aware
+from utils.timestamps import chronological_key, parse_iso_datetime, to_aware
 from utils.trip_dedupe import trip_id_number, trip_id_text
 from utils.turn_meta import extract_turn_meta
 
@@ -2220,11 +2220,21 @@ class LongTermMemory:
                 self._may_recreate = False
 
     @_locked_mutation
-    def append_preference(self, pref_type: str, value: Any) -> Any:
+    def append_preference(
+        self,
+        pref_type: str,
+        value: Any,
+        *,
+        expected_value: Any = None,
+    ) -> Any:
         """在锁内重新加载并追加一个偏好值（列表语义），返回合并后的值。
 
         ``get_preference() + save_preference()`` 的读改写会覆盖并发写入的
         偏好（例如本轮 LLM 调用期间用户在记忆面板修改了同一类型）。
+
+        ``expected_value`` 是调用方打开编辑时的值快照（乐观并发）：给定且
+        与锁内当前值不一致时抛 ValueError（Web 映射 409）——条件追加不能
+        退化为无条件追加，否则客户端以为带上了并发保护却永远拿不到冲突。
         """
         _reject_reserved_preference_type(pref_type)
         # 存储层是直连调用方（独立脚本 / 技能）的最后一道守卫：不可寻址
@@ -2240,6 +2250,12 @@ class LongTermMemory:
                 existing = pref
                 break
         current = existing.get("value") if existing is not None else None
+        if expected_value is not None and (
+            existing is None
+            or canonical_preference_value(current)
+            != canonical_preference_value(expected_value)
+        ):
+            raise ValueError("偏好已在其它会话被修改，请刷新后重试")
         merged = merge_preference_value(current, value)
         if not has_preference_value(merged):
             # 空值 append 是 no-op（不落库、不抛错）：与既有「空列表追加
@@ -2430,6 +2446,11 @@ class LongTermMemory:
     @_locked_mutation
     def add_hotel_brand(self, brand: str):
         """添加酒店品牌偏好（追加到列表）"""
+        if not has_preference_value([brand]):
+            # 空品牌是 no-op（与 append_preference / PG 口径一致）：落库后
+            # 下一次加载的迁移清洗会整条丢弃并生成 .migrate-backup，
+            # 调用方看到「成功」而偏好实际消失
+            return
         # 查找 hotel_brands 偏好
         preferences = self.data["preferences"]
         found = False
@@ -2479,6 +2500,9 @@ class LongTermMemory:
     @_locked_mutation
     def add_airline(self, airline: str):
         """添加航空公司偏好（追加到列表）"""
+        if not has_preference_value([airline]):
+            # 空航司是 no-op（与 append_preference / PG 口径一致）
+            return
         # 查找 airlines 偏好
         preferences = self.data["preferences"]
         found = False
@@ -3341,7 +3365,16 @@ class LongTermMemory:
                 value = trip_info.get(key)
                 if value is not None:
                     existing[key] = value
-            existing["timestamp"] = datetime.now().isoformat()
+            # 调用方带合法备份时间戳时沿用（与 PG 单条更新同口径）：
+            # 无条件刷新会丢弃导入快照里的原始时间
+            updated_timestamp = trip_info.get("timestamp")
+            existing["timestamp"] = (
+                updated_timestamp
+                if isinstance(updated_timestamp, str)
+                and updated_timestamp
+                and parse_iso_datetime(updated_timestamp) is not None
+                else datetime.now().isoformat()
+            )
             trip_id = str(existing.get("trip_id") or "")
             if not trip_id:
                 # 旧数据里可能有没有 trip_id 的历史行程：去重命中时补发
@@ -3352,14 +3385,17 @@ class LongTermMemory:
             return trip_id, False
 
         record = dict(trip_info)
-        if default_new_purpose and not record.get("purpose"):
-            # 默认目的只在写锁内确认「本次确属新增」时补：锁外预判会把
-            # 并发期间用户刚设置的 purpose 当成显式更新覆盖掉
+        # 只有显式 None / 缺键才补默认目的：显式空串是「用户清空」，
+        # 与批量保存 / PG 后端同口径原样保留
+        if record.get("purpose") is None and default_new_purpose is not None:
             record["purpose"] = default_new_purpose
+        # 生成值放在 record 之后：单条新增与 PG 单条 INSERT 同口径，忽略
+        # 调用方带来的 trip_id / timestamp——直接复用导出快照写入会造出
+        # 重复 trip_id；备份编号的保真由批量恢复路径负责
         trip_record = {
+            **record,
             "trip_id": self._next_trip_id(),
             "timestamp": datetime.now().isoformat(),
-            **record
         }
         # 不可变 UID 标识：发放在 **trip_info 之后，调用方传入的同名字段
         # 不能覆盖；导出端据此生成稳定的日历 UID（编辑行程不换事件身份）

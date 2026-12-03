@@ -1167,11 +1167,16 @@ def update_document(
         snapshot: tuple[str, dict[str, str]],
     ) -> bool:
         current_text, current_meta = snapshot
-        wanted_meta = {
-            str(key): str(value)
-            for key, value in (metadata or {}).items()
-            if key not in _INTERNAL_META_KEYS
-        }
+        if metadata is None:
+            # 省略 metadata 与 Web / CLI 入口同口径：沿用库内现有用户元数据，
+            # 原样保存判定不能把「只改正文」误判成元数据被清空而整组重建
+            wanted_meta = dict(current_meta)
+        else:
+            wanted_meta = {
+                str(key): str(value)
+                for key, value in metadata.items()
+                if key not in _INTERNAL_META_KEYS
+            }
         return (
             _normalize_newlines(text).strip()
             == _normalize_newlines(current_text).strip()
@@ -1223,25 +1228,40 @@ def update_document(
         logger.debug("原样保存预检失败，按完整流程处理", exc_info=True)
 
     agent = _get_agent()
-    documents = _chunk_documents(
-        text,
+
+    def _build_documents(
+        source_metadata: dict[str, str] | None,
+        *,
+        allowed_user_keys: set[str] | None,
+        existing_user_meta: dict[str, str] | None,
+    ) -> list[dict[str, Any]]:
+        docs = _chunk_documents(
+            text,
+            source_metadata,
+            allowed_user_keys=allowed_user_keys,
+            existing_user_meta=existing_user_meta,
+        )
+        if (
+            isinstance(source_metadata, dict)
+            and source_metadata.get("source")
+            and source_metadata.get("file_path")
+        ):
+            # 内置知识库文档（init 脚本写入，带 source + file_path）被面板 /
+            # CLI 编辑：给新分片打上编辑标记，下一次 init 重建会保留编辑版并
+            # 跳过对应源文件——否则「重建 = 源文件重新导入」会把用户的修改
+            # 静默抹掉
+            for document in docs:
+                document["metadata"] = {
+                    **document["metadata"],
+                    "user_edited": "1",
+                }
+        return docs
+
+    documents = _build_documents(
         metadata,
         allowed_user_keys=existing_user_keys,
         existing_user_meta=existing_user_meta,
     )
-    if (
-        isinstance(metadata, dict)
-        and metadata.get("source")
-        and metadata.get("file_path")
-    ):
-        # 内置知识库文档（init 脚本写入，带 source + file_path）被面板 / CLI
-        # 编辑：给新分片打上编辑标记，下一次 init 重建会保留编辑版并跳过
-        # 对应源文件——否则「重建 = 源文件重新导入」会把用户的修改静默抹掉
-        for document in documents:
-            document["metadata"] = {
-                **document["metadata"],
-                "user_edited": "1",
-            }
     stored_size = sum(len(document["content"]) for document in documents)
     if stored_size > DOC_MAX_CHARS:
         # 提交文本含分片分隔符时可能略超上限，但重新分片后的实际入库总长
@@ -1325,9 +1345,20 @@ def update_document(
                     "知识片段已在其他会话被修改（元数据已变化），"
                     "请刷新后重新编辑"
                 )
+        effective_metadata = metadata
+        if effective_metadata is None and snapshot_details is not None:
+            # 省略 metadata = 沿用库内现有用户元数据（Web / CLI 入口同口径）。
+            # 用写锁内的权威快照重建分片，而不是锁外预检快照：并发修改的
+            # 元数据不能被一次「只改正文」的保存按旧值静默写回
+            effective_metadata = dict(snapshot_details[1])
+            documents = _build_documents(
+                effective_metadata,
+                allowed_user_keys=set(effective_metadata),
+                existing_user_meta=dict(effective_metadata),
+            )
         _apply_per_part_metadata(
             documents,
-            metadata,
+            effective_metadata,
             per_part_metas,
             snapshot_details[1] if snapshot_details is not None else None,
         )
