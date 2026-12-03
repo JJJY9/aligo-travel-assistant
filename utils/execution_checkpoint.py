@@ -589,6 +589,43 @@ class CheckpointStore:
             return len(list(self.root.glob("*.json")))
 
 
+def turn_checkpoint_key(
+    user_id: str, session_id: str, turn_id: str, content: str
+) -> str:
+    """一轮编排的执行检查点键（与 agents.conversation 共用一个构造）。
+
+    键绑定本轮提问内容：同一 turn_id 换了消息不能复用上一问的子智能体
+    结果；落盘只存该键的哈希，原始用户 / 会话标识不落到运行期文件。
+    """
+    content_digest = hashlib.sha256(str(content).encode("utf-8")).hexdigest()[
+        :16
+    ]
+    return f"{user_id}:{session_id}:{turn_id}:{content_digest}"
+
+
+def clear_turn_checkpoint(
+    user_id: str,
+    session_id: str,
+    turn_id: str,
+    content: str,
+    store: CheckpointStore | None = None,
+) -> bool:
+    """删除某一轮的执行检查点（编辑 / 重新生成删除该轮时调用）。
+
+    只清目标轮次：同会话其它轮次的检查点仍供失败重试复用。删除失败只
+    记日志（长期记忆的删除已完成），残留由 TTL 与条目上限兜底。
+    """
+    try:
+        target = store if store is not None else CheckpointStore()
+        target.clear(
+            turn_checkpoint_key(user_id, session_id, turn_id, content)
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - 清理失败不阻断删除操作
+        logger.warning("清理轮次执行检查点失败: %s", exc)
+        return False
+
+
 def clear_session_checkpoints(
     user_id: str, session_id: str, store: CheckpointStore | None = None
 ) -> int:

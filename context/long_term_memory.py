@@ -2572,6 +2572,7 @@ class LongTermMemory:
         *,
         added_by_session: dict[str, int] | None = None,
         matched_out: list[int] | None = None,
+        added_messages_out: list[dict[str, Any]] | None = None,
     ) -> int:
         """批量追加聊天消息（备份恢复）：一次重载 + 一次原子写回。
 
@@ -2584,8 +2585,10 @@ class LongTermMemory:
         计数：导入端「写入期间会话被删除」的迟到回滚据此只扣真正新增的
         消息（按备份段扣分会高估）。``matched_out`` 传入列表时写回本次
         命中已有库内容（含被跳过提问连带跳过的回答）的条数：幂等重导
-        新增为 0 时导入端仍可据此重试上次失败 / 中断的墓碑解禁。返回实际
-        写入的条数。
+        新增为 0 时导入端仍可据此重试上次失败 / 中断的墓碑解禁。
+        ``added_messages_out`` 传入列表时回填本次实际写入的消息身份
+        （会话 / 角色 / 内容）：迟到删除回滚据此精确删除这些行，不再
+        整会话删除，避免抹掉导入前的既有历史。返回实际写入的条数。
         """
         now = datetime.now().isoformat()
         if added_by_session is not None:
@@ -2628,6 +2631,20 @@ class LongTermMemory:
                     "session_id": message.get("session_id"),
                 }
             )
+        if added_messages_out is not None:
+            added_messages_out.clear()
+            added_messages_out.extend(
+                {
+                    "session_id": (
+                        str(message["session_id"])
+                        if message.get("session_id") is not None
+                        else None
+                    ),
+                    "role": message["role"],
+                    "content": message["content"],
+                }
+                for message in to_add
+            )
         if not to_add:
             if dedupe and had_incoming:
                 # 幂等恢复（没有新增消息）也把旧版本追加在末尾的乱序历史
@@ -2665,6 +2682,77 @@ class LongTermMemory:
         self._persist()
         logger.info("Bulk imported %d chat messages", added)
         return added
+
+    @_locked_mutation
+    def delete_imported_messages(self, messages: list[dict[str, Any]]) -> int:
+        """精确删除本次导入实际写入的消息（迟到删除回滚用）。
+
+        只按（会话, 角色, 内容）多重集删除本次导入写入的条数，绝不整会话
+        删除：导入前的既有历史不受影响。同键既有消息在导入去重时已被
+        跳过、不会出现在本列表里；并发进程若恰好追加了同文消息，这里
+        只删一条，删除数量与本次实际写入一致。
+        """
+        remove_counts: Counter[tuple[str, str, str]] = Counter()
+        for message in messages or []:
+            session_id = message.get("session_id")
+            if session_id is None:
+                continue
+            remove_counts[
+                (
+                    str(session_id),
+                    str(message.get("role") or ""),
+                    str(message.get("content") or ""),
+                )
+            ] += 1
+        if not remove_counts:
+            return 0
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for item in self.data["chat_history"]:
+            session_id = item.get("session_id")
+            if session_id is not None:
+                key = (
+                    str(session_id),
+                    str(item.get("role") or ""),
+                    str(item.get("content") or ""),
+                )
+                if remove_counts.get(key, 0) > 0:
+                    remove_counts[key] -= 1
+                    removed += 1
+                    continue
+            kept.append(item)
+        if removed:
+            self.data["chat_history"] = kept
+            statistics = self.data.setdefault("statistics", {})
+            statistics["total_messages"] = max(
+                0, int(statistics.get("total_messages") or 0) - removed
+            )
+            self._persist()
+            logger.info(
+                "Rolled back %d imported chat messages", removed
+            )
+        return removed
+
+    @_locked_mutation
+    def clear_session_metadata(self, session_id: str) -> bool:
+        """只清理会话标题 / 置顶 / 归档，不触碰消息与行程链接。
+
+        迟到删除回滚在仅由导入写入、现已无消息的会话上使用：既能清掉
+        本次导入带来的元数据幽灵，又不会像 ``delete_chat_session`` 那样
+        可能误删并发写入的消息。返回是否有改动。
+        """
+        titles = self.data.get("session_titles") or {}
+        pinned = self.data.get("pinned_sessions") or []
+        archived = self.data.get("archived_sessions") or []
+        changed = session_id in titles
+        titles.pop(session_id, None)
+        if _drop_session_refs(pinned, session_id):
+            changed = True
+        if _drop_session_refs(archived, session_id):
+            changed = True
+        if changed:
+            self._persist()
+        return changed
 
     @_locked_mutation
     def add_chat_turn(

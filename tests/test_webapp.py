@@ -4838,10 +4838,10 @@ def test_import_marker_covers_late_rollback(monkeypatch):
     seen: list[bool] = []
     real_many = state.recently_deleted_many
 
-    def wrapped(uid, ids):
+    def wrapped(uid, ids, **kwargs):
         if uid == user_id:
             seen.append(state.is_user_import_active(user_id))
-        return real_many(uid, ids)
+        return real_many(uid, ids, **kwargs)
 
     monkeypatch.setattr(state, "recently_deleted_many", wrapped)
     backup = {
@@ -8898,6 +8898,185 @@ def test_import_rolls_back_sessions_deleted_during_write(monkeypatch):
     print("✓ /api/import 回滚恢复写入期间被删除的会话")
 
 
+def test_import_rollback_preserves_preexisting_history(monkeypatch):
+    """迟到删除回滚只删本次导入写入的消息，导入前既有历史不能一起抹掉。"""
+    from context.long_term_memory import LongTermMemory
+    from context.storage import create_long_term_memory
+    from utils import user_import as user_import_module
+
+    client = _client()
+    user_id = _unique_user("web_test_import_keep")
+    state = client.app.state.aligo
+    flags = {"late": False}
+    monkeypatch.setattr(
+        state,
+        "is_recently_deleted",
+        lambda uid, sid: uid == user_id and sid == "s-keep" and flags["late"],
+    )
+    store = create_long_term_memory(user_id, str(MEMORY_DIR))
+    try:
+        store.add_chat_message("user", "导入前历史", "s-keep")
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+
+    original_import = user_import_module.import_user_data
+
+    def import_then_flag(store_obj, sections, **kwargs):
+        counts = original_import(store_obj, sections, **kwargs)
+        flags["late"] = True
+        return counts
+
+    monkeypatch.setattr(user_import_module, "import_user_data", import_then_flag)
+    whole_deletes: list[str] = []
+    original_delete = LongTermMemory.delete_chat_session
+
+    def spy_delete(self, session_id):
+        whole_deletes.append(str(session_id))
+        return original_delete(self, session_id)
+
+    monkeypatch.setattr(LongTermMemory, "delete_chat_session", spy_delete)
+    backup = {
+        "chat_history": [
+            {
+                "role": "assistant",
+                "content": "备份新增",
+                "session_id": "s-keep",
+            }
+        ]
+    }
+    try:
+        response = client.post(
+            "/api/import", params={"user_id": user_id}, json={"backup": backup}
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["messages_added"] == 0, payload
+        assert any(
+            "已回滚本次导入的 1 条消息" in item for item in payload["skipped"]
+        ), payload["skipped"]
+        assert whole_deletes == [], "回滚不能按整会话删除"
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            contents = [
+                str(item.get("content"))
+                for item in store.get_chat_history(session_id="s-keep")
+            ]
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        assert contents == ["导入前历史"], contents
+    finally:
+        _cleanup(user_id)
+    print("✓ 迟到回滚只删本次导入消息，保留导入前历史")
+
+
+def test_import_rollback_trip_only_reference_keeps_history(monkeypatch):
+    """备份只有引用既有会话的行程：墓碑复查命中时不得删除该会话的任何消息。"""
+    from context.long_term_memory import LongTermMemory
+    from context.storage import create_long_term_memory
+    from utils import user_import as user_import_module
+
+    client = _client()
+    user_id = _unique_user("web_test_import_triponly")
+    state = client.app.state.aligo
+    flags = {"late": False}
+    monkeypatch.setattr(
+        state,
+        "is_recently_deleted",
+        lambda uid, sid: uid == user_id and sid == "s-link" and flags["late"],
+    )
+    store = create_long_term_memory(user_id, str(MEMORY_DIR))
+    try:
+        store.add_chat_message("user", "既有会话历史", "s-link")
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+
+    original_import = user_import_module.import_user_data
+
+    def import_then_flag(store_obj, sections, **kwargs):
+        counts = original_import(store_obj, sections, **kwargs)
+        flags["late"] = True
+        return counts
+
+    monkeypatch.setattr(user_import_module, "import_user_data", import_then_flag)
+    whole_deletes: list[str] = []
+    original_delete = LongTermMemory.delete_chat_session
+
+    def spy_delete(self, session_id):
+        whole_deletes.append(str(session_id))
+        return original_delete(self, session_id)
+
+    monkeypatch.setattr(LongTermMemory, "delete_chat_session", spy_delete)
+    backup = {
+        "trip_history": [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-01-01",
+                "session_id": "s-link",
+            }
+        ]
+    }
+    try:
+        response = client.post(
+            "/api/import", params={"user_id": user_id}, json={"backup": backup}
+        )
+        assert response.status_code == 200, response.text
+        assert whole_deletes == [], "只有行程引用时不能整会话删除"
+        store = create_long_term_memory(user_id, str(MEMORY_DIR))
+        try:
+            contents = [
+                str(item.get("content"))
+                for item in store.get_chat_history(session_id="s-link")
+            ]
+        finally:
+            close = getattr(store, "close", None)
+            if callable(close):
+                close()
+        assert contents == ["既有会话历史"], contents
+    finally:
+        _cleanup(user_id)
+    print("✓ trip-only 引用的既有会话不被迟到回滚删除")
+
+
+def test_import_reports_tombstone_channel_unavailable(monkeypatch):
+    """共享墓碑通道不可用：恢复照常完成，但必须提示删除可能被写回。"""
+    client = _client()
+    state = client.app.state.aligo
+    user_id = _unique_user("web_test_import_tombwarn")
+    monkeypatch.setattr(
+        state, "_shared_tombstones", lambda force=False: None
+    )
+    backup = {
+        "chat_history": [
+            {"role": "user", "content": "恢复", "session_id": "s-warn"}
+        ]
+    }
+    try:
+        response = client.post(
+            "/api/import", params={"user_id": user_id}, json={"backup": backup}
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["ok"] is True, payload
+        assert payload["tombstone_check_unavailable"] is True, payload
+        assert any(
+            "无法检查共享删除墓碑" in item for item in payload["warnings"]
+        ), payload
+        # 提示不能混进 skipped：skipped_total 只统计真正未写入的条目
+        assert not any(
+            "无法检查共享删除墓碑" in item for item in payload["skipped"]
+        ), payload["skipped"]
+    finally:
+        _cleanup(user_id)
+    print("✓ 共享墓碑不可用时 /api/import 给出可操作提示")
+
+
 def test_import_partial_failure_still_rolls_back_late_deleted(monkeypatch):
     """导入中途失败（消息已提交）：迟到删除回滚不能跳过，删除不能被撤销。"""
     from context.storage import create_long_term_memory
@@ -8976,14 +9155,21 @@ def test_import_rollback_failure_reports_not_ok(monkeypatch):
         return counts
 
     monkeypatch.setattr(user_import_module, "import_user_data", import_then_delete)
-    original_delete = LongTermMemory.delete_chat_session
+    # 迟到回滚现在只删除本次导入写入的消息（不再整会话删除）：让精确
+    # 删除接口失败，模拟存储层故障
+    original_delete = LongTermMemory.delete_imported_messages
 
-    def failing_delete(self, session_id):
-        if str(session_id) == "s-late":
+    def failing_delete(self, messages):
+        if any(
+            str(message.get("session_id")) == "s-late"
+            for message in messages or []
+        ):
             raise MemoryPersistenceError("PostgreSQL 操作失败：connection lost")
-        return original_delete(self, session_id)
+        return original_delete(self, messages)
 
-    monkeypatch.setattr(LongTermMemory, "delete_chat_session", failing_delete)
+    monkeypatch.setattr(
+        LongTermMemory, "delete_imported_messages", failing_delete
+    )
     backup = {
         "chat_history": [
             {"role": "user", "content": "回滚会失败", "session_id": "s-late"}
@@ -9112,6 +9298,12 @@ def test_preference_storage_failure_maps_503(monkeypatch, caplog):
     monkeypatch.setattr(
         server_module, "_open_long_term", lambda user_id, strict=False, **kwargs: _BrokenStore()
     )
+    invalidations: list[str] = []
+    monkeypatch.setattr(
+        server_module,
+        "_invalidate_preference_caches",
+        lambda user_id: invalidations.append(user_id),
+    )
     client = _client()
     with caplog.at_level(logging.WARNING, logger="webapp.server"):
         saved = client.put(
@@ -9129,6 +9321,9 @@ def test_preference_storage_failure_maps_503(monkeypatch, caplog):
     )
     assert deleted.status_code == 503
     assert "删除失败" in deleted.json()["detail"]
+    # 提交后断连等「结果未知」也可能已删除成功：缓存必须照样失效，
+    # 不能让面板继续回显旧偏好
+    assert invalidations == ["pref-fail"], invalidations
     print("✓ 偏好写入 / 删除失败映射 503（日志带 user_id / 请求 ID）")
 
 
@@ -10864,6 +11059,180 @@ def test_delete_session_busy_lock_refused(monkeypatch):
     assert response.status_code == 409
     assert "正在生成回复" in response.json()["detail"]
     print("✓ 删除会话在用户锁忙碌时有界返回 409")
+
+
+def test_delete_preference_busy_lock_refused(monkeypatch):
+    """偏好删除与回合延迟提交共用用户锁：锁忙碌时有界返回 409。"""
+    import asyncio as asyncio_module
+
+    from webapp import server as server_module
+
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+    client = TestClient(app)
+
+    class _StuckLock:
+        async def acquire(self):
+            await asyncio_module.sleep(30)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(state, "lock_for", lambda user_id: _StuckLock())
+    monkeypatch.setattr(server_module, "_DELETE_LOCK_TIMEOUT_SEC", 0.05)
+    user_id = _unique_user("web_test_pref_busy")
+    response = client.delete(
+        "/api/preferences/home_location", params={"user_id": user_id}
+    )
+    assert response.status_code == 409
+    assert "回答正在生成" in response.json()["detail"]
+    print("✓ 删除偏好在用户锁忙碌时有界返回 409")
+
+
+def test_delete_trip_busy_lock_refused(monkeypatch):
+    """行程删除与回合落库共用用户锁：锁忙碌时有界返回 409 且行程仍在。"""
+    import asyncio as asyncio_module
+
+    from context.storage import create_long_term_memory
+    from webapp import server as server_module
+
+    app = create_app(model=UsageTrackingModel(_FakeModel()))
+    state = app.state.aligo
+    client = TestClient(app)
+    user_id = _unique_user("web_test_trip_busy")
+    store = create_long_term_memory(user_id, str(MEMORY_DIR))
+    try:
+        trip_id = store.save_trip_history(
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-05-01",
+            }
+        )
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+
+    class _StuckLock:
+        async def acquire(self):
+            await asyncio_module.sleep(30)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(state, "lock_for", lambda user_id: _StuckLock())
+    monkeypatch.setattr(server_module, "_DELETE_LOCK_TIMEOUT_SEC", 0.05)
+    try:
+        response = client.delete(
+            f"/api/trips/{trip_id}", params={"user_id": user_id}
+        )
+        assert response.status_code == 409
+        assert "回答正在生成" in response.json()["detail"]
+        listed = client.get("/api/trips", params={"user_id": user_id})
+        assert listed.status_code == 200, listed.text
+        assert trip_id in [
+            item["trip_id"] for item in listed.json()["trips"]
+        ], "取锁失败时不能删除行程"
+    finally:
+        _cleanup(user_id)
+    print("✓ 删除行程在用户锁忙碌时有界返回 409")
+
+
+def test_trip_writes_invalidate_summary_caches(monkeypatch):
+    """行程新增 / 编辑 / 删除成功后都要失效长期总结缓存。"""
+    from webapp import server as server_module
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        server_module,
+        "_invalidate_trip_summaries",
+        lambda user_id: calls.append(user_id),
+    )
+    client = _client()
+    user_id = _unique_user("web_test_trip_summary")
+    try:
+        created = client.post(
+            "/api/trips",
+            json={
+                "user_id": user_id,
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": "2026-05-01",
+            },
+        )
+        assert created.status_code == 201, created.text
+        trip_id = created.json()["trip_id"]
+        updated = client.put(
+            f"/api/trips/{trip_id}",
+            json={"user_id": user_id, "purpose": "出差"},
+        )
+        assert updated.status_code == 200, updated.text
+        deleted = client.delete(
+            f"/api/trips/{trip_id}", params={"user_id": user_id}
+        )
+        assert deleted.status_code == 200, deleted.text
+        assert calls == [user_id, user_id, user_id], calls
+    finally:
+        _cleanup(user_id)
+    print("✓ 行程写路径失效长期总结缓存")
+
+
+def test_delete_last_turn_clears_only_target_checkpoint(monkeypatch):
+    """未删空时只清理被删轮次的检查点，不整会话清空。"""
+    from context.storage import create_long_term_memory
+    from utils.turn_meta import attach_turn_meta
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_ckpt_turn")
+    store = create_long_term_memory(user_id, str(MEMORY_DIR))
+    try:
+        store.add_chat_turn("第一问", "第一答", "s-ckpt-turn")
+        store.add_chat_message("user", "第二问", "s-ckpt-turn")
+        store.add_chat_message(
+            "assistant",
+            json.dumps(
+                attach_turn_meta(
+                    {"text": "第二答"}, {"client_turn_id": "turn-2"}
+                ),
+                ensure_ascii=False,
+            ),
+            "s-ckpt-turn",
+        )
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+
+    turn_calls: list[tuple] = []
+    session_calls: list[tuple] = []
+    monkeypatch.setattr(
+        server_module,
+        "clear_turn_checkpoint",
+        lambda *args: turn_calls.append(args) or True,
+    )
+    monkeypatch.setattr(
+        server_module,
+        "clear_session_checkpoints",
+        lambda *args: session_calls.append(args) or 0,
+    )
+    try:
+        response = client.delete(
+            "/api/sessions/s-ckpt-turn/last-turn",
+            params={
+                "user_id": user_id,
+                "expect": "第二问",
+                "turn_id": "turn-2",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["removed"] == 2, response.text
+        assert turn_calls == [(user_id, "s-ckpt-turn", "turn-2", "第二问")]
+        assert session_calls == []
+    finally:
+        _cleanup(user_id)
+    print("✓ 未删空时只清理被删轮次的检查点")
 
 
 def test_sessions_export_rejects_messages_without_session():

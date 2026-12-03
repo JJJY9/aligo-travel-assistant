@@ -3237,6 +3237,7 @@ def _import_user_data_locked(
     applied_pinned: set[str] = set()
     applied_archived: set[str] = set()
     msg_by_session: dict[str, int] = {}
+    msg_added: list[dict[str, Any]] = []
 
     preferences = sections.get("preferences", {})
     if preferences:
@@ -3286,6 +3287,7 @@ def _import_user_data_locked(
                     dedupe=True,
                     added_by_session=msg_by_session,
                     matched_out=matched_out,
+                    added_messages_out=msg_added,
                 )
             else:
                 added = store.add_chat_messages(
@@ -3468,6 +3470,7 @@ def _import_user_data_locked(
                 "pinned": set(applied_pinned),
                 "archived": set(applied_archived),
                 "messages_by_session": dict(msg_by_session),
+                "added_messages": list(msg_added),
             }
         )
     return result

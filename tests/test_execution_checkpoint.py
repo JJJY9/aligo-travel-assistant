@@ -745,6 +745,38 @@ def test_clear_scope_file_not_found_not_warned(monkeypatch, caplog):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_turn_checkpoint_key_and_clear_turn_checkpoint():
+    """轮次键只删目标轮次，同 scope 的其它轮次检查点保留。"""
+    from utils.execution_checkpoint import (
+        clear_turn_checkpoint,
+        turn_checkpoint_key,
+    )
+
+    store, root = _store()
+    try:
+        key = turn_checkpoint_key("u1", "s1", "t1", "问题")
+        expected = (
+            "u1:s1:t1:"
+            + hashlib.sha256("问题".encode("utf-8")).hexdigest()[:16]
+        )
+        assert key == expected
+        other = turn_checkpoint_key("u1", "s1", "t2", "问题")
+        store.save(key, {"status": "running"}, scope="u1:s1")
+        store.save(other, {"status": "running"}, scope="u1:s1")
+        assert clear_turn_checkpoint(
+            "u1", "s1", "t1", "问题", store=store
+        )
+        assert store.load(key) is None
+        assert store.load(other) is not None
+        # 已不存在时是 no-op，不抛异常
+        assert clear_turn_checkpoint(
+            "u1", "s1", "t1", "问题", store=store
+        )
+        print("✓ 轮次检查点精确清理")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_unlink_if_unchanged_respects_replaced_file():
     """stat 与 unlink 之间被另一实例 os.replace 的新文件不能被删。"""
     store, root = _store()
@@ -918,6 +950,7 @@ if __name__ == "__main__":
     test_orchestration_checkpoint_store_cleans_legacy()
     test_default_store_cleans_stale_legacy_checkpoints()
     test_explicit_root_does_not_clean_legacy_checkpoints()
+    test_turn_checkpoint_key_and_clear_turn_checkpoint()
     test_unlink_if_unchanged_respects_replaced_file()
     import pytest as _pytest
 

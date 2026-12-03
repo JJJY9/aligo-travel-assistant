@@ -10,7 +10,6 @@
 - 结果写入短期 / 长期记忆。
 """
 import asyncio
-import hashlib
 import inspect
 import json
 import logging
@@ -35,6 +34,7 @@ from context.short_term_memory import (
 )
 from utils.circuit_breaker import CircuitBreaker, CircuitOpenError
 from utils.errors import MemoryPersistenceError, UserFacingError
+from utils.execution_checkpoint import turn_checkpoint_key
 from utils.json_safe import sanitize_json
 from utils.llm_resilience import RetryBudgetExhausted, retry_with_backoff
 from utils.log_redact import redact_secret, redacted_exc_text
@@ -459,13 +459,10 @@ class ConversationRuntime:
                 # 复用已成功的子智能体结果（client_turn_id 由前端生成）。
                 # 键同时绑定本轮提问内容：前端复用 / 客户端 bug 让同一
                 # turn_id 换了消息时，不能复用上一问的子智能体结果
-                content_digest = hashlib.sha256(
-                    str(user_input).encode("utf-8")
-                ).hexdigest()[:16]
                 user_id = str(getattr(self.memory, "user_id", ""))
                 session_id = str(getattr(self.memory, "session_id", ""))
-                reply_options["checkpoint_key"] = (
-                    f"{user_id}:{session_id}:{turn_id}:{content_digest}"
+                reply_options["checkpoint_key"] = turn_checkpoint_key(
+                    user_id, session_id, turn_id, user_input
                 )
                 if checkpoint_scope_supported:
                     # 会话删除时按 user:session 定向清理检查点（落盘只存哈希）

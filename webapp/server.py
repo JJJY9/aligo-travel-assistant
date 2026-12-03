@@ -101,7 +101,10 @@ from utils.errors import (
     PartialImportError,
     UserFacingError,
 )
-from utils.execution_checkpoint import clear_session_checkpoints
+from utils.execution_checkpoint import (
+    clear_session_checkpoints,
+    clear_turn_checkpoint,
+)
 from utils.circuit_breaker import CircuitBreaker, CircuitOpenError
 from utils.console import (
     configure_stdio,
@@ -3443,7 +3446,11 @@ class AligoWebApp:
         return remaining is not None
 
     def recently_deleted_many(
-        self, user_id: str, session_ids: Any
+        self,
+        user_id: str,
+        session_ids: Any,
+        *,
+        status_out: dict[str, Any] | None = None,
     ) -> set[str]:
         """批量版 :meth:`is_recently_deleted`：一次流水线代替逐键 EXISTS。
 
@@ -3452,6 +3459,11 @@ class AligoWebApp:
         导入槽数分钟。本地墓碑语义与单键一致（命中即返回 True，并尽力
         补写共享墓碑）；其余 ID 按 500 个一批 ``pipeline().exists``，
         后端故障时按 ``_tombstone_failed`` 降级并回退进程内结论。
+
+        ``status_out`` 传入 dict 时回填 ``shared_checked``：本次是否真的
+        查过共享墓碑通道。共享通道不可用 / 读取失败时为 False——调用方
+        （备份恢复）据此提示「刚删除的会话可能被写回」，不能把 fail-open
+        结论静默当成「没有会话被删」。
         """
         ids = list(dict.fromkeys(sid for sid in session_ids if sid))
         if not ids:
@@ -3460,6 +3472,8 @@ class AligoWebApp:
         # 不能绕过被替换的行为）
         single = self.is_recently_deleted
         if getattr(single, "__func__", None) is not AligoWebApp.is_recently_deleted:
+            if status_out is not None:
+                status_out["shared_checked"] = False
             return {sid for sid in ids if single(user_id, sid)}
         self._maybe_replay_pending()
         now = time.monotonic()
@@ -3485,7 +3499,11 @@ class AligoWebApp:
                     pending.append(session_id)
         client = self._shared_tombstones()
         if client is None:
+            if status_out is not None:
+                status_out["shared_checked"] = False
             return deleted
+        if status_out is not None:
+            status_out["shared_checked"] = True
         try:
             for session_id, token, remaining in shared_heal:
                 # 与单键路径同一自愈语义：本地墓碑仍有效时顺带补写共享
@@ -3530,6 +3548,8 @@ class AligoWebApp:
                             deleted.add(session_id)
         except Exception as exc:  # noqa: BLE001 - 读失败时回退进程内墓碑
             self._tombstone_failed(exc, "批量读取")
+            if status_out is not None:
+                status_out["shared_checked"] = False
             return deleted
         self._tombstones_shared = True
         self._tombstone_retry_at = 0.0
@@ -5246,6 +5266,24 @@ def _invalidate_summary_caches(
         )
     except Exception:  # noqa: BLE001 - 缓存清理失败由下次重算兜底
         logger.debug("清理摘要缓存失败", exc_info=True)
+
+
+def _invalidate_trip_summaries(user_id: str) -> None:
+    """行程新增 / 编辑 / 删除 / 导入后失效长期总结缓存。
+
+    长期总结的输入包含行程历史，正常路径靠窗口指纹发现变化；但摘要
+    LLM 失败进入 60 秒冷却时只比对共享会话版本，而行程写路径从不推进
+    该版本——已删 / 已编辑的行程会继续作为历史事实进入意图上下文与
+    记忆查询。``include_recent=False``：行程不写短期窗口，各会话的滚动
+    摘要累积应保留。跨进程版本失败由 TTL 兜底，不影响已提交的写入。
+    """
+    _invalidate_summary_caches(user_id, include_recent=False)
+    try:
+        from context.storage import bump_session_cache_version
+
+        bump_session_cache_version(user_id, force=True)
+    except Exception:  # noqa: BLE001 - 版本推进失败由 TTL 兜底
+        logger.warning("推进行程摘要版本失败（%s）", user_id)
 
 
 def _safe_filename(value: str, fallback: str = "aligo") -> str:
@@ -8627,50 +8665,94 @@ def create_app(model: Any = None) -> FastAPI:
         return result
 
     @app.delete("/api/preferences/{pref_type}")
-    def delete_preference(
+    async def delete_preference(
         request: Request,
         pref_type: str = ApiPath(..., pattern=_PREF_TYPE_PATTERN),
         user_id: str = Query(..., pattern=_ID_PATTERN),
     ) -> dict[str, Any]:
-        """删除一条用户偏好（记忆面板的手动维护入口）。"""
-        _enforce_write_rate_limit(state, request)
-        # ``preferences`` 是旧版嵌套偏好容器：PUT 拒绝（写入会被下次加载
-        # 展开 / 丢弃），但 DELETE 必须放行——历史脏数据里保留的该类型行
-        # 是唯一一条无法经面板 / 导入自愈的偏好，不给删除入口就永远清不掉
-        # 删除是破坏性操作：PostgreSQL 不可用时不能静默作用在回退 JSON 上
-        # （恢复后偏好会「复活」），strict 打开会返回 503
-        store = _open_long_term(user_id, strict=True)
+        """删除一条用户偏好（记忆面板的手动维护入口）。
+
+        与删除会话 / 末轮同口径持每用户锁：回合结束时的延迟偏好提交也在
+        该锁内执行，删除不能再与它交错——否则已删偏好会被晚到的 upsert
+        写回，面板却已收到 deleted=true。
+        """
+        await asyncio.to_thread(_enforce_write_rate_limit, state, request)
+        if state.is_user_import_active(user_id):
+            # 恢复写入期间删除会被恢复结果覆盖，且等待整份恢复没有意义：
+            # 与 delete_session 的导入中语义一致直接拒绝
+            await asyncio.to_thread(_refund_write_rate_limit, state, request)
+            raise HTTPException(
+                status_code=409, detail="该账号正在恢复备份，请稍后再试"
+            )
+
+        def _run_delete() -> tuple[str, bool]:
+            # ``preferences`` 是旧版嵌套偏好容器：PUT 拒绝（写入会被下次
+            # 加载展开 / 丢弃），但 DELETE 必须放行——历史脏数据里保留的
+            # 该类型行是唯一一条无法经面板 / 导入自愈的偏好，不给删除入口
+            # 就永远清不掉。删除是破坏性操作：PostgreSQL 不可用时不能静默
+            # 作用在回退 JSON 上（恢复后偏好会「复活」），strict 打开会
+            # 返回 503
+            store = _open_long_term(user_id, strict=True)
+            try:
+                try:
+                    existing = store.get_preference()
+                except Exception:  # noqa: BLE001 - 读不到就只删精确键
+                    existing = None
+                removed = store.delete_preference(pref_type)
+                target_type = pref_type
+                # 精确键未命中时不再隐式删除 strip 后的规范键：PUT 会清理
+                # 影子行，另一标签页编辑规范键后，陈旧的影子行 URL 仍会
+                # 打到这里——跨键回退会把刚写入的规范偏好静默删掉。返回
+                # deleted=false，由面板按最新状态提示「已不存在」（与 CLI
+                # pref-delete 的精确删除同口径）。删除规范键后同时清理
+                # 首尾空白的影子行：否则被删偏好仍以「 home_location」形态
+                # 回显并占用类型名额（best-effort）
+                if removed and isinstance(existing, dict):
+                    shadows = shadow_preference_types(existing, target_type)
+                    if shadows:
+                        delete_many = getattr(
+                            store, "delete_preferences", None
+                        )
+                        try:
+                            if callable(delete_many):
+                                delete_many(shadows)
+                            else:
+                                for shadow in shadows:
+                                    store.delete_preference(shadow)
+                        except Exception:  # noqa: BLE001 - 清理失败不阻断
+                            logger.warning(
+                                "清理影子偏好失败（%d 条）", len(shadows)
+                            )
+            except Exception as exc:  # noqa: BLE001 - 写盘失败统一提示
+                logger.warning("删除偏好失败: %s", redact_paths(exc))
+                raise _storage_failure("删除失败", exc) from exc
+            finally:
+                _close_long_term(store)
+            return target_type, removed
+
+        lock = state.lock_for(user_id)
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=_DELETE_LOCK_TIMEOUT_SEC)
+        except (asyncio.TimeoutError, TimeoutError):
+            # 取锁失败前没有任何删除 / 存储写入：归还刚扣的写额度
+            await asyncio.to_thread(_refund_write_rate_limit, state, request)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "该账号正在恢复备份，请稍后再试"
+                    if state.is_user_import_active(user_id)
+                    else "回答正在生成，请稍后再试"
+                ),
+            ) from None
         try:
             try:
-                existing = store.get_preference()
-            except Exception:  # noqa: BLE001 - 读不到就只删精确键
-                existing = None
-            removed = store.delete_preference(pref_type)
-            target_type = pref_type
-            # 精确键未命中时不再隐式删除 strip 后的规范键：PUT 会清理影子行，
-            # 另一标签页编辑规范键后，陈旧的影子行 URL 仍会打到这里——跨键
-            # 回退会把刚写入的规范偏好静默删掉。返回 deleted=false，由面板
-            # 按最新状态提示「已不存在」（与 CLI pref-delete 的精确删除同口径）
-            # 删除规范键后同时清理首尾空白的影子行：否则被删偏好仍以
-            # 「 home_location」形态回显并占用类型名额（best-effort）
-            if removed and isinstance(existing, dict):
-                shadows = shadow_preference_types(existing, target_type)
-                if shadows:
-                    delete_many = getattr(store, "delete_preferences", None)
-                    try:
-                        if callable(delete_many):
-                            delete_many(shadows)
-                        else:
-                            for shadow in shadows:
-                                store.delete_preference(shadow)
-                    except Exception:  # noqa: BLE001 - 清理失败不阻断删除
-                        logger.warning("清理影子偏好失败（%d 条）", len(shadows))
-        except Exception as exc:  # noqa: BLE001 - 写盘失败统一提示
-            logger.warning("删除偏好失败: %s", redact_paths(exc))
-            raise _storage_failure("删除失败", exc) from exc
+                target_type, removed = await asyncio.to_thread(_run_delete)
+            finally:
+                # 结果未知（PG 提交后断连 → 503）时删除也可能已生效：
+                # 不失效快照会让面板继续回显已删偏好，直到 5 秒 TTL
+                _invalidate_preference_caches(user_id)
         finally:
-            _close_long_term(store)
-        _invalidate_preference_caches(user_id)
+            lock.release()
         return {"type": target_type, "deleted": removed}
 
     @app.get("/api/sessions", dependencies=[Depends(_cross_site_side_effect)])
@@ -9499,6 +9581,20 @@ def create_app(model: Any = None) -> FastAPI:
                     await asyncio.to_thread(
                         clear_session_checkpoints, user_id, session_id
                     )
+                elif turn_id and expect:
+                    # 非删空：只清被删这一轮的检查点（含用户提问与子智能体
+                    # 结果），不能整会话清空——那会清掉其它失败 / 取消回合
+                    # 供同键重试复用的缓存。检查点键绑定提问内容摘要，
+                    # 存储层按 strip 后内容比较：原文与 strip 后各试一次
+                    for candidate in {expect, expect.strip()}:
+                        if candidate:
+                            await asyncio.to_thread(
+                                clear_turn_checkpoint,
+                                user_id,
+                                session_id,
+                                turn_id,
+                                candidate,
+                            )
 
                 def _truncate_short_term() -> None:
                     # 短期记忆只是上下文缓存：清理失败不影响已完成的长期记忆删除。
@@ -10599,6 +10695,9 @@ def create_app(model: Any = None) -> FastAPI:
                 if created_flag
                 else len(trips) > len(before_trips)
             )
+            # 行程已写入：长期总结可能缓存了旧行程集合（冷却期不再校验
+            # 窗口指纹），失效必须覆盖后面「读取失败」的早退路径
+            _invalidate_trip_summaries(payload.user_id)
             # 按「id + 关键字段」定位本次保存的那条并按身份排除：历史里存在
             # 重复 trip_id 时，按 id 整条排除会连带隐藏其它行程的真实重叠
             saved_record = _find_saved_trip(
@@ -10739,6 +10838,9 @@ def create_app(model: Any = None) -> FastAPI:
             except PartialImportError as exc:
                 # 部分行已提交：与 CLI trips-import 同口径如实报告，
                 # 重试按同路线+同日期去重、可安全重跑（不回显底层文本）
+                # 已提交的行程同样要让长期总结失效
+                if not dry_run and (exc.created or exc.updated):
+                    _invalidate_trip_summaries(user_id)
                 logger.warning(
                     "导入行程部分完成: 已提交 %s 新增 / %s 更新",
                     exc.created,
@@ -10776,6 +10878,9 @@ def create_app(model: Any = None) -> FastAPI:
         finally:
             state.import_queue_slots.release()
             state.end_import(import_client)
+        if not dry_run and result.get("rows"):
+            # 非 dry_run 真正写入了行程：长期总结的冷却期缓存同样要失效
+            _invalidate_trip_summaries(user_id)
         if not result["rows"]:
             # CSV 标「第N行」（物理行号）、ICS 标「事件N」（事件序号）：
             # 与 CLI / 前端共用同一 helper，不能让 ICS 的错误丢掉序号
@@ -10885,6 +10990,8 @@ def create_app(model: Any = None) -> FastAPI:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             if not updated:
                 raise HTTPException(status_code=404, detail="行程不存在")
+            # 已写入：后面「读取失败」早退前也要失效旧行程摘要
+            _invalidate_trip_summaries(payload.user_id)
 
             try:
                 trips = store.get_trip_history(limit=None)
@@ -11170,6 +11277,10 @@ def create_app(model: Any = None) -> FastAPI:
                 removed, failure = apply_trip_dedupe(
                     store, plan["duplicate_entries"], plan.get("verify")
                 )
+                if removed:
+                    # 成功或部分删除都已改变行程集合：长期总结冷却期缓存
+                    # 不能再回放含重复行程的旧文本
+                    _invalidate_trip_summaries(user_id)
                 if failure is not None:
                     # 部分删除已生效：如实报告已删除数，重试可继续清理剩余。
                     # 底层失败文本可能含 SQL 语句 / 表名，与 _storage_failure
@@ -11283,36 +11394,64 @@ def create_app(model: Any = None) -> FastAPI:
         )
 
     @app.delete("/api/trips/{trip_id}")
-    def delete_trip(
+    async def delete_trip(
         request: Request,
         trip_id: str = ApiPath(..., pattern=_ID_PATTERN),
         user_id: str = Query(..., pattern=_ID_PATTERN),
     ) -> dict[str, Any]:
-        """删除一条历史行程（清理误记录）。"""
-        _enforce_write_rate_limit(state, request)
-        # 破坏性操作：PostgreSQL 不可用时不能静默作用在回退 JSON 上
-        # （恢复后行程会「复活」），strict 打开会返回 503
-        store = _open_long_term(user_id, strict=True)
+        """删除一条历史行程（清理误记录）。
+
+        与删除会话 / 偏好同口径持每用户锁：回合结束时的
+        ``save_trip_history`` 也在该锁内执行，删除不能再与它交错——否则
+        被删行程会被晚到的落库以同路线 + 同起止日期的身份重建。
+        """
+        await asyncio.to_thread(_enforce_write_rate_limit, state, request)
+
+        def _run_delete() -> bool:
+            # 破坏性操作：PostgreSQL 不可用时不能静默作用在回退 JSON 上
+            # （恢复后行程会「复活」），strict 打开会返回 503
+            store = _open_long_term(user_id, strict=True)
+            try:
+                trips = store.get_trip_history(limit=None)
+                if _ambiguous_trip_id(trips, trip_id):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "该 trip_id 对应多条行程，请先运行 "
+                            f"{_cli_command_prefix()} trips-dedupe 清理"
+                        ),
+                    )
+                return bool(store.delete_trip(trip_id))
+            except HTTPException:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 存储写入失败要显式返回 503
+                logger.warning("删除行程失败: %s", redact_paths(exc))
+                raise _storage_failure("删除失败", exc) from exc
+            finally:
+                _close_long_term(store)
+
+        lock = state.lock_for(user_id)
         try:
-            trips = store.get_trip_history(limit=None)
-            if _ambiguous_trip_id(trips, trip_id):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "该 trip_id 对应多条行程，请先运行 "
-                        f"{_cli_command_prefix()} trips-dedupe 清理"
-                    ),
-                )
-            removed = store.delete_trip(trip_id)
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 存储写入失败要显式返回 503
-            logger.warning("删除行程失败: %s", redact_paths(exc))
-            raise _storage_failure("删除失败", exc) from exc
+            await asyncio.wait_for(lock.acquire(), timeout=_DELETE_LOCK_TIMEOUT_SEC)
+        except (asyncio.TimeoutError, TimeoutError):
+            # 取锁失败前没有任何删除 / 存储写入：归还刚扣的写额度
+            await asyncio.to_thread(_refund_write_rate_limit, state, request)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "该账号正在恢复备份，请稍后再试"
+                    if state.is_user_import_active(user_id)
+                    else "回答正在生成，请稍后再试"
+                ),
+            ) from None
+        try:
+            removed = await asyncio.to_thread(_run_delete)
+            if not removed:
+                raise HTTPException(status_code=404, detail="行程不存在")
+            # 摘要冷却期可能继续注入已删行程：与删除会话同口径失效
+            await asyncio.to_thread(_invalidate_trip_summaries, user_id)
         finally:
-            _close_long_term(store)
-        if not removed:
-            raise HTTPException(status_code=404, detail="行程不存在")
+            lock.release()
         return {"trip_id": trip_id, "deleted": True}
 
     @app.get("/api/export", dependencies=[Depends(_cross_site_side_effect)])
@@ -11769,6 +11908,10 @@ def create_app(model: Any = None) -> FastAPI:
             # 超时明确 503 并释放槽位。取锁失败（超时 / 断连）时归还
             # 已扣的知识库额度：与 trips-dedupe 的 _refund_on_lock_failure
             # 同口径，重试风暴不能把额度留在滑动窗口里
+            # 共享墓碑通道是否真的查过（未配置 Redis / 读失败为 False）：
+            # 两次复查共用一份状态，响应据此给出「删除可能被写回」提示
+            tombstone_status: dict[str, Any] = {}
+
             async def _refund_kb_on_lock_failure() -> None:
                 await asyncio.to_thread(_refund_kb_rate_limit, state, request)
 
@@ -11787,7 +11930,10 @@ def create_app(model: Any = None) -> FastAPI:
                     # 逐键 EXISTS 意味着数十万次串行网络往返），整批放在
                     # 一次 to_thread 里完成
                     deleted_sessions = await asyncio.to_thread(
-                        state.recently_deleted_many, user_id, unique_sessions
+                        state.recently_deleted_many,
+                        user_id,
+                        unique_sessions,
+                        status_out=tombstone_status,
                     )
                 else:
                     deleted_sessions = set()
@@ -11821,7 +11967,9 @@ def create_app(model: Any = None) -> FastAPI:
                             if trip.get("session_id")
                         }
                         late_deleted = state.recently_deleted_many(
-                            user_id, recheck_sessions
+                            user_id,
+                            recheck_sessions,
+                            status_out=tombstone_status,
                         )
                         if late_deleted:
                             for session_id in sorted(late_deleted):
@@ -11934,13 +12082,21 @@ def create_app(model: Any = None) -> FastAPI:
                         began_import = True
                         applied: dict[str, Any] = {}
 
-                        def _rollback_late_deleted() -> tuple[set[str], list[str]]:
+                        def _rollback_late_deleted(
+                        ) -> tuple[set[str], list[str], set[str]]:
                             """回滚「写库期间被其它实例 / CLI 删除」的会话。
 
                             成功路径与异常路径共用：import_user_data 在消息
                             批次已提交后仍可能抛 PartialImportError（元数据
                             段失败），此时若跳过复查，写入期间被删除的会话
                             会把消息永久写回（删除被静默撤销）。
+
+                            只删除本次导入实际写入的消息：墓碑可能来自
+                            「删除失败、撤销墓碑又失败」的窗口，按整会话
+                            删除会连导入前既有历史一起抹掉。回滚后会话仍有
+                            历史时保留其余数据并如实报告；仅当会话已无消息
+                            时才清理导入带来的标题 / 置顶 / 归档与行程链接。
+                            返回（已回滚会话, 失败会话, 已清元数据会话）。
                             """
                             late_deleted = state.recently_deleted_many(
                                 user_id,
@@ -11949,14 +12105,38 @@ def create_app(model: Any = None) -> FastAPI:
                                     for session_id in active_sessions
                                     if session_id not in sessions_dropped_in_queue
                                 ],
+                                status_out=tombstone_status,
+                            )
+                            added_messages = list(
+                                applied.get("added_messages") or []
                             )
                             rolled: set[str] = set()
                             failed: list[str] = []
+                            cleared_metadata: set[str] = set()
                             for session_id in sorted(late_deleted):
+                                target = str(session_id)
+                                mine = [
+                                    message
+                                    for message in added_messages
+                                    if str(message.get("session_id") or "")
+                                    == target
+                                ]
                                 try:
-                                    removed = int(
-                                        store.delete_chat_session(session_id)
-                                        or 0
+                                    deleter = getattr(
+                                        store,
+                                        "delete_imported_messages",
+                                        None,
+                                    )
+                                    if mine:
+                                        if not callable(deleter):
+                                            raise RuntimeError(
+                                                "存储后端不支持按导入批次回滚"
+                                            )
+                                        removed = int(deleter(mine) or 0)
+                                    else:
+                                        removed = 0
+                                    remaining = store.get_chat_history(
+                                        session_id=target
                                     )
                                 except Exception as exc:  # noqa: BLE001 - 尽力回滚
                                     logger.warning(
@@ -11966,18 +12146,59 @@ def create_app(model: Any = None) -> FastAPI:
                                     )
                                     # 回滚失败 = 被删会话的消息仍在库中（已复活）：
                                     # 必须让整体 ok=false，不能只留一条日志
-                                    failed.append(str(session_id))
+                                    failed.append(target)
                                     errors.append(
-                                        f"会话 {session_id} 在恢复写入期间被删除，"
+                                        f"会话 {target} 在恢复写入期间被删除，"
                                         f"回滚失败：{redact_paths(exc)}"
                                     )
                                     continue
-                                rolled.add(session_id)
-                                errors.append(
-                                    f"会话 {session_id} 在恢复写入期间被删除，"
-                                    f"已回滚 {removed} 条消息"
-                                )
-                            return rolled, failed
+                                if not remaining:
+                                    # 会话已无消息（删除确实生效 / 只由本次
+                                    # 导入写入）：清元数据与行程链接，避免
+                                    # 面板残留永远打不开的幽灵
+                                    try:
+                                        clear_meta = getattr(
+                                            store,
+                                            "clear_session_metadata",
+                                            None,
+                                        )
+                                        if callable(clear_meta):
+                                            clear_meta(target)
+                                        clear_links = getattr(
+                                            store,
+                                            "clear_session_trip_links",
+                                            None,
+                                        )
+                                        if callable(clear_links):
+                                            clear_links(target)
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.warning(
+                                            "清理被删会话 %s 的元数据失败：%s",
+                                            target,
+                                            redact_paths(exc),
+                                        )
+                                    else:
+                                        cleared_metadata.add(target)
+                                    rolled.add(target)
+                                    errors.append(
+                                        f"会话 {target} 在恢复写入期间被删除，"
+                                        f"已回滚 {removed} 条消息"
+                                    )
+                                elif removed:
+                                    rolled.add(target)
+                                    errors.append(
+                                        f"会话 {target} 在恢复写入期间被删除，"
+                                        f"已回滚本次导入的 {removed} 条消息，"
+                                        "导入前的历史保持不变"
+                                    )
+                                else:
+                                    # 墓碑存在但会话仍有历史：删除未生效或已
+                                    # 被撤销，不能把导入前的数据当回滚对象
+                                    errors.append(
+                                        f"会话 {target} 曾被标记删除但仍有历史"
+                                        "（删除未生效或已撤销），未改动"
+                                    )
+                            return rolled, failed, cleared_metadata
 
                         try:
                             counts = import_user_data(
@@ -12003,12 +12224,14 @@ def create_app(model: Any = None) -> FastAPI:
                             user_id, include_recent=False
                         )
                         # 写库期间（大备份可能数十秒）其它实例 / CLI 可能删除
-                        # 某个会话：最后再查一次墓碑并整会话回滚，避免迟到的
-                        # 删除被恢复写回。若删除发生在本次检查之后，它自己的
-                        # DELETE 会再次清掉已插入的行，不会被复活。
-                        rolled_back_sessions, rollback_failed_sessions = (
-                            _rollback_late_deleted()
-                        )
+                        # 某个会话：最后再查一次墓碑并回滚本次导入写入的消息，
+                        # 避免迟到的删除被恢复写回。若删除发生在本次检查之后，
+                        # 它自己的 DELETE 会再次清掉已插入的行，不会被复活。
+                        (
+                            rolled_back_sessions,
+                            rollback_failed_sessions,
+                            cleared_metadata_sessions,
+                        ) = _rollback_late_deleted()
                         if rolled_back_sessions:
                             # 按本次**实际生效**的集合扣减（备份段会把从未恢复
                             # 的会话也扣掉；消息数则需按实际新增逐会话求和，
@@ -12031,7 +12254,10 @@ def create_app(model: Any = None) -> FastAPI:
                                 counts[key] = max(
                                     0,
                                     int(counts.get(key) or 0)
-                                    - len(rolled_back_sessions & applied_keys),
+                                    - len(
+                                        cleared_metadata_sessions
+                                        & applied_keys
+                                    ),
                                 )
                         if rollback_failed_sessions:
                             counts["rollback_failed"] = True
@@ -12187,6 +12413,21 @@ def create_app(model: Any = None) -> FastAPI:
                     *shown_errors[: _MAX_WEB_IMPORT_SKIPPED - 1],
                     errors[-1],
                 ]
+            # 共享墓碑通道不可用 / 读取失败时，本次恢复无法确认跨实例删除：
+            # fail-open 结论不能静默当成「没有会话被删」，但也不改变 ok 与
+            # skipped 口径（提示单独放 warnings，避免破坏 skipped_total 契约）
+            tombstone_unchecked = bool(unique_sessions) and not (
+                tombstone_status.get("shared_checked", False)
+            )
+            warnings = (
+                [
+                    "本次无法检查共享删除墓碑（未配置 REDIS_URL 或读取失败），"
+                    "刚在面板 / 命令行删除的会话可能被备份恢复写回；"
+                    "如刚删除过会话，请刷新面板确认"
+                ]
+                if tombstone_unchecked
+                else []
+            )
             return {
                 "ok": not emptied_after_skip
                 and not counts.get("knowledge_error")
@@ -12196,6 +12437,8 @@ def create_app(model: Any = None) -> FastAPI:
                 **counts,
                 "skipped": shown_errors,
                 "skipped_total": len(errors),
+                "tombstone_check_unavailable": tombstone_unchecked,
+                "warnings": warnings,
             }
         finally:
             state.import_queue_slots.release()

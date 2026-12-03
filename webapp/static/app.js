@@ -3091,6 +3091,12 @@ async function _runUserBackupImport(file, targetUser) {
       restoreMessage +=
         "；⚠ 有会话在恢复期间被删除但回滚失败，其消息仍在库中，请再次删除该会话";
     }
+    if (result.tombstone_check_unavailable) {
+      // 共享墓碑通道不可用 / 读取失败：本次恢复无法确认跨实例删除，
+      // 刚删除的会话可能被备份写回——提示用户自行核对，不谎报完全校验
+      restoreMessage +=
+        "；⚠ 本次无法检查共享删除墓碑（未配置 Redis 或读取失败），刚删除的会话可能被写回，请刷新面板确认";
+    }
     if (emptied) {
       // 服务端已把「没有可恢复的数据」写进 skipped：原样展示第一条
       // 命中原因（含会话处于墓碑期 / 保留字），否则用固定文案兜底
