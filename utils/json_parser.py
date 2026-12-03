@@ -313,6 +313,37 @@ def _looks_like_result_object(fragment: str, *, unclosed: bool = False) -> bool:
     return bool(value_re.search(window))
 
 
+def _object_span_table(text: str) -> tuple[dict[int, int], bytearray]:
+    """一次线性预扫描：{花括号起点: 配对结束位置} 与「下标是否在字符串内」。
+
+    规则与 ``_object_span_end`` 完全一致（只认双引号与反斜杠转义）：成串
+    未配平的 ``{`` 不再为每个起点把剩余全文重扫一遍（16000 个 ``{`` 实测
+    约 8 秒，模型输出在 8192 token 预算内即可触发）。
+    """
+    span_end: dict[int, int] = {}
+    in_string_flags = bytearray(len(text))
+    open_stack: list[int] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        in_string_flags[index] = 1 if in_string else 0
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            open_stack.append(index)
+        elif char == "}" and open_stack:
+            span_end[open_stack.pop()] = index + 1
+    return span_end, in_string_flags
+
+
 def _iter_object_spans(text: str):
     """按位置产出 ``(start, value | None, end, looks_like)``。
 
@@ -322,12 +353,19 @@ def _iter_object_spans(text: str):
     """
     index = 0
     decoder = json.JSONDecoder(parse_constant=reject_json_constant, parse_float=reject_non_finite_float)
+    span_end, in_string_flags = _object_span_table(text)
     while True:
         index = text.find("{", index)
         if index < 0:
             return
-        end = _object_span_end(text, index, "{", "}")
-        fragment = text[index:end] if end is not None else text[index:]
+        if in_string_flags[index]:
+            # 起点落在某个字符串内部：保持原先从该点起的逐字符扫描语义
+            end = _object_span_end(text, index, "{", "}")
+        else:
+            end = span_end.get(index)
+        # 未配平片段只用于「像不像结果对象」的 2000 字符窗口判定：
+        # 不再物化 text[index:]（成串花括号时是 O(n²) 字符复制）
+        fragment = text[index:end] if end is not None else text[index : index + 2000]
         value: "dict | None" = None
         if end is not None:
             try:

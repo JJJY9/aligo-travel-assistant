@@ -1236,6 +1236,21 @@ def test_rewritten_query_placeholder_falls_back():
     print("✓ rewritten_query 模板占位回退用户原文")
 
 
+def test_key_entity_spaced_dates_normalized():
+    """与事项收集侧同口径：分隔符两侧带空格的日期也要归一，不能丢弃。"""
+    from agents.intention_agent import _clean_key_entities
+
+    assert _clean_key_entities({"date": "2026 - 03 - 12"})["date"] == "2026-03-12"
+    assert _clean_key_entities({"date": "2026 年 3 月 4 日"})["date"] == (
+        "2026-03-04"
+    )
+    assert _clean_key_entities({"date": "2026　年　3　月　4　日"})["date"] == (
+        "2026-03-04"
+    )
+    assert _clean_key_entities({"date": "2026 - 02 - 30"}) == {}
+    print("✓ key_entities 带空格日期归一")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1302,4 +1317,5 @@ if __name__ == "__main__":
         test_fallback_without_skills_keeps_schedule_empty(_mp)
     finally:
         _mp.undo()
+    test_key_entity_spaced_dates_normalized()
     print("\n全部通过")

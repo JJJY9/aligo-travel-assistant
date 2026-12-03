@@ -23938,6 +23938,85 @@ def test_ci_find_uses_casefold_expansions():
     print("✓ ci_find 覆盖 casefold 展开字符")
 
 
+def test_text_search_bounds_and_nfkc_fast_path(monkeypatch):
+    """>2MB 消息的搜索保持有界；纯 CJK 查询不再逐条整段 NFKC。"""
+    import unicodedata
+
+    from utils import text_search
+
+    limit = text_search._NFKC_HAYSTACK_LIMIT
+    big = "A" * (limit + 1)
+
+    searched_lengths = []
+    real_search = text_search.re.search
+
+    def _spy_search(pattern, string, flags=0):
+        searched_lengths.append(len(string))
+        return real_search(pattern, string, flags)
+
+    monkeypatch.setattr(text_search.re, "search", _spy_search)
+    assert text_search.ci_find(big, "A" * 99 + "B") == -1
+    # 大消息本身不走正则；窗口化复核只允许在小窗口上回退
+    assert text_search.visible_match_snippet(big, "A" * 99 + "B") == ""
+    assert all(length <= limit for length in searched_lengths), searched_lengths
+    monkeypatch.undo()
+
+    # 小输入保留 İ/ı 正则兜底与既有折叠语义
+    assert text_search.ci_find("A" * 1000, "A" * 99 + "B") == -1
+    assert text_search.ci_find("İstanbul", "istanbul") == 0
+    assert text_search.ci_find("Straße am Rhein", "strasse") == 0
+
+    # 布尔路径与 ci_find 同口径
+    for haystack, needle in (
+        ("Straße am Rhein", "STRASSE"),
+        ("İstanbul", "istanbul"),
+        ("abc", "b"),
+        ("abc", ""),
+        ("ABC", "abd"),
+    ):
+        assert text_search.ci_contains(haystack, needle) == (
+            text_search.ci_find(haystack, needle) >= 0
+        ), (haystack, needle)
+
+    # 折叠宽度映射与逐字符实现逐项一致
+    def _reference(haystack, target_index):
+        position = 0
+        for original_index, char in enumerate(haystack):
+            width = len(char.casefold())
+            if position + width > target_index:
+                return original_index
+            position += width
+        return -1
+
+    for haystack in ("xßyİzﬃ", "Straße am Rhein", "ẞ" * 20 + "trip", "İ" * 100):
+        folded = haystack.casefold()
+        for needle in ("strasse", "trip", "istanbul", "ss"):
+            index = folded.find(needle.casefold())
+            if index < 0:
+                continue
+            assert text_search._folded_index_to_original(
+                haystack, index
+            ) == _reference(haystack, index), (haystack, needle)
+
+    # 纯 CJK 查询 + 无 NFKC 敏感源正文：不构造整段归一正文
+    body = "会议：今天讨论，明天出发。" * 10
+    normalized = []
+    real_normalize = unicodedata.normalize
+
+    def _spy(form, value):
+        if form == "NFKC" and value == body:
+            normalized.append(1)
+        return real_normalize(form, value)
+
+    monkeypatch.setattr(unicodedata, "normalize", _spy)
+    assert text_search.visible_match_snippet(body, "不存在的词组") == ""
+    assert not normalized, "纯 CJK 未命中查询不应整段 NFKC 正文"
+    # 兼容字符兜底不回归
+    assert text_search.visible_match_snippet("㈱东京", "株")
+    assert text_search.visible_match_snippet("ＡＢＣ 航班", "abc")
+    print("✓ 大消息搜索有界，纯 CJK 查询跳过整段 NFKC")
+
+
 def test_estimated_export_bytes_covers_separators_and_wrapper():
     """知识导出体积估算计入列表分隔符与外层 payload，与真实字节一致。"""
     import json

@@ -48,7 +48,9 @@ _MAX_QUERY_CHARS = 4000
 _ENTITY_PLACEHOLDER_MARKERS = ("（如果有）", "(如果有)", "其他关键信息")
 # rewritten_query 输出模板里的占位说明：部分回显时会被下游当作真实查询
 _REWRITTEN_QUERY_PLACEHOLDER = "标准化、补全后的查询内容"
-_DATE_TEXT_RE = re.compile(r"^(\d{4})[年/.\-](\d{1,2})[月/.\-](\d{1,2})日?$")
+_DATE_TEXT_RE = re.compile(
+    r"^(\d{4})\s*[年/.\-]\s*(\d{1,2})\s*[月/.\-]\s*(\d{1,2})\s*日?$"
+)
 
 
 def _normalize_schedule_shape(result: object, user_query: str = "") -> object:

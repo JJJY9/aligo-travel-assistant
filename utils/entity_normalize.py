@@ -72,6 +72,10 @@ def strip_clock_suffix(text: str) -> str:
     """
     if not isinstance(text, str):
         return text
+    # 合法日期 + 时间串远短于 64 字符；超长值不可能是日期，直接原样返回，
+    # 避免 _CLOCK_SUFFIX_RE 的 [T\s]+ 在长 T / 空白串上逐位回溯成 O(n²)
+    if len(text) > 64:
+        return text
     return _CLOCK_SUFFIX_RE.sub("", text)
 
 
@@ -82,7 +86,7 @@ def _parse_iso(text: str) -> str | None:
     if len(text) > 10 and text[10].isdigit():
         return None
     match = re.fullmatch(
-        r"(\d{4})[-/－／．](\d{1,2})[-/－／．](\d{1,2})", text[:10]
+        r"(\d{4})[-/.－／．](\d{1,2})[-/.－／．](\d{1,2})", text[:10]
     )
     if not match:
         return None
@@ -197,7 +201,10 @@ def normalize_date(
     return None
 
 
-_MONTH_DAY_RE = re.compile(r"^\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*$")
+_MONTH_DAY_RE = re.compile(
+    r"^\s*(?:(?P<month_cn>\d{1,2})\s*月\s*(?P<day_cn>\d{1,2})\s*[日号]?"
+    r"|(?P<month_num>\d{1,2})\s*[./．／]\s*(?P<day_num>\d{1,2}))\s*$"
+)
 
 
 def _month_day(value: object) -> tuple[int, int] | None:
@@ -206,7 +213,8 @@ def _month_day(value: object) -> tuple[int, int] | None:
     match = _MONTH_DAY_RE.fullmatch(value)
     if not match:
         return None
-    month, day = int(match.group(1)), int(match.group(2))
+    month = int(match.group("month_cn") or match.group("month_num"))
+    day = int(match.group("day_cn") or match.group("day_num"))
     if not (1 <= month <= 12 and 1 <= day <= 31):
         return None
     return month, day
@@ -256,7 +264,7 @@ def _explicit_year(value: object) -> int | None:
     """取出显式年份（``2026年…`` / ``2026-…`` / ``2026/…``），无则 None。"""
     if not isinstance(value, str):
         return None
-    match = re.match(r"^\s*(\d{4})\s*(?:年|[-/－／．])", value)
+    match = re.match(r"^\s*(\d{4})\s*(?:年|[-/.－／．])", value)
     if not match:
         return None
     return int(match.group(1))

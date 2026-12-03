@@ -35,6 +35,7 @@ from utils.access_log import _safe_log_text
 from utils.skill_loader import skill_name_forms
 from utils.daemon_executor import DaemonThreadPoolExecutor
 from utils.entity_normalize import normalize_city, strip_clock_suffix
+from utils.itinerary_validation import _duration_number as _cn_duration_number
 from utils.json_safe import sanitize_json, strip_nul
 from utils.log_redact import redact_paths, redacted_exc_text
 from utils.llm_resilience import (
@@ -297,34 +298,16 @@ def _trip_duration_days(value: Any) -> int | None:
             number = math.ceil(float(raw)) if "." in raw else int(raw)
             amount_end = match.end()
         else:
-            cn_digits = {
-                "一": 1,
-                "二": 2,
-                "两": 2,
-                "三": 3,
-                "四": 4,
-                "五": 5,
-                "六": 6,
-                "七": 7,
-                "八": 8,
-                "九": 9,
-            }
-            if text[0] == "十":
-                number = 10
-                amount_end = 1
-                if len(text) > 1 and text[1] in cn_digits:
-                    number += cn_digits[text[1]]
-                    amount_end = 2
-            elif text[0] in cn_digits:
-                number = cn_digits[text[0]]
-                amount_end = 1
-                if len(text) > 1 and text[1] == "十":
-                    number = number * 10 + (
-                        cn_digits.get(text[2], 0) if len(text) > 2 else 0
-                    )
-                    amount_end = 3 if len(text) > 2 else 2
-            else:
+            # 中文数字与校验层共用同一解析（含位值：一百天 / 三百六十五天；
+            # 无单位连写按概数取首位：两三天 = 2 天），不再维护第二套简化
+            # 解析器，避免同一输入写入层与校验层得到不同天数
+            cn_match = re.match(r"[一二两三四五六七八九十百千万零]+", text)
+            if cn_match is None:
                 return None
+            number = _cn_duration_number(cn_match.group(0))
+            if number is None:
+                return None
+            amount_end = cn_match.end()
         # 「周末 3 天」「假期 3 天」里的「周」不是周单位：文本已经给出
         # 天 / 日 / 晚时按天解释；只有纯周表达（两周、3 个星期）才 ×7，
         # 否则会把 3 天误算成 21 天并推导出离谱的返程日期

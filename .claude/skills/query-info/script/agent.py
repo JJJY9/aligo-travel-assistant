@@ -185,7 +185,7 @@ _TIME_WORDS_PATTERN = re.compile(
     r"[上下这本]个?(?:星期|周)[一二三四五六日天末]?|"
     r"(?:星期|周)[一二三四五六日天末]|"
     r"未来|这几天|近期|"
-    r"(?:[一二三四五六七八九十两\d]+)(?:天|周)(?:以?[后前])?|"
+    r"(?<![\d一二三四五六七八九十两])(?:[一二三四五六七八九十两\d]+)(?:天|周)(?:以?[后前])?|"
     r"几天|一周|下个?月|这个?月|"
     # 绝对日期 / 节日（此前漏配：残留的「月」会与境外城市拼成「月纽约」
     # 送地理编码必 404）
@@ -201,7 +201,7 @@ _QUERY_PREFIX_PATTERN = re.compile(
     r"^(?:请问|请|麻烦|帮我|帮忙|我想|想知道|告诉我|"
     r"介绍一下|介绍|推荐一下|推荐|"
     r"搜索一下|搜索|搜一下|搜搜|查看一下|查看|"
-    r"查找一下|查找|查一下|查查|查询|查|"
+    r"查找一下|查找|查一下|查查|查询|"
     r"看一下|看看|了解|说一下|说说|聊聊|"
     r"规划一下|规划|安排一下|安排|计划一下|计划|"
     r"一下)+"
@@ -550,10 +550,21 @@ class InformationQueryAgent(AgentBase):
             "出发", "出发地", "目的地",
         })
 
+        # 裸「查」只在后面紧跟已知城市时剥离（查东京 → 东京）：一律剥离会
+        # 吃掉「查尔斯顿 / 查干湖 / 查亚峰」这类真实地名首字
+        try:
+            from utils.weather import _CITY_ALIASES_ZH_EN
+
+            known_cities = tuple(common_cities) + tuple(_CITY_ALIASES_ZH_EN)
+        except Exception:  # 天气模块不可用时退回常见城市表，不阻断城市提取
+            known_cities = tuple(common_cities)
+
         def _clean_city_head(text: str) -> str:
             """去掉方向动词 / 时间词 / 助词 / 标点：'去东京，' → '东京'。"""
             value = text.strip(_CITY_PUNCT)
             value = _QUERY_PREFIX_PATTERN.sub("", value)
+            if value.startswith("查") and value[1:].startswith(known_cities):
+                value = value[1:]
             value = re.sub(
                 r"^(?:我|我们|咱们|你|您|他|她|他们)(?:们|还|也|要|想|准备|"
                 r"计划|打算|即将|马上)?",
@@ -564,12 +575,27 @@ class InformationQueryAgent(AgentBase):
             value = re.sub(r"^(?:去|到|飞往|飞|往|在|从|至)+", "", value)
             value = _TIME_WORDS_PATTERN.sub("", value)
             value = value.strip(_CITY_PUNCT)
-            value = re.sub(
-                r"(?:这两天|这几天|那几天|几天|那边|这边|当地|出差|旅行|旅游|"
-                r"开会|办事|会|这|那|呢|吗|啊|呀|的)+$",
-                "",
-                value,
+            # 尾缀按词表迭代截断（原 `(?:…)+$` 在每个起点回溯，长串的
+            # 「的/会」会退化成 O(n²)）；单字后缀不能把 ≥2 字的真实地名
+            # 削到 <2 字（「四会」不能被「会」吃成「四」）
+            tail_words = (
+                "这两天", "这几天", "那几天", "几天", "那边", "这边",
+                "当地", "出差", "旅行", "旅游", "开会", "办事", "会",
+                "这", "那", "呢", "吗", "啊", "呀", "的",
             )
+            original_value = value
+            changed = True
+            while changed and value:
+                changed = False
+                for word in tail_words:
+                    if value.endswith(word):
+                        value = value[: -len(word)]
+                        changed = True
+                        break
+            if len(value) < 2 <= len(original_value):
+                # 单字尾缀不能把 ≥2 字的真实地名削到 <2 字
+                # （「四会」不能被「会」吃成「四」）
+                value = original_value
             return value.strip(_CITY_PUNCT)
 
         # 问句词按「完整词」拦截，不能按单字：「多」「什」是合法城市名用字

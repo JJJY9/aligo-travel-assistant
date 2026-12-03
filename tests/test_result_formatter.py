@@ -1413,6 +1413,26 @@ def test_itinerary_missing_info_rendered():
     print("✓ 行程 missing_info 被渲染")
 
 
+def test_balance_code_fences_skips_oversized_line_counts():
+    """超长消息跳过逐行围栏平衡（与 session_markdown 的行数口径一致）。"""
+    import utils.result_formatter as formatter
+    from utils import session_markdown
+
+    assert formatter._MAX_FENCE_SCAN_LINES == session_markdown._MAX_BODY_LINES
+
+    class _NoSplit(str):
+        def split(self, *args, **kwargs):
+            raise AssertionError("超长文本不应逐行 split")
+
+    big = _NoSplit("ab\n" * (formatter._MAX_FENCE_SCAN_LINES + 1))
+    assert formatter._balance_code_fences(big) is big
+
+    # 恰在上限内仍执行平衡（未闭合围栏被补齐）
+    at_limit = "```\n" + "ab\n" * (formatter._MAX_FENCE_SCAN_LINES - 1)
+    assert formatter._balance_code_fences(at_limit).endswith("\n```")
+    print("✓ 超长消息跳过围栏平衡")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -1468,4 +1488,5 @@ if __name__ == "__main__":
         test_render_agent_exception_falls_back(_mp)
     finally:
         _mp.undo()
+    test_balance_code_fences_skips_oversized_line_counts()
     print("\n全部通过")

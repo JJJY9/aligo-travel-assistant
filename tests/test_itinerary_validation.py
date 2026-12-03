@@ -1147,6 +1147,70 @@ def test_scientific_notation_and_huge_int_costs():
     print("✓ 科学计数法与超大整数金额")
 
 
+def test_regex_matching_hardening_regressions():
+    """正则边界：人均语序、中文数字时长、必去项标点/口语触发、「不得不」。"""
+    # 「一人500 / 一位500」是人均金额，不是整趟总预算
+    for query in (
+        "预算一人500",
+        "预算一人一千",
+        "预算一个人500",
+        "费用一人500",
+        "预算一位500",
+        "预算500一位",
+    ):
+        assert "budget" not in extract_requirements(query), query
+    # 月 / 星期是时长不是金额
+    for query in ("预算一个月", "预算两个月", "预算一个星期"):
+        assert "budget" not in extract_requirements(query), query
+    assert extract_requirements("预算一个星期")["duration_days"] == 7
+    # 合法金额不能被人均规则误伤
+    for query, expected in (
+        ("预算一千", 1000),
+        ("预算一万元", 10000),
+        ("预算一万五", 15000),
+        ("预算一千人民币", 1000),
+    ):
+        assert extract_requirements(query)["budget"] == expected, query
+    # 中文数字时长：无单位连写按概数取首位；含位值单位整段解析
+    for query, expected in (
+        ("玩两三天", 2),
+        ("玩一两天", 1),
+        ("玩三五天", 3),
+        ("玩两三个星期", 14),
+        ("玩十二天", 12),
+        ("玩二十天", 20),
+        ("玩一百天", 100),
+        ("玩三百六十五天", 365),
+    ):
+        assert extract_requirements(query)["duration_days"] == expected, query
+    # 必去项：括注 / 冒号 / 方括号是条目边界，不能整项静默丢失
+    assert extract_requirements("想去西湖（杭州）")["must_see"] == ["西湖"]
+    assert extract_requirements("必去西湖（含夜游）")["must_see"] == ["西湖"]
+    assert extract_requirements("想去西湖：灵隐寺也必须去")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    assert extract_requirements("去杭州（西湖、灵隐寺都要去）")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    assert "must_see" not in extract_requirements("不想去西湖（杭州）")
+    # 「也要去 / 也想去 / 也是必去」口语后置触发
+    assert extract_requirements("灵隐寺也要去")["must_see"] == ["灵隐寺"]
+    assert extract_requirements("西湖和灵隐寺都想去")["must_see"] == [
+        "西湖",
+        "灵隐寺",
+    ]
+    assert extract_requirements("外滩也想去看看")["must_see"] == ["外滩"]
+    assert extract_requirements("灵隐寺也是必去")["must_see"] == ["灵隐寺"]
+    assert "must_see" not in extract_requirements("西湖也不用去")
+    # 「不得不 / 不得已」是肯定，紧邻触发词也不得被判否定
+    for query in ("我不得不想去西湖", "不得不打卡西湖", "不得已想去西湖"):
+        assert extract_requirements(query)["must_see"] == ["西湖"], query
+    assert "must_see" not in extract_requirements("不得打卡西湖")
+    print("✓ 正则匹配边界回归（人均 / 时长 / 必去项 / 否定）")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -1202,4 +1266,5 @@ if __name__ == "__main__":
     test_bare_departure_day_is_not_duration()
     test_daily_plans_dict_sorted_by_day_number()
     test_render_activity_keys_shared_with_validation()
+    test_regex_matching_hardening_regressions()
     print("\n全部通过")

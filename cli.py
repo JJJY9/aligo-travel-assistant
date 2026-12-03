@@ -77,7 +77,7 @@ from utils.session_title import (
     session_title_from_content,
 )
 from utils.timestamps import chronological_key, future_cutoff_key
-from utils.text_search import ci_find as _ci_find
+from utils.text_search import ci_contains as _ci_contains
 from utils.text_search import collapsed_whitespace as _collapsed_whitespace
 from utils.text_search import visible_match_snippet as _visible_match_snippet
 from utils.turn_meta import attach_turn_meta, build_turn_meta, strip_turn_meta
@@ -6073,7 +6073,7 @@ def _session_summaries(store, *, needle: str = "") -> list[dict]:
             content = _collapsed_whitespace(raw_text)
             if content:
                 entry.setdefault("_parts", []).append(content)
-                if _ci_find(content, needle) >= 0:
+                if _ci_contains(content, needle):
                     entry["_query_hit"] = True
     for entry in grouped.values():
         entry.pop("_query_hit", None)

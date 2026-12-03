@@ -442,6 +442,20 @@ function scenarioRender(source) {
       "会议在2026年3月举行",
       "２０２６"
     ),
+    // 反向：正文全角、查询半角（服务端双向 NFKC 命中）也要高亮
+    highlight_nfkc_body: invoke("highlightSnippet", "ＡＢＣ 航班", "abc"),
+    highlight_nfkc_body_digits: invoke("highlightSnippet", "２０２６年", "2026"),
+    // NFKC 改变长度（㎏→kg）时按原文下标回切，不能错位
+    highlight_nfkc_body_expand: invoke(
+      "highlightSnippet",
+      "前" + "㎏".repeat(20) + "ＡＢＣ后",
+      "abc"
+    ),
+    preview_nfkc_body: invoke(
+      "knowledgePreview",
+      "前文 ".repeat(80) + "ＡＢＣ 航班说明" + "后文".repeat(20),
+      "abc"
+    ),
     agent_display_mixed: invoke("agentDisplayName", "Trip-Budget"),
     agent_display_unknown: invoke("agentDisplayName", "custom_agent"),
     highlight_plain: invoke("highlightSnippet", "no match here", "istanbul"),

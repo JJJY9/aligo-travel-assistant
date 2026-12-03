@@ -4748,6 +4748,30 @@ def test_search_hit_covers_compat_invisible_and_nfd(monkeypatch):
     print("✓ 知识搜索覆盖兼容字符 / NFD / 零宽格式符")
 
 
+def test_search_hit_skips_nfkc_for_plain_cjk(monkeypatch):
+    """纯 CJK 查询 + 无兼容源正文不再每次整段 NFKC；兼容字符仍命中。"""
+    import unicodedata
+
+    from utils import knowledge_admin
+
+    body = "会议：今天讨论，明天出发。" * 10
+    normalized = []
+    real_normalize = unicodedata.normalize
+
+    def _spy(form, value):
+        if form == "NFKC" and value == body:
+            normalized.append(1)
+        return real_normalize(form, value)
+
+    monkeypatch.setattr(unicodedata, "normalize", _spy)
+    assert knowledge_admin._search_hit("不存在的词组", body) is False
+    assert not normalized, "纯 CJK 未命中查询不应整段 NFKC 正文"
+    # 兼容字符兜底不回归（服务端双向 NFKC，既有的 ㈱/㈠ 命中语义）
+    assert knowledge_admin._search_hit("株", "㈱东京") is True
+    assert knowledge_admin._search_hit("一", "㈠项") is True
+    print("✓ 知识搜索纯 CJK 快路径与兼容字符兜底")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -4927,4 +4951,9 @@ if __name__ == "__main__":
             f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例"
             "（需 pytest 专用夹具或真实服务）"
         )
+    _mp = pytest.MonkeyPatch()
+    try:
+        test_search_hit_skips_nfkc_for_plain_cjk(_mp)
+    finally:
+        _mp.undo()
     print("\n全部通过")
