@@ -895,6 +895,59 @@ def test_extra_skill_empty_inner_payload_not_serialized():
     print("✓ 空 / 占位内层字典不序列化成正文")
 
 
+def test_extra_skill_multi_field_generic_dict_is_serialized():
+    """result/data 下的多字段内容字典整体序列化，分类内容不能只留第一个。"""
+    agent_class = _load("packing-list", "PackingListAgent")
+    agent = agent_class(model=None)
+    text = (
+        '{"status": "success", "result": '
+        '{"documents": ["passport"], "clothing": ["coat"]}}'
+    )
+    payload = json.loads(agent._unwrap_answer(text))
+    assert payload == {"documents": ["passport"], "clothing": ["coat"]}
+    data_text = (
+        '{"status": "success", "data": '
+        '{"证件": ["身份证"], "衣物": ["外套"]}}'
+    )
+    payload = json.loads(agent._unwrap_answer(data_text))
+    assert set(payload) == {"证件", "衣物"}, payload
+    # 单字段内层仍返回字符串正文（既有语义不回归）
+    single = '{"status": "success", "result": {"trip_notes": "带伞"}}'
+    assert agent._unwrap_answer(single) == "带伞"
+    print("✓ 多字段通用结果字典整体保留")
+
+
+def test_extra_skill_bare_meta_object_is_empty_response():
+    """裸元信息对象（{"message": ...}）没有任何正文，不能原样当答案。"""
+    agent_class = _load("trip-budget", "TripBudgetAgent")
+    agent = agent_class(model=None)
+    assert agent._unwrap_answer('{"message": "Invalid API key"}') == ""
+    assert agent._unwrap_answer('{"msg": "请补充目的地"}') == ""
+    assert agent._unwrap_answer('{"status": "success", "message": "done"}') == ""
+    print("✓ 裸元信息对象按空响应处理")
+
+
+def test_extra_skill_placeholder_with_pleasantry_is_empty():
+    """模板占位后的短客套收尾不算正式 prose，不能把模板 JSON 当答案。"""
+    agent_class = _load("trip-budget", "TripBudgetAgent")
+    agent = agent_class(model=None)
+    template = (
+        '{"status": "success", "budget_advice": "建议正文", '
+        '"answer": "建议正文"}'
+    )
+    text = "好的，以下是建议：\n```json\n" + template + "\n```\n希望有帮助。"
+    assert agent._unwrap_answer(text) == ""
+    for ending in ("如需更多帮助，请告诉我。", "祝您旅途愉快！"):
+        text = "```json\n" + template + "\n```\n" + ending
+        assert agent._unwrap_answer(text) == "", ending
+    # 模板之后有正式建议：仍按既有行为原样返回
+    with_prose = (
+        "```json\n" + template + "\n```\n正式建议：杭州三日预算约 2500 元"
+    )
+    assert agent._unwrap_answer(with_prose) == with_prose
+    print("✓ 占位模板 + 客套收尾按空响应处理")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -935,5 +988,8 @@ if __name__ == "__main__":
     test_extra_skill_clip_context_keeps_turn_boundary()
     test_extra_skill_list_and_scalar_answers_are_returned()
     test_extra_skill_empty_inner_payload_not_serialized()
+    test_extra_skill_multi_field_generic_dict_is_serialized()
+    test_extra_skill_bare_meta_object_is_empty_response()
+    test_extra_skill_placeholder_with_pleasantry_is_empty()
     test_registry_discovers_extra_skills()
     print("\n全部通过")

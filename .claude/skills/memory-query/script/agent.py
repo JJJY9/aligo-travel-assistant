@@ -542,6 +542,7 @@ class MemoryQueryAgent(AgentBase):
             "airlines": "航空公司偏好",
             "seat_preference": "座位偏好",
             "meal_preference": "餐食偏好",
+            "food_preference": "美食偏好",
             "budget_level": "预算等级",
         }
 

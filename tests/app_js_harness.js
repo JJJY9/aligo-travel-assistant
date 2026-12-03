@@ -457,6 +457,7 @@ function scenarioRender(source) {
       "abc"
     ),
     agent_display_mixed: invoke("agentDisplayName", "Trip-Budget"),
+    agent_display_alias: invoke("agentDisplayName", "plan-trip"),
     agent_display_unknown: invoke("agentDisplayName", "custom_agent"),
     highlight_plain: invoke("highlightSnippet", "no match here", "istanbul"),
     highlight_meta: invoke("highlightSnippet", "a+b (x)", "a+b"),
@@ -468,6 +469,12 @@ function scenarioRender(source) {
     fence_info: invoke(
       "renderMarkdown",
       '```js title="a"\nconst x = "<>";\n```'
+    ),
+    // 反引号围栏的 info string 不能含反引号（CommonMark）：行首
+    // 「```json``` 是示例」是普通段落，不能吞掉后续正文
+    fence_inline_tick: invoke(
+      "renderMarkdown",
+      "```json``` 是示例\n\n后续正文"
     ),
     fence_four: invoke("renderMarkdown", "````\n```inner\n````"),
     // ≤3 空格缩进的围栏按 CommonMark 识别；result_formatter 为未闭合的
@@ -5171,6 +5178,13 @@ async function scenarioFrontendDetailFixes(source) {
     intentsProtoList: summarizeIntents(["__proto__", "toString", "valueOf"]),
     intentsObject: summarizeIntents([{ type: "constructor" }]),
     intentsKnown: summarizeIntents([{ type: "trip_planning" }]),
+    intentsV2: summarizeIntents(["trip-budget", "packing-list"]),
+    intentsV2Mixed: summarizeIntents([
+      { type: "Packing-List" },
+      { type: "safety-tips" },
+    ]),
+    intentsUnderscore: summarizeIntents([{ type: "trip_budget" }]),
+    foodPref: prefDisplayName("food_preference"),
     badge: makeBadge("constructor", "done").textContent,
   })`);
 

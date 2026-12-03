@@ -58,6 +58,11 @@ def _balance_code_fences(text: str) -> str:
             continue
         ticks = len(match.group(2))
         if open_ticks == 0:
+            # CommonMark 反引号围栏的 info string 不能包含反引号：
+            # 「```python``` 是写法」只是普通段落，按开围栏处理会追加
+            # 一条闭合行，把这一行及其后结果吞进代码块。
+            if "`" in match.group(3):
+                continue
             open_ticks = ticks
         elif ticks >= open_ticks and not match.group(3).strip():
             open_ticks = 0
@@ -116,6 +121,7 @@ _PREF_NAMES = {
     "airlines": "航空公司偏好",
     "seat_preference": "座位偏好",
     "meal_preference": "餐食偏好",
+    "food_preference": "美食偏好",
     "budget_level": "预算等级",
 }
 
@@ -184,19 +190,27 @@ def result_to_markdown(result_data: dict[str, Any]) -> str:
         # 渲染分派按标准名精确匹配，不归一会整块退化成「已处理您的请求。」
         agent_name = canonical_agent_name(item.get("agent_name", ""))
         status = item.get("status")
-        data = item.get("data")
+        raw_data = item.get("data")
+        data = raw_data
         if not isinstance(data, dict):
             # 智能体可能返回字符串 / 列表 / null：包一层，渲染器不再崩溃
             data = {"result": data}
         if status == "error":
             # 聚合结果里的 message 是编排层提取的失败原因（code 可能在
-            # 嵌套的 results 里）；优先展示它，避免退化成「未知错误」
+            # 嵌套的 results 里）；优先展示它，避免退化成「未知错误」。
+            # data 不是对象时（技能直接返回错误文本 / 列表）原始值同样
+            # 是可读的原因，不能因为包装成 {"result": ...} 就丢失。
             error = (
                 item.get("message")
                 or data.get("error")
                 or data.get("message")
-                or "未知错误"
             )
+            if not error and isinstance(raw_data, str) and raw_data.strip():
+                error = raw_data.strip()
+            elif not error and isinstance(raw_data, (list, tuple)):
+                error = _pref_value_text(raw_data)
+            if not error:
+                error = "未知错误"
             error_block = f"> ⚠️ **{display_name(agent_name)}** 执行失败：{error}"
             # 错误文本来自上游响应，可能含换行与未闭合 ```：与成功块一样
             # 先平衡围栏，否则后续智能体结果会被整段吞进代码块
@@ -241,6 +255,51 @@ def _fallback_text(data: Any) -> str:
     return ""
 
 
+_DAY_KEY_RE = re.compile(r"(?:day\s*|第\s*)?(\d+)\s*(?:天|日)?", re.IGNORECASE)
+
+
+def _day_key_sort(item: object) -> tuple[int, int, str]:
+    """字典形态 daily_plans 的日历序键（与校验层 ``_day_key`` 同口径）。
+
+    数字 / Day N / 第N天按数值排序，避免字符串序把第 10 天排到第 2 天
+    前面；非数字键（ISO 日期、morning 等标签）保持字符串序。
+    """
+    text = str(item).strip()
+    match = _DAY_KEY_RE.fullmatch(text)
+    if match:
+        return (0, int(match.group(1)), "")
+    return (1, 0, text)
+
+
+def ordered_daily_plans(itinerary: Any) -> list[tuple[str, Any]]:
+    """每日计划的有序 (日键, 计划) 列表，保留字典形态的日键。
+
+    模型 / 历史数据常把 daily_plans 写成 ``{"第1天": {...}}``：只取
+    values() 会丢弃日号（全部渲染成「第 ? 天」）并按 JSON 插入序展示。
+    字典形态按校验层同一日历序排序；键对应值是活动列表 / 文本时包装成
+    当天的 activities，数值型日键回填 day 字段。列表形态保持原顺序，
+    日键为空串。
+    """
+    plans = itinerary.get("daily_plans") if isinstance(itinerary, dict) else None
+    if isinstance(plans, list):
+        return [("", plan) for plan in plans]
+    if not isinstance(plans, dict):
+        return []
+    ordered: list[tuple[str, Any]] = []
+    for key in sorted(plans, key=_day_key_sort):
+        value = plans[key]
+        key_text = str(key).strip()
+        plan = dict(value) if isinstance(value, dict) else {"activities": value}
+        match = _DAY_KEY_RE.fullmatch(key_text)
+        if plan.get("day") in (None, "") and match:
+            plan["day"] = int(match.group(1))
+        if not plan.get("date") and key_text and not match:
+            # ISO 日期 / 标签型日键：作为当日日期展示，不能静默丢弃
+            plan["date"] = key_text
+        ordered.append((key_text, plan))
+    return ordered
+
+
 def _render_itinerary(itinerary: Any) -> str:
     if isinstance(itinerary, str):
         return f"## ✈️ 行程规划\n\n{itinerary}"
@@ -249,19 +308,25 @@ def _render_itinerary(itinerary: Any) -> str:
     lines = [f"## ✈️ {itinerary.get('title') or '行程规划'}"]
     if itinerary.get("duration"):
         lines.append(f"**时长**：{itinerary['duration']}")
+    if itinerary.get("route"):
+        lines.append(f"**路线**：{_pref_value_text(itinerary['route'])}")
 
-    daily_plans = itinerary.get("daily_plans")
-    if isinstance(daily_plans, dict):
-        daily_plans = list(daily_plans.values())
-    if not isinstance(daily_plans, list):
-        daily_plans = []
-    for day_plan in daily_plans:
+    for _key, day_plan in ordered_daily_plans(itinerary):
         lines.append("")
         if not isinstance(day_plan, dict):
             lines.append(f"### {day_plan}")
             continue
         day = day_plan.get("day")
-        lines.append(f"### 第 {'?' if day is None else day} 天")
+        heading = f"### 第 {'?' if day is None else day} 天"
+        date_text = _pref_value_text(day_plan.get("date"))
+        city_text = _pref_value_text(day_plan.get("city"))
+        extra = " · ".join(text for text in (date_text, city_text) if text)
+        if extra:
+            heading += f"（{extra}）"
+        lines.append(heading)
+        theme = _pref_value_text(day_plan.get("theme"))
+        if theme:
+            lines.append(f"**主题**：{theme}")
         # 与校验层同一归一：schedule / 安排 / 计划 键与时间区间键字典都要
         # 渲染出来，否则校验通过的行在用户侧只看到「第 N 天」空标题
         activities = day_activities(
@@ -289,7 +354,9 @@ def _render_itinerary(itinerary: Any) -> str:
                 line += f"（🚇 {transport}）"
             lines.append(line)
         meals = day_plan.get("meals") or {}
-        if not isinstance(meals, dict):
+        if meals and not isinstance(meals, dict):
+            # 模型偶尔把餐食写成列表 / 字符串：按原文展示，不能整块丢弃
+            lines.append(f"- 🍽️ {_pref_value_text(meals)}")
             meals = {}
         if meals.get("lunch"):
             lines.append(f"- 🍜 午餐：{meals['lunch']}")
@@ -299,13 +366,19 @@ def _render_itinerary(itinerary: Any) -> str:
     notes = itinerary.get("notes") or []
     if isinstance(notes, str):
         notes = [notes]
+    elif isinstance(notes, dict):
+        notes = [_pref_value_text(notes)]
     if not isinstance(notes, list):
         notes = []
     if notes:
         lines.append("")
         lines.append("### 📌 注意事项")
         for note in notes:
-            lines.append(f"- {note}")
+            lines.append(f"- {_pref_value_text(note)}")
+    budget_text = _pref_value_text(itinerary.get("estimated_budget"))
+    if budget_text:
+        lines.append("")
+        lines.append(f"**预估预算**：{budget_text}")
     return "\n".join(lines)
 
 
@@ -395,11 +468,19 @@ def _render_agent(agent_name: str, data: dict[str, Any]) -> str:
             # 与落库 / 上下文合并同一口径：兼容 {"data": {"preferences": ...}}
             # 的嵌套形状（此前只在持久化侧解包，回显退化为「已处理您的请求」）
             preferences = data["data"].get("preferences")
+        # 包裹层 {"preferences": {...}} 可能再包一层旧格式 {type: value}
+        # 字典：先解包再归类，否则内层字典被外层吞掉，落库成功但回显
+        # 退化成占位文案（_extract_preferences_payload 已按同一解包口径写入）
+        for _ in range(2):
+            if isinstance(preferences, dict) and isinstance(
+                preferences.get("preferences"), (list, dict)
+            ):
+                preferences = preferences["preferences"]
+            else:
+                break
         legacy_preferences: dict[str, Any] | None = None
         if isinstance(preferences, dict):
-            if isinstance(preferences.get("preferences"), (list, dict)):
-                preferences = preferences["preferences"]
-            elif "type" in preferences and "value" in preferences:
+            if "type" in preferences and "value" in preferences:
                 # 模型常见的单对象偏差 {"type": ..., "value": ..., "action": ...}：
                 # 落库侧 _extract_preferences_payload 会把它包成一条偏好，
                 # 回显必须同一口径（此前渲染出 type/value/action 三条假偏好）

@@ -869,6 +869,82 @@ def test_cli_realtime_renders_itinerary_missing_info():
     assert "还需要补充" not in clean._buffer.getvalue()
     print("✓ CLI 行程 missing_info 提示")
 
+def test_cli_event_collection_shows_purpose_and_keeps_fields_on_failed_plan():
+    """事项收集：出行目的与仅有日期时也要回显；规划失败不吞已收集字段。"""
+    instance = _new_cli()
+    results = [
+        {
+            "agent_name": "event_collection",
+            "status": "success",
+            "data": {"trip_purpose": "商务出差", "missing_info": []},
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "status": "error",
+            "data": {},
+            "message": "模型超时",
+        },
+    ]
+    assert instance._generate_human_response(results) is True
+    output = instance._buffer.getvalue()
+    assert "出行目的" in output and "商务出差" in output, output
+    assert "行程规划执行失败" in output, output
+
+    date_only = _new_cli()
+    assert date_only._generate_human_response(
+        [
+            {
+                "agent_name": "event_collection",
+                "status": "success",
+                "data": {"start_date": "2026-03-01", "missing_info": []},
+            }
+        ]
+    ) is True
+    output = date_only._buffer.getvalue()
+    assert "出发日期" in output and "2026-03-01" in output, output
+
+    print("✓ CLI 事项收集回显出行目的与日期，规划失败不吞字段")
+
+
+def test_cli_itinerary_renders_contract_fields():
+    """CLI 行程渲染与 Web 同口径：route / 预算 / 日期 / 城市 / 主题 / 日序。"""
+    instance = _new_cli()
+    results = [
+        {
+            "agent_name": "itinerary_planning",
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "杭州两日",
+                    "duration": "2天",
+                    "route": "上海 -> 杭州",
+                    "estimated_budget": "约 800 元",
+                    "daily_plans": {
+                        "第2天": {
+                            "activities": [{"time": "09:00", "activity": "灵隐寺"}]
+                        },
+                        "第1天": {
+                            "date": "2026-01-10",
+                            "city": "杭州",
+                            "theme": "西湖漫步",
+                            "activities": [{"time": "09:00", "activity": "西湖"}],
+                        },
+                    },
+                }
+            },
+        }
+    ]
+    assert instance._generate_human_response(results) is True
+    output = instance._buffer.getvalue()
+    assert "路线" in output and "上海 -> 杭州" in output, output
+    assert "预估预算" in output and "约 800 元" in output, output
+    assert "2026-01-10" in output and "杭州" in output, output
+    assert "主题" in output and "西湖漫步" in output, output
+    assert output.index("第 1 天") < output.index("第 2 天"), output
+    assert "第 ? 天" not in output, output
+    print("✓ CLI 行程渲染契约字段与日序")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -931,6 +1007,8 @@ if __name__ == "__main__":
     test_cli_rag_sources_escape_rich_markup()
     test_itinerary_missing_day_matches_web_placeholder()
     test_itinerary_null_fields_match_web()
+    test_cli_event_collection_shows_purpose_and_keeps_fields_on_failed_plan()
+    test_cli_itinerary_renders_contract_fields()
     test_non_dict_agent_data_rendered_as_text()
     test_agent_error_uses_aggregated_message()
     if direct_skipped:

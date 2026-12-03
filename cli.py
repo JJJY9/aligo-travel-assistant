@@ -1499,15 +1499,22 @@ class AligoCLI:
                         self.console.print(
                             f"时长: {_markup_safe(str(duration))}"
                         )
+                    route = itinerary.get("route")
+                    if route:
+                        self.console.print(
+                            f"路线: {_markup_safe(self._format_result_value(route))}"
+                        )
                     self.console.print()
 
-                    # 每日行程（结构异常时按纯文本兜底，不能让整轮回答丢失）
-                    daily_plans = itinerary.get("daily_plans") or []
-                    if isinstance(daily_plans, dict):
-                        daily_plans = list(daily_plans.values())
-                    if not isinstance(daily_plans, list):
-                        daily_plans = []
-                    for day_plan in daily_plans:
+                    # 与共享渲染器同一归一：字典形态 daily_plans 保留日键并按
+                    # 日历序展示（此前只取 values()，全部显示「第 ? 天」）
+                    from utils.itinerary_validation import (
+                        RENDER_ACTIVITY_KEYS,
+                        day_activities,
+                    )
+                    from utils.result_formatter import ordered_daily_plans
+
+                    for _key, day_plan in ordered_daily_plans(itinerary):
                         if not isinstance(day_plan, dict):
                             self.console.print(_markup_safe(str(day_plan)))
                             continue
@@ -1515,16 +1522,24 @@ class AligoCLI:
                         # 与 Web / 历史同一口径：缺失或 null 显示「第 ? 天」，
                         # 不能伪造「第 1 天」或输出「第 None 天」
                         day_num = "?" if day is None else _markup_safe(str(day))
-                        self.console.print(f"[bold yellow]第 {day_num} 天[/bold yellow]")
+                        heading = f"第 {day_num} 天"
+                        date_text = str(day_plan.get("date") or "").strip()
+                        city_text = str(day_plan.get("city") or "").strip()
+                        extra = " · ".join(
+                            text for text in (date_text, city_text) if text
+                        )
+                        if extra:
+                            heading += f"（{_markup_safe(extra)}）"
+                        self.console.print(f"[bold yellow]{heading}[/bold yellow]")
+                        theme = str(day_plan.get("theme") or "").strip()
+                        if theme:
+                            self.console.print(
+                                f"  主题: {_markup_safe(theme)}"
+                            )
 
                         # 与校验层同一归一：activities / schedule / 安排 /
                         # 计划 / time_slots 与时间区间键字典都要渲染，否则
                         # 校验通过的行在 CLI 只显示「第 N 天」空标题
-                        from utils.itinerary_validation import (
-                            RENDER_ACTIVITY_KEYS,
-                            day_activities,
-                        )
-
                         activities = day_activities(
                             day_plan, RENDER_ACTIVITY_KEYS, keep_raw=True
                         )
@@ -1558,7 +1573,13 @@ class AligoCLI:
 
                         # 餐食建议
                         meals = day_plan.get("meals") or {}
-                        if not isinstance(meals, dict):
+                        if meals and not isinstance(meals, dict):
+                            # 模型偶尔把餐食写成列表 / 字符串：按原文展示，
+                            # 不能整块丢弃
+                            self.console.print(
+                                f"  🍽️ {_markup_safe(self._format_result_value(meals))}",
+                                style="dim",
+                            )
                             meals = {}
                         if meals:
                             self.console.print()
@@ -1576,12 +1597,20 @@ class AligoCLI:
                     notes = itinerary.get("notes") or []
                     if isinstance(notes, str):
                         notes = [notes]
+                    elif isinstance(notes, dict):
+                        notes = [self._format_result_value(notes)]
                     if not isinstance(notes, list):
                         notes = []
                     if notes:
                         self.console.print("[bold]📌 注意事项[/bold]")
                         for note in notes:
                             self.console.print(f"  • {_markup_safe(str(note))}")
+                    budget = itinerary.get("estimated_budget")
+                    if budget:
+                        self.console.print(
+                            "[bold]预估预算[/bold]: "
+                            f"{_markup_safe(self._format_result_value(budget))}"
+                        )
                     self._print_plan_validation_warning(data)
                     current_agent_shown = True
 
@@ -1640,6 +1669,7 @@ class AligoCLI:
                         "airlines": "航空公司偏好",
                         "seat_preference": "座位偏好",
                         "meal_preference": "餐食偏好",
+                        "food_preference": "美食偏好",
                         "budget_level": "预算等级"
                     }
                     for pref in prefs_items:
@@ -1681,33 +1711,57 @@ class AligoCLI:
                 destination = data.get("destination") or nested.get("destination")
                 start_date = data.get("start_date") or nested.get("start_date")
                 end_date = data.get("end_date") or nested.get("end_date")
+                trip_purpose = data.get("trip_purpose") or nested.get("trip_purpose")
                 missing_info = data.get("missing_info") or nested.get("missing_info") or []
 
-                has_itinerary = any(r.get("agent_name") == "itinerary_planning" for r in results)
+                from utils.agent_names import canonical_agent_name
+
+                def _has_rendered_itinerary() -> bool:
+                    """本轮是否有可渲染的成功行程（失败 / 空行程不抑制事项回显）。"""
+                    for item in results:
+                        if not isinstance(item, dict):
+                            continue
+                        if (
+                            canonical_agent_name(
+                                str(item.get("agent_name") or "")
+                            )
+                            != "itinerary_planning"
+                            or item.get("status") != "success"
+                        ):
+                            continue
+                        item_data = item.get("data")
+                        if not isinstance(item_data, dict):
+                            continue
+                        itinerary = item_data.get("itinerary")
+                        if not itinerary and isinstance(item_data.get("data"), dict):
+                            itinerary = item_data["data"].get("itinerary")
+                        if itinerary:
+                            return True
+                    return False
+
                 info_shown = False
-                if not has_itinerary and (destination or origin):
-                    self.console.print("✓ [bold green]已收集行程信息[/bold green]")
-                    if origin:
-                        self.console.print(
-                            "  • 出发地: [cyan]"
-                            f"{_field_safe(self._format_result_value(origin))}[/cyan]"
-                        )
-                    if destination:
-                        self.console.print(
-                            "  • 目的地: [cyan]"
-                            f"{_field_safe(self._format_result_value(destination))}[/cyan]"
-                        )
-                    if start_date:
-                        self.console.print(
-                            "  • 出发日期: [cyan]"
-                            f"{_field_safe(self._format_result_value(start_date))}[/cyan]"
-                        )
-                    if end_date:
-                        self.console.print(
-                            "  • 返程日期: [cyan]"
-                            f"{_field_safe(self._format_result_value(end_date))}[/cyan]"
-                        )
-                    info_shown = True
+                # 与 Web / 历史渲染同口径：任一实质字段存在就回显（仅有
+                # 出行目的 / 日期时不能整块隐藏）；只有真正成功的行程
+                # 会取代这份摘要，规划失败时用户仍需核对已收集的实体
+                if not _has_rendered_itinerary():
+                    collected = [
+                        ("出发地", origin),
+                        ("目的地", destination),
+                        ("出发日期", start_date),
+                        ("返程日期", end_date),
+                        ("出行目的", trip_purpose),
+                    ]
+                    collected = [
+                        (label, value) for label, value in collected if value
+                    ]
+                    if collected:
+                        self.console.print("✓ [bold green]已收集行程信息[/bold green]")
+                        for label, value in collected:
+                            self.console.print(
+                                f"  • {label}: [cyan]"
+                                f"{_field_safe(self._format_result_value(value))}[/cyan]"
+                            )
+                        info_shown = True
 
                 if missing_info:
                     # 与 Web 渲染同一归一：null / 数字条目不显示成
@@ -1722,7 +1776,7 @@ class AligoCLI:
                             style="yellow",
                         )
                         info_shown = True
-                
+
                 if info_shown:
                     current_agent_shown = True
 
