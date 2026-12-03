@@ -924,54 +924,68 @@ def test_migration_backup_lock_is_reentrant_in_write_path(tmp_path):
     assert json.loads(backup.read_text(encoding="utf-8")) == original
     print("✓ 写路径内迁移备份锁可重入")
 
-
-_DIRECT_RUN_SKIP: dict[str, str] = {
-    "test_case_collision_user_id_is_refused": "需要 tmp_path 夹具",
-    "test_canonically_equivalent_user_ids_are_refused": "需要 tmp_path 夹具",
-    "test_pg_fallback_case_conflict_is_retryable_message": "需要 tmp_path 夹具",
-    "test_corrupt_file_backed_up_before_overwrite": "需要 tmp_path 夹具",
-    "test_corrupt_file_write_refused_when_backup_fails": "需要 tmp_path 夹具",
-    "test_default_lock_timeout_covers_network_guard": "需要 tmp_path 夹具",
-    "test_file_lock_close_error_does_not_mask_timeout": "需要 tmp_path 夹具",
-    "test_file_lock_normalizes_oserror": "需要 tmp_path 夹具",
-    "test_file_lock_times_out_while_held": "需要 tmp_path 夹具",
-    "test_file_lock_unlock_failure_is_swallowed": "需要 tmp_path 夹具",
-    "test_load_closes_handle_before_parse": "需要 tmp_path 夹具",
-    "test_lock_timeout_maps_to_persistence_error": "需要 tmp_path 夹具",
-    "test_save_fsyncs_before_atomic_replace": "需要 tmp_path 夹具",
-    "test_save_retries_transient_replace_errors": "需要 tmp_path 夹具",
-    "test_in_process_lock_wait_is_bounded": "需要 tmp_path / monkeypatch 夹具",
-    "test_orphan_atomic_temp_files_cleaned_on_write": "需要 tmp_path 夹具",
-    "test_orphan_atomic_temp_files_cleaned_in_write_batch": "需要 tmp_path 夹具",
-    "test_orphan_temp_cleanup_on_read_path_is_throttled": "需要 tmp_path 夹具",
-    "test_orphan_scan_retries_after_transient_oserror": "需要 tmp_path / monkeypatch 夹具",
-    "test_orphan_temp_scan_on_write_path_is_directory_throttled": "需要 tmp_path / monkeypatch 夹具",
-    "test_orphan_scan_throttle_is_per_user": "需要 tmp_path 夹具",
-    "test_orphan_scan_table_is_capped": "需要 tmp_path 夹具",
-    "test_orphan_scan_noop_does_not_extend_window": "需要 tmp_path 夹具",
-    "test_orphan_scan_claims_before_scanning": "需要 tmp_path / monkeypatch 夹具",
-    "test_migration_backup_retried_on_write_after_load_lock_timeout": "需要 tmp_path / monkeypatch 夹具",
-    "test_file_lock_empty_lock_file_concurrent_first_open": "需要 tmp_path 夹具",
-    "test_load_retries_transient_read_permission_error": "需要 tmp_path / monkeypatch 夹具",
-    "test_load_read_retry_budget_exhausted_is_persistence_error": "需要 tmp_path / monkeypatch 夹具",
-    "test_reload_latest_retries_transient_read_permission_error": "需要 tmp_path / monkeypatch 夹具",
-    "test_migration_backup_uses_source_snapshot_under_lock": "需要 tmp_path / monkeypatch 夹具",
-    "test_migration_backup_lock_is_reentrant_in_write_path": "需要 tmp_path 夹具",
-    "test_save_failure_logs_redacted_traceback": "需要 tmp_path / caplog 夹具",
-}
-
 if __name__ == "__main__":
+    import inspect
+    import shutil
+
+    import _caplog_shim
     import _stdio
     import _tmp_registry
 
     _stdio.ensure_utf8()
     _tmp_registry.install()
-    test_cross_process_increments_are_not_lost()
-    if _DIRECT_RUN_SKIP:
-        print(
-            f"\n执行完成（1 个通过；{len(_DIRECT_RUN_SKIP)} 个需 pytest 专用夹具）"
-        )
+    # 自动发现全部用例：monkeypatch / tmp_path / caplog 在直跑下按最小
+    # 替身注入，不再整份清单硬编码「需要夹具」跳过（此前 33 个用例只跑 1 个）
+    ran = 0
+    skipped_names: list[str] = []
+    for name, func in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(func):
+            continue
+        fixture = None
+        caplog_shim = None
+        kwargs: dict = {}
+        tmp_dirs: list[Path] = []
+        unsupported = False
+        for param in inspect.signature(func).parameters:
+            if param == "monkeypatch":
+                fixture = pytest.MonkeyPatch()
+                kwargs[param] = fixture
+            elif param == "tmp_path":
+                tmp_dir = Path(tempfile.mkdtemp())
+                tmp_dirs.append(tmp_dir)
+                kwargs[param] = tmp_dir
+            elif param == "caplog":
+                caplog_shim = _caplog_shim.CaplogShim()
+                kwargs[param] = caplog_shim
+            else:
+                unsupported = True
+                break
+        if unsupported:
+            if caplog_shim is not None:
+                caplog_shim.close()
+            if fixture is not None:
+                fixture.undo()
+            for tmp_dir in tmp_dirs:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            skipped_names.append(f"{name}（需其它 pytest 专用夹具）")
+            continue
+        try:
+            func(**kwargs)
+            ran += 1
+        except pytest.skip.Exception as exc:
+            skipped_names.append(f"{name}（条件跳过：{exc}）")
+        finally:
+            if caplog_shim is not None:
+                caplog_shim.close()
+            if fixture is not None:
+                fixture.undo()
+            for tmp_dir in tmp_dirs:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+    total = ran + len(skipped_names)
+    if skipped_names:
+        print(f"\n执行完成（{ran}/{total} 个用例通过）")
+        print("未执行：")
+        for item in skipped_names:
+            print(f"  - {item}")
     else:
-        print("\n全部通过")
-    if _DIRECT_RUN_SKIP:
-        print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")
+        print(f"\n全部通过（{ran}/{total} 个用例）")

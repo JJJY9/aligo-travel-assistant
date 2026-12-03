@@ -84,7 +84,7 @@ class _FakeModel:
         }
 
 
-def test_webapp_with_postgres_backend(monkeypatch):
+def test_webapp_with_postgres_backend(monkeypatch, tmp_path):
     user_id = f"webpg-{uuid.uuid4().hex[:8]}"
     monkeypatch.setitem(storage.STORAGE_CONFIG, "postgres_dsn", TEST_POSTGRES_DSN)
     storage.reset_failure_cache()
@@ -97,7 +97,9 @@ def test_webapp_with_postgres_backend(monkeypatch):
         pytest.skip(f"PostgreSQL 不可用: {exc}")
 
     # 确认工厂确实返回 PostgreSQL 实现（而不是连接失败后回退 JSON）
-    probe = storage.create_long_term_memory(user_id, "data/memory")
+    # 回退路径会按 storage_path 落盘：用 tmp_path 而不是相对的 data/memory，
+    # 避免失败时把测试数据写进仓库数据根
+    probe = storage.create_long_term_memory(user_id, str(tmp_path))
     try:
         assert isinstance(
             probe, PostgresLongTermMemory

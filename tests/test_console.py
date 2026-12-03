@@ -771,7 +771,14 @@ if __name__ == "__main__":
         _mp.undo()
     test_utf16_readline_uses_single_chunk_reads()
     test_display_format_controls_cover_all_invisible_cf()
-    test_pythonutf8_mode_gbk_pipe_decoded_in_subprocess()
+    direct_skipped = 0
+    try:
+        test_pythonutf8_mode_gbk_pipe_decoded_in_subprocess()
+    except pytest.skip.Exception as exc:
+        # 条件跳过（非中文 Windows locale）：pytest.skip.Exception 是
+        # BaseException，不捕获会中断整份直跑清单并显示为失败
+        direct_skipped += 1
+        print(f"直跑跳过 test_pythonutf8_mode_gbk_pipe_decoded_in_subprocess（{exc}）")
     test_gbk_utf8_ambiguous_first_line_is_rejected()
     test_gbk_ambiguity_on_later_lines_warns_once()
     _mp = pytest.MonkeyPatch()
@@ -781,4 +788,7 @@ if __name__ == "__main__":
         _mp.undo()
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")
-    print("\n全部通过")
+    if direct_skipped:
+        print(f"\n执行完成（按条件跳过 {direct_skipped} 个）")
+    else:
+        print("\n全部通过")

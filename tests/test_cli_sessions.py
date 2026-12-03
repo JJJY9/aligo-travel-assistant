@@ -2186,122 +2186,6 @@ def test_sessions_width_uses_grapheme_cells(monkeypatch):
     print("✓ sessions 宽字符 / 长会话 ID 对齐")
 
 
-if __name__ == "__main__":
-    # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
-    # conftest 回收，登记后在进程退出时统一清理
-    import _tmp_registry
-
-    _tmp_registry.install()
-    # 直跑模式自动发现全部用例（monkeypatch 自动提供；pytest.skip 条件
-    # 跳过不再中断整体，跳过数量明确报告）
-    import asyncio
-    import inspect
-    import sys
-
-    # Windows 控制台 / 重定向管道默认 GBK：✓ 等字符会抛 UnicodeEncodeError
-    # 把清单截断在第一个用例；先切 UTF-8（不支持时保持原状）
-    try:
-        for _stream in (sys.stdout, sys.stderr):
-            _reconfigure = getattr(_stream, "reconfigure", None)
-            if callable(_reconfigure):
-                _reconfigure(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
-        pass
-    import pathlib
-    import shutil
-    import tempfile
-
-    ran = 0
-    skipped = 0
-    skipped_names: list[str] = []
-    for name, func in sorted(globals().items()):
-        if not name.startswith("test_") or not callable(func):
-            continue
-        params = inspect.signature(func).parameters
-        fixture = None
-        kwargs: dict = {}
-        tmp_dir_paths: list[pathlib.Path] = []
-        unsupported = False
-        for param, spec in params.items():
-            if param == "monkeypatch":
-                fixture = pytest.MonkeyPatch()
-                kwargs[param] = fixture
-            elif param == "tmp_path":
-                _tmp_dir = pathlib.Path(tempfile.mkdtemp())
-                tmp_dir_paths.append(_tmp_dir)
-                kwargs[param] = _tmp_dir
-            else:
-                unsupported = True
-                break
-        if unsupported:
-            if fixture is not None:
-                fixture.undo()
-            for _tmp_dir in tmp_dir_paths:
-                shutil.rmtree(_tmp_dir, ignore_errors=True)
-            skipped += 1
-            skipped_names.append(f"{name}（需 pytest 专用夹具）")
-            continue
-        # helper 导入必须在兜底 try 之外：_direct_run_kb 缺失 / 隔离装配
-        # 失败要显式中止，不能被「user_import 不可用」的兜底吞掉后
-        # 静默跑真实知识库
-        import _direct_run_kb
-
-        kb_fixture: pytest.MonkeyPatch | None = None
-        try:
-            from utils import user_import as _ui_for_kb
-
-            kb_fixture = pytest.MonkeyPatch()
-            kb_fixture.setattr(
-                _ui_for_kb, "_existing_knowledge_rows", lambda: []
-            )
-            # 预览的知识可用性探针会加载真实嵌入模型：直跑默认 no-op
-            kb_fixture.setattr(
-                _ui_for_kb, "_knowledge_ready_probe", lambda: None
-            )
-        except Exception:  # noqa: BLE001 - 模块不可用时不补丁
-            if kb_fixture is not None:
-                kb_fixture.undo()
-            kb_fixture = None
-        else:
-            # 与 pytest conftest 同口径：规划 / 布局扫描也不能打开真实
-            # Milvus（与 CI「无库」结论一致）
-            _direct_run_kb.isolate(kb_fixture)
-        try:
-            # async def 用例同样要真正执行：直接调用只创建 coroutine，
-            # 断言从不运行，直跑清单会给出假绿
-            if inspect.iscoroutinefunction(func):
-                asyncio.run(func(**kwargs))
-            else:
-                func(**kwargs)
-            ran += 1
-        except pytest.skip.Exception as exc:
-            skipped += 1
-            skipped_names.append(f"{name}（条件跳过：{exc}）")
-        finally:
-            if fixture is not None:
-                fixture.undo()
-            if kb_fixture is not None:
-                kb_fixture.undo()
-            # 直跑模式自建的临时目录要自己清：否则每跑一次清单就在系统
-            # 临时目录里留下一批带记忆文件的目录
-            for _tmp_dir in tmp_dir_paths:
-                shutil.rmtree(_tmp_dir, ignore_errors=True)
-    total = sum(
-        1
-        for name, func in globals().items()
-        if name.startswith("test_") and callable(func)
-    )
-    if skipped_names:
-        print("直跑跳过：" + "、".join(skipped_names))
-    if skipped:
-        print(
-            f"\n执行完成（{ran} 个通过；{skipped} 个按条件跳过 / "
-            "需 pytest 专用夹具）"
-        )
-    else:
-        print(f"\n全部通过（{ran}/{total} 个用例）")
-
-
 def test_session_show_json_timestamps_normalized(monkeypatch):
     """session-show --json 与 sessions --json 同口径：时间戳统一带偏移。"""
     import json as _json
@@ -2434,3 +2318,118 @@ def test_sessions_query_matches_visible_markdown_phrase(monkeypatch):
         assert "时长" in snippet or "09:00" in snippet, snippet
         assert "**" not in snippet and "##" not in snippet, snippet
     print("✓ sessions --query 命中跨记号可见词组且片段已清洗")
+
+if __name__ == "__main__":
+    # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
+    # conftest 回收，登记后在进程退出时统一清理
+    import _tmp_registry
+
+    _tmp_registry.install()
+    # 直跑模式自动发现全部用例（monkeypatch 自动提供；pytest.skip 条件
+    # 跳过不再中断整体，跳过数量明确报告）
+    import asyncio
+    import inspect
+    import sys
+
+    # Windows 控制台 / 重定向管道默认 GBK：✓ 等字符会抛 UnicodeEncodeError
+    # 把清单截断在第一个用例；先切 UTF-8（不支持时保持原状）
+    try:
+        for _stream in (sys.stdout, sys.stderr):
+            _reconfigure = getattr(_stream, "reconfigure", None)
+            if callable(_reconfigure):
+                _reconfigure(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        pass
+    import pathlib
+    import shutil
+    import tempfile
+
+    ran = 0
+    skipped = 0
+    skipped_names: list[str] = []
+    for name, func in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(func):
+            continue
+        params = inspect.signature(func).parameters
+        fixture = None
+        kwargs: dict = {}
+        tmp_dir_paths: list[pathlib.Path] = []
+        unsupported = False
+        for param, spec in params.items():
+            if param == "monkeypatch":
+                fixture = pytest.MonkeyPatch()
+                kwargs[param] = fixture
+            elif param == "tmp_path":
+                _tmp_dir = pathlib.Path(tempfile.mkdtemp())
+                tmp_dir_paths.append(_tmp_dir)
+                kwargs[param] = _tmp_dir
+            else:
+                unsupported = True
+                break
+        if unsupported:
+            if fixture is not None:
+                fixture.undo()
+            for _tmp_dir in tmp_dir_paths:
+                shutil.rmtree(_tmp_dir, ignore_errors=True)
+            skipped += 1
+            skipped_names.append(f"{name}（需 pytest 专用夹具）")
+            continue
+        # helper 导入必须在兜底 try 之外：_direct_run_kb 缺失 / 隔离装配
+        # 失败要显式中止，不能被「user_import 不可用」的兜底吞掉后
+        # 静默跑真实知识库
+        import _direct_run_kb
+
+        kb_fixture: pytest.MonkeyPatch | None = None
+        try:
+            from utils import user_import as _ui_for_kb
+
+            kb_fixture = pytest.MonkeyPatch()
+            kb_fixture.setattr(
+                _ui_for_kb, "_existing_knowledge_rows", lambda: []
+            )
+            # 预览的知识可用性探针会加载真实嵌入模型：直跑默认 no-op
+            kb_fixture.setattr(
+                _ui_for_kb, "_knowledge_ready_probe", lambda: None
+            )
+        except Exception:  # noqa: BLE001 - 模块不可用时不补丁
+            if kb_fixture is not None:
+                kb_fixture.undo()
+            kb_fixture = None
+        else:
+            # 与 pytest conftest 同口径：规划 / 布局扫描也不能打开真实
+            # Milvus（与 CI「无库」结论一致）
+            _direct_run_kb.isolate(kb_fixture)
+        try:
+            # async def 用例同样要真正执行：直接调用只创建 coroutine，
+            # 断言从不运行，直跑清单会给出假绿
+            if inspect.iscoroutinefunction(func):
+                asyncio.run(func(**kwargs))
+            else:
+                func(**kwargs)
+            ran += 1
+        except pytest.skip.Exception as exc:
+            skipped += 1
+            skipped_names.append(f"{name}（条件跳过：{exc}）")
+        finally:
+            if fixture is not None:
+                fixture.undo()
+            if kb_fixture is not None:
+                kb_fixture.undo()
+            # 直跑模式自建的临时目录要自己清：否则每跑一次清单就在系统
+            # 临时目录里留下一批带记忆文件的目录
+            for _tmp_dir in tmp_dir_paths:
+                shutil.rmtree(_tmp_dir, ignore_errors=True)
+    total = sum(
+        1
+        for name, func in globals().items()
+        if name.startswith("test_") and callable(func)
+    )
+    if skipped_names:
+        print("直跑跳过：" + "、".join(skipped_names))
+    if skipped:
+        print(
+            f"\n执行完成（{ran} 个通过；{skipped} 个按条件跳过 / "
+            "需 pytest 专用夹具）"
+        )
+    else:
+        print(f"\n全部通过（{ran}/{total} 个用例）")

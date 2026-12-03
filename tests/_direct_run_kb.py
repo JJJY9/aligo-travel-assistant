@@ -20,7 +20,7 @@ from pathlib import Path
 
 def isolate(fixture) -> Path:
     """在给定 ``MonkeyPatch`` 上安装知识库路径隔离（undo 时恢复）。"""
-    from utils import knowledge_admin
+    from utils import knowledge_admin, knowledge_stats
 
     missing = (
         Path(tempfile.mkdtemp(prefix="chailv_direct_kb_")) / "milvus_lite.db"
@@ -29,5 +29,11 @@ def isolate(fixture) -> Path:
         knowledge_admin,
         "knowledge_db_path",
         lambda *args, **kwargs: missing,
+    )
+    # status / doctor 走独立的 knowledge_stats.default_db_path，单独替换
+    fixture.setattr(
+        knowledge_stats,
+        "default_db_path",
+        lambda: missing,
     )
     return missing

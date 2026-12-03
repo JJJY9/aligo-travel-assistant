@@ -8,8 +8,29 @@
 import atexit
 import shutil
 import tempfile
+import time
 
 _created: list[str] = []
+
+
+def remove_tree_quiet(path: str, retries: int = 3, delay: float = 0.05) -> None:
+    """删除目录，Windows 文件被短暂占用时有限重试（而非静默放弃）。
+
+    ``shutil.rmtree(ignore_errors=True)`` 在 Windows 上遇到被杀进程 / 杀毒
+    扫描短暂持有的句柄会整体失败，含用户 JSON 样本的目录因此永久残留。
+    这里按递增退避重试，最终仍失败时退回 ignore_errors，绝不向 atexit
+    抛异常。
+    """
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(delay * (attempt + 1))
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def install() -> None:
@@ -44,4 +65,4 @@ def _cleanup() -> None:
             # rmtree 才能成功
             os.chdir(tempfile.gettempdir())
             cwd = os.path.realpath(os.getcwd())
-        shutil.rmtree(path, ignore_errors=True)
+        remove_tree_quiet(path)

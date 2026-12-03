@@ -6,7 +6,9 @@ Usage: python tests/test_cli_qa.py
 import asyncio
 import json
 import logging
+import os
 import sys
+import tempfile
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -76,10 +78,13 @@ async def main():
     # 初始化模型
     model = create_chat_model()
 
-    # 初始化记忆管理器
+    # 初始化记忆管理器：本次运行使用独立临时目录，避免把测试记忆写进
+    # 真实数据根（源码 checkout 下即仓库 data/memory）
+    qa_root = Path(tempfile.mkdtemp(prefix="cli-qa-"))
     memory_manager = MemoryManager(
         user_id=QA_USER_ID,
         session_id=QA_SESSION_ID,
+        storage_path=str(qa_root / "memory"),
         llm_model=model
     )
 
@@ -164,10 +169,21 @@ async def main():
     print(f"{'='*70}\n")
 
 
-def save_results(results: list[dict]):
-    """保存结果为 Markdown"""
+def save_results(results: list[dict], output_dir: Path | None = None):
+    """保存结果为 Markdown。
+
+    默认写入系统临时目录，避免每次直跑都在 git 跟踪的 tests/results/ 里
+    留下报告；需要归档时用 ``ALIGO_QA_RESULTS_DIR`` 指向目标目录。
+    """
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output = project_root / "tests" / "results" / f"qa_test_{timestamp}.md"
+    if output_dir is None:
+        configured = os.environ.get("ALIGO_QA_RESULTS_DIR")
+        output_dir = (
+            Path(configured)
+            if configured
+            else Path(tempfile.mkdtemp(prefix="aligo_qa_results_"))
+        )
+    output = output_dir / f"qa_test_{timestamp}.md"
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output, 'w', encoding='utf-8') as f:

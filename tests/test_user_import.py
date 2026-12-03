@@ -7368,6 +7368,139 @@ def test_cli_utf8_escaped_backup_not_rejected_by_raw_budget(monkeypatch):
     print("✓ ensure_ascii 备份按逻辑体积判定，不被原始字节误拒")
 
 
+def test_import_exclusion_pg_lock_timeout_reports_busy():
+    """PG 导入互斥等锁超时（55P03）与 JSON 文件锁同义：报「另一个导入正在进行」。"""
+    from utils import user_import
+    from utils.errors import MemoryPersistenceError
+
+    class _Busy:
+        def __enter__(self):
+            cause = type("_PgBusy", (Exception,), {"sqlstate": "55P03"})()
+            raise MemoryPersistenceError(
+                "PostgreSQL 操作失败：canceling statement due to lock timeout"
+            ) from cause
+
+        def __exit__(self, *args):
+            return False
+
+    class _Store:
+        user_id = "u1"
+
+        def _advisory_lock(self, name):
+            return _Busy()
+
+    try:
+        with user_import._import_exclusion(_Store()):
+            pass
+    except MemoryPersistenceError as exc:
+        assert str(exc).startswith("另一个导入正在进行"), str(exc)
+    else:
+        raise AssertionError("等锁超时必须报导入占用")
+
+    class _Down:
+        def __enter__(self):
+            raise MemoryPersistenceError("PostgreSQL 操作失败：connection refused")
+
+        def __exit__(self, *args):
+            return False
+
+    class _DownStore:
+        user_id = "u1"
+
+        def _advisory_lock(self, name):
+            return _Down()
+
+    try:
+        with user_import._import_exclusion(_DownStore()):
+            pass
+    except MemoryPersistenceError as exc:
+        assert "另一个导入" not in str(exc), "存储故障不能被误标成导入占用"
+    else:
+        raise AssertionError("存储故障必须上抛")
+    print("✓ PG 导入互斥只有等锁超时才报导入占用")
+
+
+def test_parse_rejects_padded_session_ids_instead_of_renaming():
+    """首尾空白的旧会话 ID 按非法跳过，不能静默改名成另一会话。"""
+    payload = {
+        "chat_history": [
+            {"role": "user", "content": "旧问", "session_id": " s3 "},
+            {"role": "user", "content": "正常", "session_id": "s3"},
+        ]
+    }
+    sections, errors = parse_user_export(
+        json.dumps(payload, ensure_ascii=False)
+    )
+    assert [m["content"] for m in sections["messages"]] == ["正常"]
+    assert {m["session_id"] for m in sections["messages"]} == {"s3"}
+    assert any("会话 ID 非法" in e for e in errors), errors
+    print("✓ 首尾空白会话 ID 报非法，不再 strip 改名")
+
+
+def test_export_check_warns_unrecoverable_legacy_rows():
+    """导出成功但恢复必被跳过的旧行要显式告警，不能静默写出丢数据的备份。"""
+    from utils import user_import as module
+
+    backup = {
+        "user_id": "u1",
+        "exported_at": "2026-12-02T10:00:00",
+        "preferences": {
+            "airlines": 9007199254740993,
+            "hotel_brands": ["汉庭"],
+        },
+        "trip_history": [
+            {
+                "origin": "北京",
+                "destination": "上海",
+                "start_date": None,
+                "end_date": None,
+            },
+            {
+                "origin": "北京",
+                "destination": "杭州",
+                "start_date": "2026-12-05",
+                "end_date": "2026-12-07",
+            },
+        ],
+        "chat_history": [],
+    }
+    warnings: dict[str, object] = {}
+    assert module.export_backup_limit_problem(backup, warning_out=warnings) is None
+    assert warnings.get("trips_skipped_count") == 1
+    assert "1 条行程" in str(warnings.get("trips_skipped") or "")
+    assert warnings.get("preferences_skipped_count") == 1
+    assert "1 个偏好值" in str(warnings.get("preferences_skipped") or "")
+    print("✓ 导出自检提示恢复时必被跳过的旧行")
+
+
+def test_parse_user_export_warns_unknown_top_level_sections():
+    """跨版本备份的未知顶层段要提示而不是静默忽略。"""
+    from utils import user_import as module
+
+    warnings: list[str] = []
+    data = {
+        "version": 2,
+        "preferences": {"hotel_brands": ["汉庭"]},
+        "reminders": [{"id": 1, "text": "吃药"}],
+    }
+    module.parse_user_export_data(data, warnings_out=warnings)
+    assert any("reminders" in warning for warning in warnings), warnings
+    assert any("不识别的段" in warning for warning in warnings), warnings
+
+    clean_warnings: list[str] = []
+    module.parse_user_export_data(
+        {
+            "version": 1,
+            "user_id": "u1",
+            "exported_at": "2026-12-02T10:00:00",
+            "preferences": {"hotel_brands": ["汉庭"]},
+            "statistics": {},
+        },
+        warnings_out=clean_warnings,
+    )
+    assert clean_warnings == [], clean_warnings
+    print("✓ 恢复端对未知顶层段给出跨版本提示")
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理
@@ -7510,137 +7643,3 @@ if __name__ == "__main__":
         )
     else:
         print(f"\n全部通过（{ran}/{total} 个用例）")
-
-
-def test_import_exclusion_pg_lock_timeout_reports_busy():
-    """PG 导入互斥等锁超时（55P03）与 JSON 文件锁同义：报「另一个导入正在进行」。"""
-    from utils import user_import
-    from utils.errors import MemoryPersistenceError
-
-    class _Busy:
-        def __enter__(self):
-            cause = type("_PgBusy", (Exception,), {"sqlstate": "55P03"})()
-            raise MemoryPersistenceError(
-                "PostgreSQL 操作失败：canceling statement due to lock timeout"
-            ) from cause
-
-        def __exit__(self, *args):
-            return False
-
-    class _Store:
-        user_id = "u1"
-
-        def _advisory_lock(self, name):
-            return _Busy()
-
-    try:
-        with user_import._import_exclusion(_Store()):
-            pass
-    except MemoryPersistenceError as exc:
-        assert str(exc).startswith("另一个导入正在进行"), str(exc)
-    else:
-        raise AssertionError("等锁超时必须报导入占用")
-
-    class _Down:
-        def __enter__(self):
-            raise MemoryPersistenceError("PostgreSQL 操作失败：connection refused")
-
-        def __exit__(self, *args):
-            return False
-
-    class _DownStore:
-        user_id = "u1"
-
-        def _advisory_lock(self, name):
-            return _Down()
-
-    try:
-        with user_import._import_exclusion(_DownStore()):
-            pass
-    except MemoryPersistenceError as exc:
-        assert "另一个导入" not in str(exc), "存储故障不能被误标成导入占用"
-    else:
-        raise AssertionError("存储故障必须上抛")
-    print("✓ PG 导入互斥只有等锁超时才报导入占用")
-
-
-def test_parse_rejects_padded_session_ids_instead_of_renaming():
-    """首尾空白的旧会话 ID 按非法跳过，不能静默改名成另一会话。"""
-    payload = {
-        "chat_history": [
-            {"role": "user", "content": "旧问", "session_id": " s3 "},
-            {"role": "user", "content": "正常", "session_id": "s3"},
-        ]
-    }
-    sections, errors = parse_user_export(
-        json.dumps(payload, ensure_ascii=False)
-    )
-    assert [m["content"] for m in sections["messages"]] == ["正常"]
-    assert {m["session_id"] for m in sections["messages"]} == {"s3"}
-    assert any("会话 ID 非法" in e for e in errors), errors
-    print("✓ 首尾空白会话 ID 报非法，不再 strip 改名")
-
-
-def test_export_check_warns_unrecoverable_legacy_rows():
-    """导出成功但恢复必被跳过的旧行要显式告警，不能静默写出丢数据的备份。"""
-    from utils import user_import as module
-
-    backup = {
-        "user_id": "u1",
-        "exported_at": "2026-12-02T10:00:00",
-        "preferences": {
-            "airlines": 9007199254740993,
-            "hotel_brands": ["汉庭"],
-        },
-        "trip_history": [
-            {
-                "origin": "北京",
-                "destination": "上海",
-                "start_date": None,
-                "end_date": None,
-            },
-            {
-                "origin": "北京",
-                "destination": "杭州",
-                "start_date": "2026-12-05",
-                "end_date": "2026-12-07",
-            },
-        ],
-        "chat_history": [],
-    }
-    warnings: dict[str, object] = {}
-    assert module.export_backup_limit_problem(backup, warning_out=warnings) is None
-    assert warnings.get("trips_skipped_count") == 1
-    assert "1 条行程" in str(warnings.get("trips_skipped") or "")
-    assert warnings.get("preferences_skipped_count") == 1
-    assert "1 个偏好值" in str(warnings.get("preferences_skipped") or "")
-    print("✓ 导出自检提示恢复时必被跳过的旧行")
-
-
-def test_parse_user_export_warns_unknown_top_level_sections():
-    """跨版本备份的未知顶层段要提示而不是静默忽略。"""
-    from utils import user_import as module
-
-    warnings: list[str] = []
-    data = {
-        "version": 2,
-        "preferences": {"hotel_brands": ["汉庭"]},
-        "reminders": [{"id": 1, "text": "吃药"}],
-    }
-    module.parse_user_export_data(data, warnings_out=warnings)
-    assert any("reminders" in warning for warning in warnings), warnings
-    assert any("不识别的段" in warning for warning in warnings), warnings
-
-    clean_warnings: list[str] = []
-    module.parse_user_export_data(
-        {
-            "version": 1,
-            "user_id": "u1",
-            "exported_at": "2026-12-02T10:00:00",
-            "preferences": {"hotel_brands": ["汉庭"]},
-            "statistics": {},
-        },
-        warnings_out=clean_warnings,
-    )
-    assert clean_warnings == [], clean_warnings
-    print("✓ 恢复端对未知顶层段给出跨版本提示")
