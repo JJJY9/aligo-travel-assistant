@@ -5291,8 +5291,11 @@ def _parse_kb_write_args(
                 if index >= len(args):
                     return None
                 value = args[index]
-            if not value.strip() or value.startswith("-"):
+            if value.startswith("-"):
                 return None
+            # 显式空值（--category "" / --category=   ）是「清除该元数据
+            # 键」的指令：与 trip-update 的 --end "" 同口径。判定提前到
+            # 这里会让 kb-update 无法清空分类，而 Web 面板一直支持
             metadata[key] = value.strip()
         elif item.startswith("-"):
             return None
@@ -5363,6 +5366,9 @@ def run_knowledge_add_standalone(
     text = _read_kb_file(path)
     if text is None:
         return 1
+    # 显式空值在新增时无「清除」对象：与省略该参数同义，不能落一个
+    # 只有键名的空元数据（面板不会显示、导出仍占体积）
+    metadata = {key: value for key, value in (metadata or {}).items() if value} or None
     try:
         result = add_document(text, metadata)
     except FileNotFoundError:
@@ -5424,6 +5430,11 @@ def run_knowledge_update_standalone(
         for key, value in (existing.get("metadata") or {}).items()
     }
     merged_metadata.update(metadata or {})
+    # 显式空值 = 清除该键（与 Web 面板保存时 delete metadata.category 同
+    # 口径）：update_document 按缺少的键删除，否则 CLI 永远无法清空分类 / 标题
+    for key, value in (metadata or {}).items():
+        if not value:
+            merged_metadata.pop(key, None)
     try:
         result = update_document(doc_id, text, merged_metadata)
     except FileNotFoundError:

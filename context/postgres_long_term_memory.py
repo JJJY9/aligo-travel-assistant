@@ -1579,11 +1579,17 @@ class PostgresLongTermMemory:
             self._bump_shared_preference_version()
         return removed_set
 
-    def append_preference(self, pref_type: str, value: Any) -> Any:
+    def append_preference(
+        self, pref_type: str, value: Any, *, expected_value: Any = None
+    ) -> Any:
         """原子地追加一个偏好值（列表语义），返回合并后的值。
 
         用会话级 advisory lock 包住「读 + 写」，避免与本轮 LLM 调用期间
         用户在记忆面板修改同一类型偏好互相覆盖。
+
+        ``expected_value`` 是调用方打开编辑时的值快照（乐观并发）：给定且
+        与锁内当前值不一致时抛 ValueError（Web 映射 409），条件追加不能
+        退化为无条件追加。
         """
         with self._preference_lock(pref_type):
             generation = self._conn_generation_now()
@@ -1591,6 +1597,11 @@ class PostgresLongTermMemory:
             # 读期间连接重建：旧 advisory lock 已释放，空档里其它实例可能
             # 已追加同类型偏好，按旧值合并会覆盖别人的更新
             self._abort_if_generation_changed(generation)
+            if expected_value is not None and (
+                canonical_preference_value(current)
+                != canonical_preference_value(expected_value)
+            ):
+                raise ValueError("偏好已在其它会话被修改，请刷新后重试")
             merged = merge_preference_value(current, value)
             if not has_preference_value(merged):
                 # 空值 append 是 no-op（不落库、不抛错），与 JSON 后端一致
@@ -1606,6 +1617,9 @@ class PostgresLongTermMemory:
     def _append_locked(self, pref_type: str, item: str) -> None:
         """类型锁内的「读-合并-写」：阈值同 append_preference，代次不符即
         中止——读取在锁外时重连空档里的并发追加会被整值覆盖。"""
+        if not has_preference_value([item]):
+            # 空项是 no-op：与 append_preference / JSON add_hotel_brand 同口径
+            return
         with self._preference_lock(pref_type):
             generation = self._conn_generation_now()
             current = self.get_preference(pref_type)
@@ -1619,9 +1633,6 @@ class PostgresLongTermMemory:
                 preference_items_equal(item, existing) for existing in values
             ):
                 values.append(item)
-            if not values:
-                # 空白项不落库（空值 = 未设置）：与 append_preference 同口径
-                return
             self.save_preference(
                 pref_type,
                 values,

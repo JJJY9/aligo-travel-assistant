@@ -752,6 +752,61 @@ def test_update_merges_existing_metadata(monkeypatch):
     print("✓ kb-update 合并既有元数据（不整体重建）")
 
 
+def test_kb_add_and_update_empty_metadata_values(monkeypatch):
+    """显式空元数据：kb-update 删除该键、kb-add 按省略处理。"""
+    import tempfile
+    from pathlib import Path
+
+    monkeypatch.setattr(knowledge_stats, "knowledge_status", lambda: _status())
+    doc = Path(tempfile.mkdtemp()) / "doc.txt"
+    doc.write_text("新内容", encoding="utf-8")
+
+    added = {}
+    monkeypatch.setattr(
+        knowledge_admin,
+        "add_document",
+        lambda text, metadata=None: added.update(metadata=metadata)
+        or {"status": "success", "id": 9},
+    )
+    code, _ = _capture(
+        cli.run_knowledge_add_standalone,
+        str(doc),
+        {"category": "", "title": "标题"},
+    )
+    assert code == 0
+    assert added["metadata"] == {"title": "标题"}, added
+
+    monkeypatch.setattr(
+        knowledge_admin,
+        "get_document",
+        lambda doc_id: {
+            "id": doc_id,
+            "content": "旧内容",
+            "metadata": {
+                "category": "住宿",
+                "title": "旧标题",
+                "source": "policy.md",
+            },
+        },
+    )
+    updated = {}
+    monkeypatch.setattr(
+        knowledge_admin,
+        "update_document",
+        lambda doc_id, content, metadata=None: updated.update(metadata=metadata)
+        or {"status": "success", "id": doc_id},
+    )
+    code, _ = _capture(
+        cli.run_knowledge_update_standalone, 7, str(doc), {"category": ""}
+    )
+    assert code == 0
+    assert updated["metadata"] == {
+        "title": "旧标题",
+        "source": "policy.md",
+    }, "空值分类必须被真正删除，其余元数据保留"
+    print("✓ kb-add 过滤空元数据 / kb-update 用空值清除键")
+
+
 def test_update_passes_legacy_long_metadata_untruncated(monkeypatch):
     """库中旧超长元数据不得被静默截断：原样传给 update_document 由其拒绝。"""
     import tempfile
@@ -872,6 +927,15 @@ def test_kb_write_args_and_dispatch(monkeypatch):
     ) == (["a.txt"], {"category": "住宿", "title": "标题"})
     assert cli._parse_kb_write_args(["a.txt", "--category"]) is None
     assert cli._parse_kb_write_args(["--bad", "a.txt"]) is None
+    # 显式空值是「清除该元数据键」的指令（与 trip-update --end "" 同口径）
+    assert cli._parse_kb_write_args(["a.txt", "--category", ""]) == (
+        ["a.txt"],
+        {"category": ""},
+    )
+    assert cli._parse_kb_write_args(["a.txt", "--title=   "]) == (
+        ["a.txt"],
+        {"title": ""},
+    )
     # 显式空 / 纯空白文件路径（脚本变量未设置）：用法错误而不是读 CWD
     assert cli._parse_kb_write_args([""]) is None
     assert cli._parse_kb_write_args([" "]) is None
@@ -1335,6 +1399,7 @@ if __name__ == "__main__":
         test_add_update_precheck_file_size_before_read,
         test_add_and_update_failures,
         test_update_merges_existing_metadata,
+        test_kb_add_and_update_empty_metadata_values,
         test_update_passes_legacy_long_metadata_untruncated,
         test_update_reports_leftover_parts,
         test_kb_write_args_and_dispatch,

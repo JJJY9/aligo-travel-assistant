@@ -445,6 +445,57 @@ def test_update_document_marks_edited_builtin_chunks(monkeypatch):
     print("✓ 编辑内置文档打 user_edited 标记（普通文档不受影响）")
 
 
+def test_update_document_omitted_metadata_keeps_existing(monkeypatch):
+    """省略 metadata 与 Web / CLI 入口同口径：沿用库内现有用户元数据。
+
+    函数签名允许直连调用方只传正文；若按空元数据处理会静默清空
+    category / title / source / file_path，内置文档还会丢掉 user_edited
+    标记，下一次 init 重建会把用户的修改当作未编辑分片覆盖掉。
+    """
+    from pathlib import Path
+
+    existing_meta = {
+        "category": "住宿",
+        "title": "酒店知识",
+        "source": "商旅知识库文档",
+        "file_path": "01.txt",
+    }
+    rows = [
+        {
+            "id": 7,
+            "content": "旧内容",
+            "metadata": json.dumps(existing_meta, ensure_ascii=False),
+        }
+    ]
+    fake_client = _FakeMilvusClient(rows)
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake_client)
+    monkeypatch.setattr(knowledge_admin, "knowledge_db_path", lambda: Path(__file__))
+
+    class _UpdateAgent:
+        def __init__(self):
+            self.updated = None
+
+        def update_document(self, doc_id, content, metadata):
+            self.updated = (doc_id, content, metadata)
+            return {"status": "success", "id": doc_id}
+
+    agent = _UpdateAgent()
+    monkeypatch.setattr(knowledge_admin, "_get_agent", lambda: agent)
+    knowledge_admin.update_document(7, "新内容")
+    meta = agent.updated[2]
+    assert meta["category"] == "住宿"
+    assert meta["title"] == "酒店知识"
+    assert meta["source"] == "商旅知识库文档"
+    assert meta["file_path"] == "01.txt"
+    assert meta.get("user_edited") == "1", "内置文档的编辑标记不能丢"
+
+    # 显式空字典仍然清空（「省略 = 沿用、{} = 清空」两种语义都可表达）
+    knowledge_admin.update_document(7, "再改一版", {})
+    assert "category" not in agent.updated[2]
+    assert "source" not in agent.updated[2]
+    print("✓ 省略 metadata 沿用现有元数据 / 显式 {} 清空")
+
+
 def test_update_document_error_propagates(monkeypatch):
     from pathlib import Path
 
@@ -4824,6 +4875,7 @@ if __name__ == "__main__":
         test_add_document_splits_long_content,
         test_update_document_rewrites_content,
         test_update_document_marks_edited_builtin_chunks,
+        test_update_document_omitted_metadata_keeps_existing,
         test_update_document_splits_long_content,
         test_chunk_documents_overrides_stale_part_metadata,
         test_update_document_rejects_multipart_edit,

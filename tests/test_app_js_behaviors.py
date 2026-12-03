@@ -2074,6 +2074,40 @@ def test_trip_edit_partial_payload_and_cross_row_draft():
     print("✓ 行程编辑只提交改动字段，跨行未改动不弹确认")
 
 
+def test_trip_partial_update_raw_baseline_and_dirty_dates():
+    """编辑基线按原始值比较；存量脏日期不阻断局部更新；去重命中的
+    本地行沿用服务端保留的字段。"""
+    data = _run_harness("tripPartialSemantics")
+    # 带首尾空白的既有字段未改动：只提交被改的目的，不能发 trim 后的 origin
+    assert data["whitespace"] == [{"user_id": "u1", "purpose": "客户会议"}], (
+        data["whitespace"]
+    )
+    assert data["whitespaceNoop"] == 0, "未改动直接保存不应发 PUT"
+
+    # 存量脏出发日期无法回填：编辑态关闭原生必填，只改目的仍能保存；
+    # 保存后退出编辑并恢复新增语义的必填
+    assert data["dirtyRequired"] == {"start": False, "dest": True}, (
+        data["dirtyRequired"]
+    )
+    dirty = data["dirty"]
+    assert dirty["puts"] == [{"user_id": "u1", "purpose": "客户会议"}], dirty
+    assert dirty["editing"] is None, dirty
+    assert dirty["required"] == {"start": True, "dest": True}, dirty
+
+    # POST 去重命中且收尾刷新失败：本地行保留服务端语义（旧目的 / 返程占位）
+    dedupe = data["dedupe"]
+    assert dedupe["row"]["purpose"] == "客户会议", dedupe
+    assert dedupe["row"]["end_date"] == "9999-12-31", dedupe
+    assert dedupe["latest"]["purpose"] == "客户会议", dedupe
+    assert dedupe["count"] == 1, "去重更新不增加总数"
+    # 显式提交目的时只合并该字段，返程仍沿用快照
+    explicit = data["dedupePurpose"]
+    assert explicit["row"]["purpose"] == "新目的", explicit
+    assert explicit["row"]["end_date"] == "9999-12-31", explicit
+    assert explicit["latest"]["purpose"] == "新目的", explicit
+    print("✓ 行程局部更新按原始基线 / 脏日期 / 去重命中合并本地行")
+
+
 def test_follow_ups_attach_to_real_last_answer():
     """追问建议只挂在会话真正最后一条回答下：窗口补全覆盖后再挂。"""
     data = _run_harness("followUpsWindow")
@@ -2985,6 +3019,7 @@ if __name__ == "__main__":
     test_send_blocked_while_current_session_deleting()
     test_trip_import_partial_failure_reconciles()
     test_trip_edit_partial_payload_and_cross_row_draft()
+    test_trip_partial_update_raw_baseline_and_dirty_dates()
     test_trip_dedupe_result_respects_request_user()
     test_panel_empty_state_export_label_and_conflict_total()
     test_user_switch_storage_failure_warns_and_keeps_old_account()

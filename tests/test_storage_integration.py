@@ -1029,6 +1029,17 @@ def test_json_write_entry_rejects_unmanageable_type_and_blank_value():
     store.save_preference("airlines", "东航")
     store.append_preference("airlines", "  ")
     assert store.get_preference("airlines") == ["东航"]
+    # 合并入口 add_hotel_brand / add_airline 对空品牌同样 no-op：落库
+    # [""] / [null] 会在下次加载被整条丢弃并把偏好「静默弄丢」
+    store.add_hotel_brand("")
+    store.add_hotel_brand("   ")
+    store.add_hotel_brand(None)  # type: ignore[arg-type]
+    store.add_airline("")
+    store.add_airline(None)  # type: ignore[arg-type]
+    assert store.get_preference() == {"airlines": ["东航"]}
+    assert not os.path.exists(
+        os.path.join(directory, f"{user_id}.json.migrate-backup")
+    ), "空品牌不能落盘触发迁移备份"
     print("✓ JSON 存储写入口拒绝不可寻址类型 / 空值")
 
 

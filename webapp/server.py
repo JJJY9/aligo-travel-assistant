@@ -1943,6 +1943,15 @@ class TripPayload(BaseModel):
         # 本来也会 strip，校验对象与保存对象不一致
         return value.strip() if isinstance(value, str) else value
 
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _origin_none_as_empty(cls, value: Any) -> Any:
+        # 可选文本字段的显式 null 是「未提供」的常见 JSON 写法（PUT 的
+        # origin:null 也按清空接受）：新增接口与省略 / 空串同口径落 ""，
+        # 不能因为 origin 声明为 str 就 422——同一模型的 purpose:null 已被
+        # 接受，且 GET 回来 origin:null 的记录会无法原样 POST 回去
+        return "" if value is None else value
+
     @field_validator("destination")
     @classmethod
     def _destination_not_blank(cls, value: str) -> str:
@@ -8192,6 +8201,18 @@ def create_app(model: Any = None) -> FastAPI:
     ) -> dict[str, Any]:
         """更新知识片段（内容重新向量化；片段不存在返回 404）。"""
         _require_positive_path_int(request, "doc_id")
+        # 显式 null 与字段缺省在 payload.metadata 上都是 None，语义却相反：
+        # 省略 = 沿用库内现有元数据，显式 null 按同 API 的「null 清空」
+        # 直觉被调用方误用时会 200 静默保留旧元数据。明确拒绝并指引 {}，
+        # 不能落进下面的「沿用现有值」分支
+        if payload.metadata is None and "metadata" in payload.model_fields_set:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "metadata 不能为 null：省略该字段会沿用现有元数据，"
+                    "清空请提交空对象 {}"
+                ),
+            )
         response.headers.update(_enforce_kb_rate_limit(state, request))
         try:
             metadata = payload.metadata
@@ -8690,6 +8711,9 @@ def create_app(model: Any = None) -> FastAPI:
                     headers={"X-Aligo-Error-Code": "capacity"},
                 )
             append_value = None
+            save_kwargs: dict[str, Any] = {}
+            if payload.expect is not None:
+                save_kwargs["expected_value"] = payload.expect
             if payload.append:
                 append_fn = getattr(store, "append_preference", None)
                 if callable(append_fn):
@@ -8704,18 +8728,22 @@ def create_app(model: Any = None) -> FastAPI:
                         store.save_preference(
                             pref_type, existing[shadow_type]
                         )
-                    append_value = append_fn(pref_type, payload.value)
+                    # expect 是打开编辑时的值快照：条件追加在存储写锁内
+                    # 比对（append 与 expect 同时给出时不能静默忽略 expect）
+                    append_value = append_fn(
+                        pref_type, payload.value, **save_kwargs
+                    )
                 else:
-                    # 测试替身 / 旧存储实现没有原子追加：保持整值替换
-                    store.save_preference(pref_type, payload.value)
+                    # 测试替身 / 旧存储实现没有原子追加：保持整值替换，
+                    # 同时兑现 expect 的并发校验
+                    store.save_preference(
+                        pref_type, payload.value, **save_kwargs
+                    )
             else:
                 # expect 是打开编辑时的值快照：在存储写锁内比对当前值，
                 # 期间被其它标签页 / 对话侧修改时抛 ValueError（映射 409），
                 # 绝不静默整值覆盖并发追加。未携带时不传该关键字参数，
                 # 兼容没有乐观并发接口的旧存储实现 / 测试替身
-                save_kwargs: dict[str, Any] = {}
-                if payload.expect is not None:
-                    save_kwargs["expected_value"] = payload.expect
                 # 只存在影子行（首尾空白的存量键）而规范键缺失、且编辑基线
                 # 正是影子行的值：先把影子值种入规范键再带 expect 整值替换。
                 # 否则存储层按规范键查不到当前值，把合法的影子行编辑判成
