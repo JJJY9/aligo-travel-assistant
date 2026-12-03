@@ -48,6 +48,49 @@ def test_itinerary():
     print("✓ 行程渲染正常")
 
 
+def test_itinerary_daily_plan_none_slots_and_dict_lists():
+    """daily_plans 列表 null 槽位不渲染成一天；字典列表值正常展示。"""
+    data = _wrap([
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "含空槽行程",
+                    "daily_plans": [
+                        {"day": 1, "activities": []},
+                        None,
+                        {"day": 2, "activities": []},
+                    ],
+                }
+            },
+        }
+    ])
+    md = result_to_markdown(data)
+    assert "### None" not in md
+    assert md.count("### 第") == 2
+    data = _wrap([
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "status": "success",
+            "data": {
+                "itinerary": {
+                    "title": "字典列表行程",
+                    "daily_plans": {
+                        "Day 1": [{"time": "09:00-10:00", "title": "西湖"}],
+                        "Day 2": [{"time": "09:00-10:00", "title": "灵隐寺"}],
+                    },
+                }
+            },
+        }
+    ])
+    md = result_to_markdown(data)
+    assert "西湖" in md and "灵隐寺" in md
+    print("✓ 行程渲染：null 槽位与字典列表值")
+
+
 def test_preference():
     data = _wrap([
         {
@@ -1634,4 +1677,5 @@ if __name__ == "__main__":
     test_preference_wrapped_legacy_dict_rendered()
     test_food_preference_display_name()
     test_error_with_string_data_keeps_reason()
+    test_itinerary_daily_plan_none_slots_and_dict_lists()
     print("\n全部通过")

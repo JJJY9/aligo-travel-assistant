@@ -1007,8 +1007,13 @@ def test_budget_arabic_wan_tail_digit():
     assert extract_requirements("预算1w5")["budget"] == 15000
     assert extract_requirements("预算1万5到2万3")["budget"] == 23000
     assert extract_requirements("预算一万五")["budget"] == 15000
+    # 万 / 千后混写的 3~4 位余数按元累加：「1万2000」是 12000 不是 10000
+    assert extract_requirements("预算1万2000元")["budget"] == 12000
+    assert extract_requirements("预算1万5000")["budget"] == 15000
+    assert extract_requirements("预算1万零500元")["budget"] == 10500
+    assert extract_requirements("预算1万零5元")["budget"] == 10005
+    assert extract_requirements("预算2千500元")["budget"] == 2500
     # 尾数后接多位数字 / 时长语时保持原值，不误吞
-    assert extract_requirements("预算1万2000元")["budget"] == 10000
     assert extract_requirements("预算1万50")["budget"] == 10000
     assert extract_requirements("预算1万5天")["budget"] == 10000
     assert extract_requirements("预算5000-8000元")["budget"] == 8000
@@ -1211,6 +1216,284 @@ def test_regex_matching_hardening_regressions():
     print("✓ 正则匹配边界回归（人均 / 时长 / 必去项 / 否定）")
 
 
+def test_text_duration_half_night_month_year_units():
+    """「两天半 / 住3晚 / 一个月 / 366天」与写入层同口径。"""
+    from utils.itinerary_validation import _date_range_days, _text_duration
+
+    assert _text_duration("两天半") == 3
+    assert _text_duration("玩两天半") == 3
+    assert _text_duration("一周半") == 11
+    assert _text_duration("住3晚") == 4
+    assert _text_duration("两晚") == 3
+    assert _text_duration("3天2晚") == 3
+    assert _text_duration("今晚吃饭") is None
+    assert _text_duration("晚餐后去西湖") is None
+    assert _text_duration("一个月") == 30
+    assert _text_duration("出差一个月") == 30
+    assert _text_duration("1个月") == 30
+    assert _text_duration("三个月") == 90
+    assert _text_duration("一年") == 365
+    assert _text_duration("两年") is None
+    assert _text_duration("3月4日去杭州") is None
+    assert _text_duration("三周年") is None
+    assert _text_duration("3个月后") is None
+    assert _text_duration("一年后") is None
+    assert _text_duration("玩3天，住一个月") == 3
+    assert _text_duration("玩366天") == 366
+    assert _text_duration("玩367天") is None
+    assert extract_requirements("去杭州玩两天半")["duration_days"] == 3
+    assert extract_requirements("去杭州住3晚", {})["duration_days"] == 4
+    assert extract_requirements("", {"duration_days": "两晚"})["duration_days"] == 3
+    assert "duration_days" not in extract_requirements("今晚吃饭", {})
+    plan = {"daily_plans": [{"day": d, "activities": []} for d in (1, 2, 3)]}
+    assert validate_itinerary(plan, {"duration_days": 3}) == []
+    # 上限统一到闰年 366 天
+    assert _date_range_days(
+        {"start_date": "2024-01-01", "end_date": "2024-12-31"}
+    ) == 366
+    assert _date_range_days(
+        {"start_date": "2024-01-01", "end_date": "2025-01-01"}
+    ) is None
+    print("✓ 半天 / 晚数 / 月年时长 / 366 天口径")
+
+
+def test_expense_number_matches_budget_forms():
+    """费用侧金额与预算侧同口径：中文数字 / 万千米尾数 / 时间量词排除。"""
+    from utils.itinerary_validation import _number
+
+    assert _number("一万五") == 15000
+    assert _number("约一万五千元") == 15000
+    assert _number("一万五千元") == 15000
+    assert _number("1万5") == 15000
+    assert _number("1万5千") == 15000
+    assert _number("1万5千元") == 15000
+    assert _number("1万5元") == 15000
+    assert _number("1万2000元") == 12000
+    assert _number("1万零500元") == 10500
+    assert _number("1万5000元") == 15000
+    assert _number("1万50") == 10000
+    assert _number("1万5天") == 10000
+    assert _number("免费") is None
+    assert _number("两人") is None
+    assert _number("2人共500元") == 500
+    daily = [
+        {"day": 1, "activities": [{"title": "a", "time": "09:00-10:00"}]},
+        {"day": 2, "activities": [{"title": "b", "time": "09:00-10:00"}]},
+    ]
+    codes = {
+        issue["code"]
+        for issue in validate_itinerary(
+            {"estimated_budget": "1万5千元", "daily_plans": daily},
+            {"duration_days": 2, "budget": 12000},
+        )
+    }
+    assert "budget_exceeded" in codes
+    codes = {
+        issue["code"]
+        for issue in validate_itinerary(
+            {"estimated_budget": "约一万五千元", "daily_plans": daily},
+            {"duration_days": 2, "budget": 10000},
+        )
+    }
+    assert "budget_exceeded" in codes
+    mixed = {
+        "estimated_budget": "1万5",
+        "daily_plans": [
+            {"day": 1, "activities": [{"title": "a", "cost": 10000}]},
+            {"day": 2, "activities": [{"title": "b", "cost": 5000}]},
+        ],
+    }
+    codes = {
+        issue["code"]
+        for issue in validate_itinerary(mixed, {"duration_days": 2})
+    }
+    assert "cost_mismatch" not in codes
+    print("✓ 费用侧中文 / 万千尾数")
+
+
+def test_budget_colon_fuzzy_and_daily_scope():
+    """冒号后模糊词仍识别；「每天预算」不是整趟总预算。"""
+    assert extract_requirements("预算：约5000元")["budget"] == 5000
+    assert extract_requirements("预算：大概5000")["budget"] == 5000
+    assert extract_requirements("总预算：大约 5000 元")["budget"] == 5000
+    assert extract_requirements("预算：约5000-8000元")["budget"] == 8000
+    assert "budget" not in extract_requirements("费用：交通500，住宿600")
+    assert "budget" not in extract_requirements("预算：约2小时")
+    for query in (
+        "去杭州玩3天，每天预算5000元",
+        "去杭州玩3天，预算5000元/天",
+        "去杭州玩3天，预算每天5000元",
+        "去杭州玩3天，每日预算5000",
+        "去杭州玩3天，日均预算5000元",
+        "去杭州玩3天，每晚预算500元",
+        "去杭州玩3天，每天花费5000元",
+    ):
+        assert "budget" not in extract_requirements(query), query
+    assert extract_requirements("每天预算5000元，总预算15000")["budget"] == 15000
+    assert extract_requirements("去杭州玩3天，预算5000元")["budget"] == 5000
+    assert (
+        extract_requirements("去杭州玩3天，预算5000元，每天玩8小时")["budget"]
+        == 5000
+    )
+    requirements = extract_requirements("去杭州玩3天，每天预算5000元")
+    plan = {
+        "estimated_budget": 12000,
+        "daily_plans": [
+            {"day": day, "activities": [{"title": f"安排{day}", "cost": 4000}]}
+            for day in (1, 2, 3)
+        ],
+    }
+    codes = {issue["code"] for issue in validate_itinerary(plan, requirements)}
+    assert "budget_exceeded" not in codes
+    print("✓ 冒号模糊词 / 按天预算口径")
+
+
+def test_daily_plans_shapes_and_activities_scalar_mapping():
+    """daily_plans 字典列表值与 null 槽位；标量活动映射参与校验。"""
+    from utils.itinerary_validation import _daily_plans, day_activities
+
+    itinerary = {
+        "daily_plans": {
+            "Day 1": [{"time": "09:00-10:00", "title": "西湖"}],
+            "Day 2": [{"time": "09:00-10:00", "title": "灵隐寺"}],
+        }
+    }
+    assert len(_daily_plans(itinerary)) == 2
+    assert validate_itinerary(itinerary, {"duration_days": 2}) == []
+    none_plans = {
+        "daily_plans": [{"day": 1, "activities": []}, None, {"day": 2, "activities": []}]
+    }
+    assert len(_daily_plans(none_plans)) == 2
+    assert validate_itinerary(none_plans, {"duration_days": 2}) == []
+    mapping = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "activities": {"09:00-12:00": "西湖", "10:00-11:00": "灵隐寺"},
+            }
+        ]
+    }
+    codes = {issue["code"] for issue in validate_itinerary(mapping, {})}
+    assert "time_conflict" in codes
+    codes = {
+        issue["code"]
+        for issue in validate_itinerary(mapping, {"must_see": ["西湖"]})
+    }
+    assert "must_see_missing" not in codes
+    activities = day_activities(mapping["daily_plans"][0])
+    assert len(activities) == 2
+    assert activities[0]["time"] == "09:00-12:00"
+    assert activities[0]["activity"] == "西湖"
+    no_overlap = {
+        "daily_plans": [
+            {"day": 1, "activities": {"09:00-10:00": "西湖", "11:00-12:00": "灵隐寺"}}
+        ]
+    }
+    assert validate_itinerary(no_overlap, {}) == []
+    print("✓ daily_plans 形态与标量活动映射")
+
+
+def test_budget_uses_item_total_when_higher():
+    """申报总额低于分项合计时，预算上限按分项较大者比较。"""
+
+    def plan(estimated, costs):
+        return {
+            "estimated_budget": estimated,
+            "daily_plans": [
+                {
+                    "day": 1,
+                    "activities": [
+                        {"title": "a", "cost": cost} for cost in costs
+                    ],
+                }
+            ],
+        }
+
+    issues = validate_itinerary(
+        plan(4800, [2700, 3100]), {"duration_days": 1, "budget": 5000}
+    )
+    codes = {issue["code"] for issue in issues}
+    assert "budget_exceeded" in codes and "cost_mismatch" not in codes
+    issues = validate_itinerary(
+        plan(4800, [3000, 3000]), {"duration_days": 1, "budget": 5000}
+    )
+    codes = {issue["code"] for issue in issues}
+    assert "budget_exceeded" in codes and "cost_mismatch" not in codes
+    issues = validate_itinerary(
+        plan(4900, [2900, 3000]), {"duration_days": 1, "budget": 5000}
+    )
+    assert "budget_exceeded" in {issue["code"] for issue in issues}
+    issues = validate_itinerary(
+        plan(4000, [1500, 1500]), {"duration_days": 1, "budget": 5000}
+    )
+    assert "budget_exceeded" not in {issue["code"] for issue in issues}
+    issues = validate_itinerary(
+        {"daily_plans": [{"day": 1, "activities": [{"title": "a", "cost": 5800}]}]},
+        {"duration_days": 1, "budget": 5000},
+    )
+    assert "budget_exceeded" in {issue["code"] for issue in issues}
+    issues = validate_itinerary(
+        plan(5600, [2800, 3000]), {"duration_days": 1, "budget": 5000}
+    )
+    assert "budget_exceeded" in {issue["code"] for issue in issues}
+    print("✓ 预算取申报/分项较大者")
+
+
+def test_cross_midnight_spill_skips_date_gaps():
+    """跨午夜尾巴只与真实的次日比较，日期缺口不误报。"""
+    gap = {
+        "daily_plans": {
+            "2026-03-01": {
+                "activities": [{"title": "夜车", "time": "23:00-01:00"}]
+            },
+            "2026-03-05": {
+                "activities": [{"title": "早班机", "time": "00:30-02:00"}]
+            },
+        }
+    }
+    assert validate_itinerary(gap, {}) == []
+    listed = {
+        "daily_plans": [
+            {
+                "day": 1,
+                "date": "2026-03-01",
+                "activities": [{"title": "夜车", "time": "23:00-01:00"}],
+            },
+            {
+                "day": 5,
+                "date": "2026-03-05",
+                "activities": [{"title": "早班机", "time": "00:30-02:00"}],
+            },
+        ]
+    }
+    assert validate_itinerary(listed, {}) == []
+    contiguous = {
+        "daily_plans": {
+            "2026-03-01": {
+                "activities": [{"title": "夜车", "time": "23:00-01:00"}]
+            },
+            "2026-03-02": {
+                "activities": [{"title": "早班机", "time": "00:30-02:00"}]
+            },
+        }
+    }
+    issues = validate_itinerary(contiguous, {})
+    assert [issue["code"] for issue in issues] == ["time_conflict"]
+    assert "第 1 天" in issues[0]["message"]
+    assert "第 2 天" in issues[0]["message"]
+    numbered = {
+        "daily_plans": [
+            {"day": 4, "activities": [{"title": "夜车", "time": "23:00-01:00"}]},
+            {"day": 5, "activities": [{"title": "早班机", "time": "00:30-02:00"}]},
+        ]
+    }
+    issues = validate_itinerary(numbered, {})
+    assert [issue["code"] for issue in issues] == ["time_conflict"]
+    assert "第 4 天" in issues[0]["message"]
+    assert "第 5 天" in issues[0]["message"]
+    print("✓ 跨午夜尾巴按真实日期/日号比较")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -1267,4 +1550,10 @@ if __name__ == "__main__":
     test_daily_plans_dict_sorted_by_day_number()
     test_render_activity_keys_shared_with_validation()
     test_regex_matching_hardening_regressions()
+    test_text_duration_half_night_month_year_units()
+    test_expense_number_matches_budget_forms()
+    test_budget_colon_fuzzy_and_daily_scope()
+    test_daily_plans_shapes_and_activities_scalar_mapping()
+    test_budget_uses_item_total_when_higher()
+    test_cross_midnight_spill_skips_date_gaps()
     print("\n全部通过")
