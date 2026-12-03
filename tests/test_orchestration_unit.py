@@ -5112,6 +5112,83 @@ def test_trip_duration_days_month_and_year_units():
     print("✓ 月 / 年时长单位与日期排除")
 
 
+def test_trip_duration_days_half_and_night_units():
+    """「一天半 / 三个半月 / 住3晚」与 366 天边界。"""
+    from agents.orchestration_agent import _trip_duration_days
+
+    assert _trip_duration_days("一天半") == 2
+    assert _trip_duration_days("两天半") == 3
+    assert _trip_duration_days("2天半") == 3
+    assert _trip_duration_days("一周半") == 11
+    assert _trip_duration_days("一个半月") == 45
+    assert _trip_duration_days("三个半月") == 105
+    assert _trip_duration_days("3个半月") == 105
+    assert _trip_duration_days("一年半") is None
+    assert _trip_duration_days("两年半") is None
+    assert _trip_duration_days("三年半") is None
+    assert _trip_duration_days("一年半后") is None
+    assert _trip_duration_days("一晚") == 2
+    assert _trip_duration_days("两晚") == 3
+    assert _trip_duration_days("3晚") == 4
+    assert _trip_duration_days("住3晚") == 4
+    assert _trip_duration_days("周末住两晚") == 3
+    assert _trip_duration_days("今晚") is None
+    assert _trip_duration_days("晚餐") is None
+    assert _trip_duration_days("3天2晚") == 3
+    assert _trip_duration_days("三天两晚") == 3
+    assert _trip_duration_days(366) == 366
+    assert _trip_duration_days("366天") == 366
+    assert _trip_duration_days(367) is None
+    print("✓ 半天 / 晚数 / 366 天边界")
+
+
+def test_update_memory_nights_and_leap_year_duration_derive_end_date():
+    """「两晚」按 3 天、366 天按闰年整年推导返程日期。"""
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    results = [
+        {
+            "agent_name": "event_collection",
+            "priority": 1,
+            "result": {"status": "success", "data": {"destination": "杭州"}},
+        },
+        {
+            "agent_name": "itinerary_planning",
+            "priority": 2,
+            "result": {"status": "success", "data": {"itinerary": {"title": "trip"}}},
+        },
+    ]
+    intention = {
+        "key_entities": {
+            "destination": "杭州",
+            "date": "2026-03-10",
+            "duration": "两晚",
+        }
+    }
+    orchestrator._update_memory(intention, results)
+    trips = memory.long_term.get_trip_history(limit=None)
+    assert len(trips) == 1, trips
+    assert trips[0]["start_date"] == "2026-03-10", trips
+    assert trips[0]["end_date"] == "2026-03-12", trips
+
+    leap_memory = _StubMemory()
+    leap_orchestrator = OrchestrationAgent(
+        agent_registry={}, memory_manager=leap_memory
+    )
+    leap_intention = {
+        "key_entities": {
+            "destination": "杭州",
+            "date": "2024-01-01",
+            "duration": 366,
+        }
+    }
+    leap_orchestrator._update_memory(leap_intention, results)
+    leap_trips = leap_memory.long_term.get_trip_history(limit=None)
+    assert len(leap_trips) == 1, leap_trips
+    assert leap_trips[0]["end_date"] == "2024-12-31", leap_trips
+    print("✓ 晚数 / 闰年时长推导返程日期")
+
+
 def test_update_memory_month_duration_derives_end_date():
     """duration「一个月」不再按 1 天推导出单日行程。"""
     memory = _StubMemory()

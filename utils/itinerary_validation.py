@@ -37,21 +37,23 @@ _BUDGET_RE = re.compile(
     # 冒号后必须紧跟金额（「费用：交通500」是分项不是总预算）；
     # 无冒号时允许「预算大约是」等短填充，但不能跨越顿号 / 逗号 / 句号；
     # 「预算3人分摊5000元」里的数量词是填充，不是总预算
-    r"(?:[：:]\s*"
+    r"(?:[：:]\s*(?:约为|约莫|大约|大概|预计|差不多|将近|近|约|大致)?\s*"
     r"|\d+\s*(?:人|位)(?:共|均|分摊|平摊|左右)?[^\d。！？；;，,、：:\n]{0,4}"
     r"|[^\d。！？；;，,、：:\n]{0,8}?)"
     # 金额支持千分位与小数、科学计数法（1e4）与中文数字（一万 / 三千 / 五千元）
     r"(?P<amount>(?:\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:[eE][+-]?\d+)?|[一二两三四五六七八九十百千万零]+)"
     r"\s*(?P<unit>万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
-    # 「1万5 / 2万3 / 1万5千」的尾数：只认紧邻万/千/k/w 的单个数字，
-    # 其后不能再接数字（「1万2000」保持原值），与 _cn_number 的
-    # 「一万五 = 15000」同口径
-    r"(?:(?<=[万千kKwW])(?P<tail>[0-9])(?P<tail_unit>千|百)?(?![0-9]))?"
+    # 「1万5 / 2万3 / 1万5千」与「1万2000 / 1万零500」的尾数：单数字
+    # 尾数后不能再接数字（「1万50」保持原值）；3~4 位混写余数按元面值
+    # 累加，与 _cn_number 的「一万五 = 15000 / 一万零五百 = 10500」同口径
+    r"(?:(?<=[万千kKwW])(?P<tail>[0-9])(?P<tail_unit>千|百)?(?![0-9])"
+    r"|(?<=[万千kKwW])(?P<tail_mixed>零[0-9]{1,4}|[0-9]{3,4})(?![0-9]))?"
     # 区间「5000-8000 元」按上限理解（用户可接受到更高一档）
     r"(?:\s*[-~—–至到]\s*"
     r"(?P<amount2>(?:\d{1,3}(?:[,， ]\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:[eE][+-]?\d+)?|[一二两三四五六七八九十百千万零]+)"
     r"\s*(?P<unit2>万元|万|千元|千|[kK](?![A-Za-z])|[wW](?![A-Za-z])|元|块)?"
-    r"(?:(?<=[万千kKwW])(?P<tail2>[0-9])(?P<tail_unit2>千|百)?(?![0-9]))?"
+    r"(?:(?<=[万千kKwW])(?P<tail2>[0-9])(?P<tail_unit2>千|百)?(?![0-9])"
+    r"|(?<=[万千kKwW])(?P<tail2_mixed>零[0-9]{1,4}|[0-9]{3,4})(?![0-9]))?"
     r")?"
     # 「花费2小时」「预算3天」「预算一个月」不是金额
     r"(?!\s*(?:个?(?:半)?(?:小时|钟头)|分钟|天|日|个?周|个?(?:星期|礼拜|月)))"
@@ -78,6 +80,13 @@ _BUDGET_PER_PERSON_SUFFIX_RE = re.compile(
     r"|个?(?:人|位)(?=\s*(?:\d|[一二两三四五六七八九十百千万零])))"
 )
 _BUDGET_PER_PERSON_MIDDLE_RE = re.compile(r"(?:每个人|每人|每位|人均|一人)")
+# 按天口径（每天 / 每日 / 日均 / 按天 / 每晚）也不是整趟总预算：与人均
+# 同口径跳过，否则多日行程的合理日均花费会被误判 budget_exceeded
+_BUDGET_PER_DAY_PREFIX_RE = re.compile(r"(?:每天|每日|日均|按天|每晚|一晚)\s*$")
+_BUDGET_PER_DAY_MIDDLE_RE = re.compile(r"(?:每天|每日|日均|按天|每晚|一晚)")
+_BUDGET_PER_DAY_SUFFIX_RE = re.compile(
+    r"\s*(?:左右|上下|以内)?\s*(?:[/／]\s*(?:天|日)|每天|每日|日均|每晚|一晚|按天)"
+)
 _MUST_SEE_RE = re.compile(
     r"(?:" + _MUST_SEE_TRIGGERS + r")[：:\s]*"
     # 捕获串允许顿号 / 逗号分隔符（交给 _split_must_see 拆分），但惰性
@@ -141,6 +150,18 @@ _DURATION_RE = re.compile(
 # 「一周 / 两周 / 3 个星期」：周单位换算成 7 天
 _WEEK_DURATION_RE = re.compile(
     r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)\s*(?:周|个?星期|个?礼拜)"
+)
+# 「住 3 晚」是住宿晚数：纯晚数表达按 N 晚 = N+1 个日历日（4 天 3 晚），
+# 与写入层 _trip_duration_days 同口径；「今晚 / 明晚 / 晚餐 / 最后一晚」
+# 等由前缀与后缀守卫排除
+_NIGHT_DURATION_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)\s*晚"
+)
+# 「一个月 / 一年」时长：与写入层同口径按 30 / 365 天近似；「三个半月」
+# 的「半」直接捕获，「一个月半」的「半」在匹配后由后缀识别
+_MONTH_YEAR_DURATION_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十百千万零]+)"
+    r"\s*个?\s*(?P<half>半)?\s*(?P<unit>月|年)"
 )
 # 裸「N日」消歧（20日左右出发 / 我5日出发 vs 去杭州5日 / 往返5日）：
 # 前缀剥掉代词与计划类填充词后落在句首 / 句读边界、后缀剥掉模糊词后以
@@ -558,7 +579,10 @@ def _text_duration(text: str) -> int | None:
         ):
             continue
         number = _duration_number(match.group(1))
-        if not number or not 0 < number <= 365:
+        # 「两天半 / 一天半」：半天空折进天数后向上取整，与写入层同口径
+        if number and suffix.startswith("半"):
+            number = math.ceil(number + 0.5)
+        if not number or not 0 < number <= 366:
             continue
         if prefix.endswith(("玩", "待", "住", "停留", "游玩", "旅游", "行程")):
             preferred = number
@@ -604,8 +628,58 @@ def _text_duration(text: str) -> int | None:
         ):
             continue
         number = _duration_number(match.group(1))
-        if number and 0 < number * 7 <= 365:
-            return number * 7
+        if not number:
+            continue
+        # 「一周半 / 两个半星期」：半周折成 3.5 天后再向上取整
+        days = math.ceil(number * 7 + 3.5) if suffix.startswith("半") else number * 7
+        if 0 < days <= 366:
+            return days
+    # 纯晚数表达（没有天 / 周时长时）：N 晚 = N+1 个日历日。
+    # 「今晚 / 明晚 / 晚餐 / 第一晚 / 最后一晚 / 3晚后」不是行程时长。
+    for match in _NIGHT_DURATION_RE.finditer(text):
+        prefix = text[: match.start()].rstrip()
+        if prefix.endswith(("第", "最后", "今", "明", "昨", "当", "每", "前", "后", "傍")):
+            continue
+        suffix = text[match.end() :].lstrip()
+        if suffix.startswith(("餐", "宴", "会", "间", "上", "后", "前", "到", "至")):
+            continue
+        number = _duration_number(match.group(1))
+        if not number:
+            continue
+        days = math.ceil(number + 1)
+        if 0 < days <= 366:
+            return days
+    # 「一个月 / 一年」：与写入层 _trip_duration_days 的 30 / 365 天近似
+    # 同口径；排除日期（3月4日）、偏移（3个月后）、纪念年份（三周年）
+    for match in _MONTH_YEAR_DURATION_RE.finditer(text):
+        prefix = text[: match.start()].rstrip()
+        if prefix.endswith(("第", "到", "至", "~", "—", "-")):
+            continue
+        unit = match.group("unit")
+        suffix = text[match.end() :].lstrip()
+        half = bool(match.group("half")) or suffix.startswith("半")
+        if half and suffix.startswith("半"):
+            suffix = suffix[1:].lstrip()
+        if unit == "月":
+            # 「3月4日」的日号、「3月份」不是时长
+            if suffix[:1].isdigit() or suffix.startswith(
+                ("日", "号", "份", "初", "底", "中")
+            ):
+                continue
+        else:
+            if suffix.startswith(("周年", "度", "级", "纪", "代")):
+                continue
+        if suffix.startswith(("之后", "之前", "以后", "以前", "后", "前")):
+            continue
+        number = _duration_number(match.group(1))
+        if not number:
+            continue
+        if unit == "月":
+            days = math.ceil(number * 30 + 15) if half else number * 30
+        else:
+            days = math.ceil(number * 365 + 182.5) if half else number * 365
+        if 0 < days <= 366:
+            return days
     return None
 
 
@@ -659,6 +733,74 @@ def _budget_tail_value(
         return 0.0
 
 
+def _budget_mixed_tail_value(tail: object) -> float:
+    """「1万2000 / 1万零500」万/千后混写余数的面值（按元累加）。"""
+    try:
+        return float(int(str(tail).lstrip("零")))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# 金额单位后紧跟时间量词（「预算3天」「花费2小时」）时，后面的数字不是
+# 金额尾数：与 _BUDGET_RE 末尾的负向断言同口径，供费用侧 _number 复用
+_AMOUNT_TIME_UNIT_RE = re.compile(
+    r"\s*(?:个?半?(?:小时|钟头)|分钟|天|日|个?周|个?(?:星期|礼拜|月))"
+)
+
+
+def _amount_tail_value(text: str, end: int, unit: object) -> float:
+    """费用字段里金额单位后的尾数：1万5 / 1万5千 / 1万2000 / 2千500。
+
+    与预算侧 ``_budget_tail_value`` / ``_budget_mixed_tail_value`` 同一
+    口径；「1万50」（两位无零）与「1万5天」（时间量词）不算尾数。
+    """
+    marker = str(unit or "").strip()
+    if marker.startswith(("万", "w", "W")):
+        next_unit = 1000
+    elif marker.startswith(("千", "k", "K")):
+        next_unit = 100
+    else:
+        return 0.0
+    rest = text[end:]
+    match = re.match(r"(?P<digit>\d)(?P<explicit>千|百)?(?![0-9])", rest)
+    if match:
+        if _AMOUNT_TIME_UNIT_RE.match(rest[match.end() :]):
+            return 0.0
+        explicit = match.group("explicit")
+        scale = 1000 if explicit == "千" else 100 if explicit == "百" else next_unit
+        return float(int(match.group("digit")) * scale)
+    match = re.match(r"(?P<mixed>零?[0-9]{3,4})(?![0-9])", rest)
+    if match:
+        if _AMOUNT_TIME_UNIT_RE.match(rest[match.end() :]):
+            return 0.0
+        return float(int(match.group("mixed").lstrip("零")))
+    return 0.0
+
+
+def _cn_amount_number(text: str) -> float | None:
+    """费用字段里的中文数字金额：「一万五 / 一万五千元 / 五万元」。
+
+    只在没有 ASCII 金额匹配时兜底；数字串自带单位（万 / 千 / 百 / 十）
+    直接采用，否则只有紧跟货币单位时才换算，避免把「两人 / 免费」当成钱。
+    """
+    for match in re.finditer(r"[一二两三四五六七八九十百千万零]+", text):
+        raw = match.group(0)
+        number = _cn_number(raw)
+        if number is None:
+            continue
+        rest = text[match.end() :]
+        if _AMOUNT_TIME_UNIT_RE.match(rest):
+            continue
+        if any(char in _CN_UNIT_VALUES for char in raw):
+            return float(number)
+        unit_match = re.match(r"(?:万元|万|千元|千|[kKwW])", rest.lstrip())
+        if unit_match:
+            unit_text = unit_match.group(0)
+            scale = 10000 if unit_text in ("万元", "万", "w", "W") else 1000
+            return float(number) * scale
+    return None
+
+
 def extract_requirements(
     user_query: object, event_data: object = None
 ) -> dict[str, Any]:
@@ -708,12 +850,21 @@ def extract_requirements(
         # 作为总预算。名词后的 费/费用 同样是分项（机票费预算 != 总预算）
         if _ITEM_COST_PREFIX_RE.search(text[: candidate.start()]):
             continue
+        # 按天口径（每天 / 每日 / 日均 / 按天 / 每晚）不是整趟总预算：
+        # 与人均同口径按分项处理，避免多日行程被日均金额误判超支。
+        # 放在 kind 判断前，保证「每天预算5000，总预算15000」仍取总预算
+        if _BUDGET_PER_DAY_PREFIX_RE.search(text[: candidate.start()]):
+            continue
         # 人均口径不是整趟总预算（与前置「人均预算」一致按分项处理）：
         # 否则多人出行的正常合计费用会被误判 budget_exceeded
         middle = text[candidate.start() + len(kind) : candidate.start("amount")]
         if _BUDGET_PER_PERSON_MIDDLE_RE.search(middle):
             continue
+        if _BUDGET_PER_DAY_MIDDLE_RE.search(middle):
+            continue
         if _BUDGET_PER_PERSON_SUFFIX_RE.match(text, candidate.end()):
+            continue
+        if _BUDGET_PER_DAY_SUFFIX_RE.match(text, candidate.end()):
             continue
         if kind == "总预算":
             total_match = candidate
@@ -743,6 +894,14 @@ def extract_requirements(
                 budget_match.group("tail"),
                 budget_match.group("tail_unit"),
             )
+        if (
+            budget_match.group("tail_mixed")
+            and amounts[0] is not None
+            and not re.search(r"[eE]", budget_match.group("amount") or "")
+        ):
+            amounts[0] += _budget_mixed_tail_value(
+                budget_match.group("tail_mixed")
+            )
         if budget_match.group("amount2"):
             amounts.append(
                 _budget_amount(
@@ -759,6 +918,14 @@ def extract_requirements(
                     budget_match.group("unit2"),
                     budget_match.group("tail2"),
                     budget_match.group("tail_unit2"),
+                )
+            if (
+                budget_match.group("tail2_mixed")
+                and amounts[-1] is not None
+                and not re.search(r"[eE]", budget_match.group("amount2") or "")
+            ):
+                amounts[-1] += _budget_mixed_tail_value(
+                    budget_match.group("tail2_mixed")
                 )
         amount = max((value for value in amounts if value is not None), default=None)
         if amount is not None and amount > 0:
@@ -850,20 +1017,34 @@ def extract_requirements(
     return requirements
 
 
-def _daily_plans(itinerary: object) -> list[dict]:
+def _daily_plan_entries(itinerary: object) -> list[tuple[str | None, dict]]:
+    """（来源日键, 当天计划）列表；与渲染层同一「一天」口径。
+
+    列表形态：非 None 的 dict 条目（null 槽位不是一天）；字典形态：键对应
+    的 dict 或活动列表值（「Day 1」→ [...] 包装成当天 activities；标量
+    备注值不是一天）。此前字典形态的列表值被整体丢弃，同一份行程被渲染
+    层正常展示、校验层却报 missing_daily_plans 并触发修复重生成。
+    """
     if not isinstance(itinerary, dict):
         return []
     plans = itinerary.get("daily_plans")
     if isinstance(plans, list):
-        return [plan for plan in plans if isinstance(plan, dict)]
+        return [(None, plan) for plan in plans if isinstance(plan, dict)]
     if isinstance(plans, dict):
-        ordered: list[dict] = []
+        entries: list[tuple[str | None, dict]] = []
         for key in sorted(plans, key=_day_key):
             value = plans[key]
+            key_text = str(key).strip()
             if isinstance(value, dict):
-                ordered.append(value)
-        return ordered
+                entries.append((key_text, value))
+            elif isinstance(value, list):
+                entries.append((key_text, {"activities": value}))
+        return entries
     return []
+
+
+def _daily_plans(itinerary: object) -> list[dict]:
+    return [plan for _key, plan in _daily_plan_entries(itinerary)]
 
 
 _DAY_KEY_RE = re.compile(r"(?:day\s*|第\s*)?(\d+)\s*(?:天|日)?", re.IGNORECASE)
@@ -882,6 +1063,32 @@ def _day_key(item: object) -> tuple[int, int, str]:
     return (1, 0, text)
 
 
+def _plan_day_number(plan: dict, source_key: str | None) -> int | None:
+    """当天的真实日号：plan["day"]（数字 / "Day 1"）优先，其次来源日键。"""
+    value = plan.get("day")
+    if isinstance(value, bool):
+        value = None
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            number = None
+        if number is not None and math.isfinite(number) and number.is_integer():
+            return int(number)
+    elif isinstance(value, str):
+        match = re.search(r"\d+", value)
+        if match:
+            try:
+                return int(match.group(0))
+            except ValueError:
+                pass
+    if source_key:
+        match = _DAY_KEY_RE.fullmatch(source_key)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 _ACTIVITY_KEYS = ("activities", "schedule", "安排", "计划")
 # 渲染层额外兼容历史键 time_slots；校验层保持原键集不变
 RENDER_ACTIVITY_KEYS = _ACTIVITY_KEYS + ("time_slots",)
@@ -897,6 +1104,8 @@ def day_activities(
     费用检查整体静默跳过，渲染层也会输出空行程。校验与渲染共用本函数，
     渲染传 ``RENDER_ACTIVITY_KEYS``（额外兼容 time_slots）且
     ``keep_raw=True``（保留纯文本条目按原样渲染；校验只处理 dict）。
+    标量值（``{"09:00-12:00": "西湖"}``）两层都展开为 time/activity 条目：
+    只给渲染层展开会让时间冲突漏检、必去项误报缺失。
     """
     for key in keys:
         items = plan.get(key)
@@ -931,13 +1140,9 @@ def day_activities(
                     if "time" not in value and _TIME_RANGE_RE.fullmatch(key_text):
                         value = {**value, "time": key_text}
                     nested.append(value)
-                elif (
-                    keep_raw
-                    and isinstance(value, (str, int, float))
-                    and str(value).strip()
-                ):
-                    # {"morning": "散步"} 这类标量日程：渲染层按「键：值」
-                    # 展示，不能返回整个字典再输出空 bullet
+                elif isinstance(value, (str, int, float)) and str(value).strip():
+                    # {"morning": "散步"} / {"09:00-12:00": "西湖"} 这类标量
+                    # 日程：校验层也要展开，否则时间区间与必去项整体丢失
                     scalar.append({"time": key_text, "activity": str(value)})
             if nested:
                 return nested
@@ -997,7 +1202,9 @@ def _number(value: object) -> float | None:
         # 「共 / 合计 / 总价」修饰或带货币单位的数
         matches = list(_NUMBER_RE.finditer(value))
         if not matches:
-            return None
+            # 没有 ASCII 数字：中文金额（一万五 / 一万五千元 / 五万）与
+            # 预算侧 extract_requirements 同口径，避免费用校验整体失效
+            return _cn_amount_number(value)
         chosen = None
         total_hit = None
         for match in matches:
@@ -1021,6 +1228,9 @@ def _number(value: object) -> float | None:
             number *= 10000
         elif match.group(2) in ("千元", "千", "k", "K"):
             number *= 1000
+        # 「1万5 / 1万5千 / 1万2000」的尾数：与预算侧同一口径（含时间
+        # 量词排除），否则同一金额在预算检查与费用复核里得到两个数
+        number += _amount_tail_value(value, match.end(), match.group(2))
     else:
         return None
     return number if math.isfinite(number) else None
@@ -1057,7 +1267,8 @@ def validate_itinerary(
                 "message": "行程结果不是对象，无法校验",
             }
         ]
-    plans = _daily_plans(itinerary)
+    entries = _daily_plan_entries(itinerary)
+    plans = [plan for _key, plan in entries]
     if not plans:
         return [
             {
@@ -1079,10 +1290,17 @@ def validate_itinerary(
         )
 
     # 2) 时间冲突 / 非法时间
-    # carry: 前一天跨午夜活动落到当天时间轴上的尾巴（绝对分钟已减 1440）。
-    # 反向区间最多 12 小时，尾巴不会越过次日全天，一步传递足够。
-    carry: list[tuple[int, str, int]] = []
-    for day_index, plan in enumerate(plans, 1):
+    # carry: 前一天跨午夜活动落到日历次日的尾巴（绝对分钟已减 1440）。
+    # 反向区间最多 12 小时，尾巴不会越过次日全天，一步传递足够。尾巴带上
+    # 当天日期 / 日号，只在可判定相邻时比较：plan 日期有缺口时把几天后的
+    # 00:30 活动当成「次日凌晨」会误报重叠并触发修复重生成。
+    carry: list[tuple[int, str, int, _date | None, int | None]] = []
+    for day_index, (source_key, plan) in enumerate(entries, 1):
+        plan_date = _iso_date(plan.get("date"))
+        if plan_date is None and source_key is not None:
+            plan_date = _iso_date(source_key)
+        plan_day = _plan_day_number(plan, source_key)
+        display_day = plan_day if plan_day is not None else day_index
         intervals: list[tuple[int, int, str]] = []
         for activity in _activities(plan):
             raw_time = activity.get("time")
@@ -1102,7 +1320,7 @@ def validate_itinerary(
                         {
                             "code": "invalid_time_range",
                             "message": (
-                                f"第 {day_index} 天「{label}」的时间"
+                                f"第 {display_day} 天「{label}」的时间"
                                 f"「{raw_time}」非法（时或分越界）"
                             ),
                         }
@@ -1119,7 +1337,7 @@ def validate_itinerary(
                             {
                                 "code": "invalid_time_range",
                                 "message": (
-                                    f"第 {day_index} 天「{label}」的结束时间不晚于开始时间"
+                                    f"第 {display_day} 天「{label}」的结束时间不晚于开始时间"
                                 ),
                             }
                         )
@@ -1150,14 +1368,21 @@ def validate_itinerary(
                     {
                         "code": "time_conflict",
                         "message": (
-                            f"第 {day_index} 天「{previous[2]}」与「{current[2]}」"
+                            f"第 {display_day} 天「{previous[2]}」与「{current[2]}」"
                             "时间重叠"
                         ),
                     }
                 )
-        # 与前一天跨午夜活动的尾巴比较：只在当天与前一天之间，日期间
-        # 不连续（plan 缺天）时同样成立——尾巴本来就是按日历次日算的
-        for carried_end, carried_label, carried_day in carry:
+        # 与前一天跨午夜活动的尾巴比较：有日期 / 日号时只与真正的次日
+        # 比较；两者都不可用时维持「假定相邻」的宽容口径（兼容没有
+        # day/date 的历史输出）
+        for carried_end, carried_label, carried_day, carried_date, carried_num in carry:
+            if carried_date is not None and plan_date is not None:
+                if (plan_date - carried_date).days != 1:
+                    continue
+            elif carried_num is not None and plan_day is not None:
+                if plan_day != carried_num + 1:
+                    continue
             for start, _end, label in intervals:
                 if start < carried_end:
                     issues.append(
@@ -1165,12 +1390,12 @@ def validate_itinerary(
                             "code": "time_conflict",
                             "message": (
                                 f"第 {carried_day} 天「{carried_label}」与"
-                                f"第 {day_index} 天「{label}」时间重叠（跨午夜）"
+                                f"第 {display_day} 天「{label}」时间重叠（跨午夜）"
                             ),
                         }
                     )
         carry = [
-            (end - 1440, label, day_index)
+            (end - 1440, label, display_day, plan_date, plan_day)
             for _start, end, label in intervals
             if end > 1440
         ]
@@ -1213,12 +1438,28 @@ def validate_itinerary(
     # 4) 预算
     budget = requirements.get("budget")
     if isinstance(budget, (int, float)) and budget > 0:
-        actual = estimated if estimated is not None else item_total
+        # 申报总额与分项合计都可能是真实支出：取较大者，避免「申报 4800、
+        # 分项 5800」在 20% 容差内既不报 cost_mismatch 也不报超预算
+        candidates = [
+            value for value in (estimated, item_total) if value is not None
+        ]
+        actual = max(candidates) if candidates else 0.0
         if actual > budget * 1.02:
+            if (
+                estimated is not None
+                and actual == item_total
+                and item_total > estimated
+            ):
+                message = (
+                    f"分项合计 {item_total:g} 元超出预算 {budget:g} 元"
+                    f"（申报 {estimated:g} 元）"
+                )
+            else:
+                message = f"预计费用 {actual:g} 元超出预算 {budget:g} 元"
             issues.append(
                 {
                     "code": "budget_exceeded",
-                    "message": f"预计费用 {actual:g} 元超出预算 {budget:g} 元",
+                    "message": message,
                 }
             )
 

@@ -282,7 +282,8 @@ def ordered_daily_plans(itinerary: Any) -> list[tuple[str, Any]]:
     """
     plans = itinerary.get("daily_plans") if isinstance(itinerary, dict) else None
     if isinstance(plans, list):
-        return [("", plan) for plan in plans]
+        # null 槽位不是一天：渲染成「### None」会与校验层天数口径打架
+        return [("", plan) for plan in plans if plan is not None]
     if not isinstance(plans, dict):
         return []
     ordered: list[tuple[str, Any]] = []

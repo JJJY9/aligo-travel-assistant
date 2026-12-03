@@ -279,7 +279,7 @@ def _trip_field(value: Any) -> str:
 
 
 def _trip_duration_days(value: Any) -> int | None:
-    """事项收集的 duration_days：正整数且不超过一年才采用。
+    """事项收集的 duration_days：正整数且不超过一年（含闰年 366 天）才采用。
 
     意图模板里的 ``duration`` 常是自然语言（``3天`` / ``三天`` / ``一周``）：
     只认纯数字会让「上一轮说过日期 / 时长、本轮只说按刚才的规划」的兜底
@@ -299,7 +299,7 @@ def _trip_duration_days(value: Any) -> int | None:
         if not text:
             return None
         # 负号不是时长；\d{1,3} 会把「3650」「2026-03-11」截成 365 / 202 天
-        # 绕过下面的 >365 守卫，与 int 分支（100000 → None）口径不一致
+        # 绕过下面的 >366 守卫，与 int 分支（100000 → None）口径不一致
         if text.startswith(("-", "－")):
             return None
         # 日期形态（「3月4日」）不是时长：之前会被读成 3 天
@@ -322,16 +322,58 @@ def _trip_duration_days(value: Any) -> int | None:
             # 解析器，避免同一输入写入层与校验层得到不同天数
             cn_match = re.match(r"[一二两三四五六七八九十百千万零]+", text)
             if cn_match is None:
+                # 句中出现的中文时长（「周末住两晚 / 玩三天」）：只接受
+                # 数字后紧邻时长单位，且前一字符不是序号 / 时间词，避免
+                # 「第一次」「最后一晚」被当成行程天数
+                cn_match = re.search(
+                    r"(?<![第今明昨当每前后傍])"
+                    r"([一二两三四五六七八九十百千万零]+)"
+                    r"\s*(?=天|日|晚|周|星期|礼拜|月|年)",
+                    text,
+                )
+            if cn_match is None:
                 return None
             number = _cn_duration_number(cn_match.group(0))
             if number is None:
                 return None
             amount_end = cn_match.end()
+        # 「一天半 / 两周半 / 一个半月 / 一年半」：半单位折进天数后再走
+        # 上限守卫；否则「一年半」会按中文数字首位落成 1 天并绕过一年上限
+        tail = text[amount_end:].lstrip() if amount_end else ""
+        unit_tail = tail[1:].lstrip() if tail.startswith("个") else tail
+        half_unit: str | None = None
+        after_half = ""
+        half_match = re.match(r"(天|日|晚|周|星期|礼拜|月|年)半", unit_tail)
+        if half_match:
+            half_unit = half_match.group(1)
+            after_half = unit_tail[half_match.end() :].lstrip()
+        elif unit_tail.startswith("半月"):
+            half_unit = "月"
+            after_half = unit_tail[2:].lstrip()
+        if half_unit:
+            if half_unit in ("天", "日", "晚"):
+                number = math.ceil(number + 0.5)
+            elif half_unit in ("周", "星期", "礼拜"):
+                number = math.ceil(number * 7 + 3.5)
+            elif half_unit == "月":
+                number = math.ceil(number * 30 + 15)
+            else:
+                if after_half[:1] in ("后", "前"):
+                    return None
+                number = math.ceil(number * 365 + 182.5)
+        elif unit_tail.startswith("晚") and not unit_tail.startswith(
+            ("晚餐", "晚宴", "晚会")
+        ):
+            # 纯「N晚」按住宿晚数：N 晚 = N+1 个日历日（4 天 3 晚口径）；
+            # 文本同时给出天 / 日时长时以天数表达为准（「3天2晚」= 3 天）
+            if "天" not in text and "日" not in text:
+                number += 1
         # 「周末 3 天」「假期 3 天」里的「周」不是周单位：文本已经给出
         # 天 / 日 / 晚时按天解释；只有纯周表达（两周、3 个星期）才 ×7，
         # 否则会把 3 天误算成 21 天并推导出离谱的返程日期
         if (
-            ("周" in text or "星期" in text or re.search(r"个?礼拜(?!天)", text))
+            half_unit is None
+            and ("周" in text or "星期" in text or re.search(r"个?礼拜(?!天)", text))
             and "周年" not in text
             and not any(unit in text for unit in ("天", "日", "晚"))
         ):
@@ -339,7 +381,7 @@ def _trip_duration_days(value: Any) -> int | None:
         # 「一个月 / 一年」：按 30 / 365 天近似（与「一周 = 7 天」同口径）。
         # 单位必须紧跟数字，且排除日期（「3月4日」）、纪念年份（「三周年」）
         # 与偏移写法（「3个月后」）
-        if amount_end:
+        if half_unit is None and amount_end:
             tail = text[amount_end:].lstrip()
             unit_tail = tail[1:] if tail.startswith("个") else tail
             if unit_tail.startswith("月"):
@@ -363,7 +405,7 @@ def _trip_duration_days(value: Any) -> int | None:
                     return None
                 if after[:1] not in ("半", "度", "级", "纪", "代"):
                     number *= 365
-    if number is None or number <= 0 or number > 365:
+    if number is None or number <= 0 or number > 366:
         return None
     return number
 
