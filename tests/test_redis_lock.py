@@ -597,6 +597,30 @@ def test_verify_owned_local_token_is_true():
     print("✓ 本地回退锁的归属复核恒为真")
 
 
+def test_stale_token_release_keeps_new_holder():
+    """迟到 / 重复释放旧 token 不能停掉新持有的心跳或放开进程内互斥。"""
+    client = _FlakyRedis()
+    lock = DistributedLock(client, "aligo:test:stale-release", ttl_sec=30)
+    token1 = lock.acquire()
+    assert token1 and token1 not in (None, "__local__")
+    lock.release(token1)
+    token2 = lock.acquire()
+    assert token2 and token2 != token1
+    try:
+        # 旧 token 的迟到释放：只应尝试清理旧键（CAS 不命中），不得拆除
+        # 新持有者的心跳续期，也不得放开新持有者的进程内互斥
+        lock.release(token1)
+        assert client.store.get("aligo:test:stale-release") == token2
+        assert lock._heartbeat_thread is not None, "新持有的心跳被停掉"
+        assert lock._heartbeat_thread.is_alive()
+        assert lock._local.locked(), "新持有的进程内互斥被放开"
+        assert lock.acquire() is None, "持有期间不应再次加锁成功"
+    finally:
+        lock.release(token2)
+    assert not lock._local.locked()
+    print("✓ 旧 token 迟到释放不影响新持有者")
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_cross_instance_lock": "需要真实 Redis（TEST_REDIS_URL）",
 }
@@ -625,6 +649,7 @@ if __name__ == "__main__":
     test_verify_owned_detects_takeover()
     test_verify_owned_unreachable_keeps_lost_state()
     test_verify_owned_local_token_is_true()
+    test_stale_token_release_keeps_new_holder()
     _mp = pytest.MonkeyPatch()
     try:
         test_heartbeat_start_failure_rolls_back(_mp)

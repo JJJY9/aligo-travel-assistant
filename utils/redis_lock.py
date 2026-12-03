@@ -177,15 +177,23 @@ class DistributedLock:
         return token
 
     def release(self, token: str | None) -> None:
-        """释放锁；token 不匹配（锁已过期并被他人获取）时不动 Redis 键。"""
+        """释放锁；token 不匹配（锁已过期并被他人获取）时不动 Redis 键。
+
+        迟到 / 重复释放旧 token 时只尽力清理旧键，不拆除当前持有的心跳
+        续期、也不放开进程内互斥：那会把重新加锁后的新持有点静默拆掉，
+        共享锁随后在 TTL 后易主而 ``lost`` 永不置位。
+        """
         if token is None:
             return
-        if self._held_token == token:
+        was_held = self._held_token == token
+        if was_held:
             self._held_token = None
         if token == _LOCAL_TOKEN:
-            self._local.release()
+            if was_held and self._local.locked():
+                self._local.release()
             return
-        self._stop_heartbeat()
+        if was_held:
+            self._stop_heartbeat()
         client = self._get_client()
         if client is not None:
             try:
@@ -199,8 +207,9 @@ class DistributedLock:
                 # 记住 token：残留键属于本实例，下次 acquire 被它挡住时
                 # 可按 token 校验删除后重试，不必等 TTL 自然过期
                 self._stale_release_token = token
-        # Redis 释放失败也要放开进程内锁，否则本进程会一直卡住
-        if self._local.locked():
+        # Redis 释放失败也要放开进程内锁，否则本进程会一直卡住；
+        # 仅限本次释放的 token 确为当前持有者，旧 token 不能放开新持有
+        if was_held and self._local.locked():
             self._local.release()
 
     def verify_owned(self, token: str | None) -> bool | None:

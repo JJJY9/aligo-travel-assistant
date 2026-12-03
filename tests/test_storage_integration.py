@@ -673,7 +673,7 @@ def test_pg_add_chat_turn_waits_for_session_meta_lock():
         def delete_with_lock():
             with memory_b._conn.transaction(), memory_b._conn.cursor() as cursor:
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,)
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,)
                 )
                 b_locked.set()
                 assert allow_delete.wait(10)
@@ -731,7 +731,7 @@ def test_pg_chat_turn_waits_out_long_import_lock():
     def hold_lock():
         with holder_memory._conn.transaction(), holder_memory._conn.cursor() as cursor:
             cursor.execute(
-                "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,)
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,)
             )
             holder_locked.set()
             assert allow_commit.wait(15)
@@ -772,7 +772,7 @@ def test_pg_chat_turn_waits_out_long_session_meta_lock():
     def hold_lock():
         with holder_memory._conn.transaction(), holder_memory._conn.cursor() as cursor:
             cursor.execute(
-                "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,)
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,)
             )
             holder_locked.set()
             assert allow_commit.wait(15)
@@ -811,7 +811,7 @@ def test_pg_add_chat_messages_waits_out_long_lock():
     def hold_lock():
         with holder_memory._conn.transaction(), holder_memory._conn.cursor() as cursor:
             cursor.execute(
-                "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,)
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,)
             )
             holder_locked.set()
             assert allow_commit.wait(15)
@@ -863,7 +863,7 @@ def test_pg_session_meta_waiters_share_wait_budget():
         def hold():
             with holder_memory._conn.transaction(), holder_memory._conn.cursor() as cursor:
                 cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,)
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,)
                 )
                 locked.set()
                 release.wait(15)

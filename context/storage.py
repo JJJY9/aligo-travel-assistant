@@ -247,6 +247,21 @@ def get_shared_redis_client(force: bool = False, wait: bool = True) -> Any | Non
     return _get_redis_client(url, force=force, wait=wait)
 
 
+def get_cached_redis_client() -> Any | None:
+    """只读返回已缓存的共享客户端；绝不创建、也不等待创建波次。
+
+    供持有存储写锁（JSON 文件锁 / PG 事务锁）的路径使用：锁内不允许
+    发起 ``from_url + ping``，也不能跟随最长 5 秒的单飞等待，否则健康
+    数据写入会在锁预算内被拖成持久化 503。缓存里没有客户端时按既有
+    「共享通道不可用 → 回退进程内墓碑」语义处理。
+    """
+    url = STORAGE_CONFIG.get("redis_url") or ""
+    if not url:
+        return None
+    with _redis_lock:
+        return _redis_clients.get(url)
+
+
 def shared_redis_configured() -> bool:
     """是否配置了共享 Redis（区分「未配置」与「配置但暂不可用」）。"""
     return bool(STORAGE_CONFIG.get("redis_url") or "")

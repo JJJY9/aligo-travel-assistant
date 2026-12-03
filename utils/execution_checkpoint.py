@@ -31,8 +31,9 @@ import tempfile
 import threading
 import time
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from utils.atomic_write import fsync_parent_dir, replace_with_retry
 from utils.file_lock import file_lock
@@ -83,6 +84,13 @@ def _checkpoint_expired(
     return (now - mtime) > ttl_sec
 DEFAULT_MAX_ENTRIES = 256
 
+# 按根目录共享的进程内锁等待上限：持锁方可能卡在 fsync / 跨进程 file_lock
+# （6 秒上限）上，而调用方的 asyncio.wait_for 超时只会放弃等待、不会中断
+# 持锁线程。无界等待会让后继检查点 I/O 各自占住共享线程池 worker 直到
+# 池耗尽。10 秒大于文件锁上限，健康争用不会误降级；真卡死时按「检查点
+# 不可用」既有语义失败，调用方均已宽泛捕获（丢一步 / 重跑 / 等 TTL）。
+LOCK_WAIT_TIMEOUT_SEC = 10.0
+
 # 检查点文件名 = SHA-256(key) 的 64 位十六进制 + .json；临时文件是同目录
 # 下 ``.<64hex>.json.<随机>.tmp``。旧目录清理只删这种形态的文件（见
 # :meth:`CheckpointStore._cleanup_legacy_roots`）。
@@ -128,7 +136,7 @@ class CheckpointStore:
         # 不记则每次重试刷屏
         self._read_fail_logged: set[str] = set()
         self.root.mkdir(parents=True, exist_ok=True)
-        with self._lock:
+        with self._locked():
             self._clean_temp_files()
             self._prune()
         if not explicit_root:
@@ -137,6 +145,16 @@ class CheckpointStore:
             self._cleanup_legacy_roots()
 
     # ---------- 内部工具 ----------
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """有界获取按根目录共享的进程内锁（见 LOCK_WAIT_TIMEOUT_SEC）。"""
+        if not self._lock.acquire(timeout=LOCK_WAIT_TIMEOUT_SEC):
+            raise TimeoutError("检查点进程内锁等待超时")
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     @staticmethod
     def _digest(key: str) -> str:
@@ -472,7 +490,7 @@ class CheckpointStore:
 
     def load(self, key: str) -> dict[str, Any] | None:
         """读取检查点；不存在 / 过期 / 损坏 / 暂时不可读均返回 None。"""
-        with self._lock:
+        with self._locked():
             state = self._load_unlocked(key)
             return None if isinstance(state, _Unreadable) else state
 
@@ -480,7 +498,7 @@ class CheckpointStore:
         self, key: str, state: dict[str, Any], *, scope: str | None = None
     ) -> None:
         """原子写入检查点（整份状态）。"""
-        with self._lock:
+        with self._locked():
             self._write_unlocked(key, state, scope)
 
     def update_step(
@@ -497,7 +515,7 @@ class CheckpointStore:
         ``task_digest`` 可选：记录该步骤对应的任务摘要（计划字段哈希），
         复用方据此确认「同键重试的计划没有变化」；不传时保持旧行为。
         """
-        with self._lock:
+        with self._locked():
             state = self._load_unlocked(key)
             if isinstance(state, _Unreadable):
                 # 状态未知时整份覆盖会清空此前已保存的步骤（随后重试把
@@ -533,7 +551,7 @@ class CheckpointStore:
         digest = self._digest(scope)
         removed = 0
         failed: list[str] = []
-        with self._lock:
+        with self._locked():
             for path in self.root.glob("*.json"):
                 data = self._read(path)
                 if not isinstance(data, dict):
@@ -571,7 +589,7 @@ class CheckpointStore:
         return removed
 
     def clear(self, key: str) -> None:
-        with self._lock:
+        with self._locked():
             path = self._path(key)
             try:
                 path.unlink()
@@ -585,7 +603,7 @@ class CheckpointStore:
             self._owner_cache.pop(path.name, None)
 
     def __len__(self) -> int:
-        with self._lock:
+        with self._locked():
             return len(list(self.root.glob("*.json")))
 
 

@@ -926,17 +926,17 @@ def test_pg_advisory_lock_replays_wait_budget_after_reconnect(monkeypatch):
     with store._advisory_lock("aligo-test-lock"):
         assert first_state["statements"] == [
             "SET lock_timeout = '30s'",
-            "SELECT pg_advisory_lock(hashtext(%s)::bigint)",
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
         ], first_state["statements"]
         # 重连重试：新连接上先 SET 30s 再阻塞加锁，获锁后恢复 3000
         assert second_state["statements"] == [
             "SET lock_timeout = '30s'",
-            "SELECT pg_advisory_lock(hashtext(%s)::bigint)",
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
             "SET lock_timeout = 3000",
         ], second_state["statements"]
     # 退出：解锁后再兜底恢复一次
     assert second_state["statements"][-2:] == [
-        "SELECT pg_advisory_unlock(hashtext(%s)::bigint)",
+        "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
         "SET lock_timeout = 3000",
     ], second_state["statements"]
     print("✓ advisory 锁重连重试重放 30s 等锁预算，获锁后恢复 3000")
@@ -7262,13 +7262,13 @@ def test_pg_add_chat_turn_locks_before_guard():
     assert events[0][0] == "execute"
     assert "SET LOCAL lock_timeout" in events[0][1]
     assert events[1][0] == "execute"
-    assert "pg_advisory_xact_lock(hashtext(%s))" in events[1][1]
+    assert "pg_advisory_xact_lock(hashtextextended(%s, 0))" in events[1][1]
     assert events[1][2] == ("aligo:session_meta:u-order",)
     assert events[2] == ("guard",), "守卫必须在拿到会话锁之后调用"
     # 守卫通过后取与批量导入共用的消息上限锁（两把锁固定顺序
     # session_meta → chat_messages），最后锁内计数
     assert events[3][0] == "execute"
-    assert "pg_advisory_xact_lock(hashtext(%s))" in events[3][1]
+    assert "pg_advisory_xact_lock(hashtextextended(%s, 0))" in events[3][1]
     assert events[3][2] == ("aligo:chat_messages:u-order",)
     assert events[4][0] == "execute"
     assert "COUNT(*)" in events[4][1]
@@ -10478,6 +10478,209 @@ def test_redis_import_error_enters_failure_cooldown(monkeypatch):
     finally:
         storage.reset_failure_cache()
     print("✓ 缺 redis 包进入失败冷却")
+
+
+def test_trip_uid_migration_lock_order_no_abba(monkeypatch):
+    """行程列懒迁移固定「实例 _conn_lock → 模块列锁」顺序。
+
+    旧顺序（先模块锁、再经 _fetchall 取实例锁）与 export_snapshot 的
+    「持实例锁 → 调 get_trip_history → 取模块锁」构成无超时 ABBA：两线程
+    在到达任何 SQL 前永久互等。修复后两线程都应在有界时间内完成。
+    """
+    from context import postgres_long_term_memory as pg
+
+    store = object.__new__(pg.PostgresLongTermMemory)
+    store.dsn = f"abba-{tempfile.mkdtemp()}"
+    store._conn_lock = threading.RLock()
+    store._closed = False
+    store._held_locks = {}
+    pg._SCHEMA_READY.discard(store.dsn)
+    pg._TRIP_UID_COLUMN_READY.discard(store.dsn)
+
+    def fake_fetchall(*args, **kwargs):
+        # 真实 _fetchall 经 _run_with_retry 取实例锁
+        with store._conn_lock:
+            return [("session_id",), ("uid_token",)]
+
+    monkeypatch.setattr(store, "_fetchall", fake_fetchall)
+    holder_locked = threading.Event()
+    allow_holder = threading.Event()
+    done = {"holder": False, "waiter": False}
+    errors: list[BaseException] = []
+
+    def holder():
+        try:
+            with store._conn_lock:
+                holder_locked.set()
+                assert allow_holder.wait(5)
+                store._ensure_trip_uid_column()  # RLock 重入
+            done["holder"] = True
+        except BaseException as exc:  # noqa: BLE001 - 失败在断言里报告
+            errors.append(exc)
+
+    def waiter():
+        try:
+            assert holder_locked.wait(5)
+            store._ensure_trip_uid_column()
+            done["waiter"] = True
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_holder = threading.Thread(target=holder, daemon=True)
+    t_waiter = threading.Thread(target=waiter, daemon=True)
+    t_holder.start()
+    t_waiter.start()
+    try:
+        assert holder_locked.wait(2)
+        time.sleep(0.2)  # 给等待方一个机会去拿模块锁（旧顺序会在此卡住）
+        allow_holder.set()
+        t_holder.join(3)
+        t_waiter.join(3)
+        assert not t_holder.is_alive() and not t_waiter.is_alive(), (
+            "行程列迁移与实例锁之间存在 ABBA 死锁"
+        )
+        assert not errors, errors
+        assert done == {"holder": True, "waiter": True}
+    finally:
+        allow_holder.set()
+    assert store.dsn in pg._TRIP_UID_COLUMN_READY
+    print("✓ 行程列迁移锁序与实例锁一致（无 ABBA）")
+
+
+def test_reconnect_aborts_when_import_lock_held(monkeypatch):
+    """导入互斥锁绑定在连接上：连接重建期间的锁空档可能让另一个导入
+    完成，旧体积基线已过期，必须 fail-closed 中止本次导入。"""
+    from context import postgres_long_term_memory as pg
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            return None
+
+    class _FakeConn:
+        def close(self):
+            return None
+
+        def cursor(self):
+            return _FakeCursor()
+
+    store = object.__new__(pg.PostgresLongTermMemory)
+    store.user_id = "u-import-reconnect"
+    store.dsn = "dsn-import-reconnect"
+    store._closed = False
+    store._conn = _FakeConn()
+    store._conn_generation = 0
+    store._held_locks = {"aligo-import!u-import-reconnect": 1}
+    monkeypatch.setattr(store, "_connect", _FakeConn)
+    monkeypatch.setattr(store, "_ensure_schema", lambda: True)
+    monkeypatch.setattr(pg, "_forget_legacy_pref_marks", lambda dsn: None)
+
+    with pytest.raises(MemoryPersistenceError) as excinfo:
+        store._reconnect()
+    assert "导入" in str(excinfo.value)
+    assert store._conn_generation == 1, "先重取锁再按失败中止"
+
+    # 普通会话级锁（非导入互斥）重连语义不变
+    store._held_locks = {"aligo-trip-u-import-reconnect": 1}
+    store._reconnect()
+    assert store._conn_generation == 2
+    print("✓ 导入持锁期间重连 fail-closed")
+
+
+def test_add_chat_turn_retries_lock_timeout(monkeypatch):
+    """整轮落库遇到导入长事务的 55P03 时按总预算重试，而不是丢弃回答。"""
+    from context import postgres_long_term_memory as pg
+
+    store = object.__new__(pg.PostgresLongTermMemory)
+    calls = {"n": 0}
+
+    def fake_run(operation, replay_safe=True):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            cause = RuntimeError("lock timeout")
+            cause.sqlstate = "55P03"  # type: ignore[attr-defined]
+            raise MemoryPersistenceError("PostgreSQL 操作失败") from cause
+        return True
+
+    monkeypatch.setattr(store, "_run_with_retry", fake_run)
+    monkeypatch.setattr(pg.time, "sleep", lambda _sec: None)
+    assert store._run_with_import_wait_retry(lambda: None) is True
+    assert calls["n"] == 3
+
+    def always_other(operation, replay_safe=True):
+        raise MemoryPersistenceError("确定性错误")
+
+    monkeypatch.setattr(store, "_run_with_retry", always_other)
+    with pytest.raises(MemoryPersistenceError):
+        store._run_with_import_wait_retry(lambda: None)
+    print("✓ 整轮落库在等锁超时后有界重试")
+
+
+def test_advisory_lock_keys_use_64bit_hash():
+    """PG advisory 锁键必须用 64 位哈希：hashtext 返回 int4，符号扩展后
+    锁空间只有 2^32，不同用户 / 锁名的键碰撞会把无关写入串行到 55P03。"""
+    source = Path(
+        project_root, "context/postgres_long_term_memory.py"
+    ).read_text(encoding="utf-8")
+    assert "hashtextextended(%s, 0)" in source
+    assert "pg_advisory_lock(hashtext(" not in source
+    assert "pg_advisory_xact_lock(hashtext(" not in source
+    print("✓ advisory 锁键使用 64 位哈希")
+
+
+def test_cached_redis_client_never_creates(monkeypatch):
+    """锁内路径只读缓存客户端：不得 from_url+ping，也不得等创建波次。"""
+    url = "redis://127.0.0.1:6398/0"
+    monkeypatch.setitem(storage.STORAGE_CONFIG, "redis_url", url)
+    storage._redis_clients.pop(url, None)
+    calls = {"n": 0}
+
+    def forbidden(*args, **kwargs):
+        calls["n"] += 1
+        raise AssertionError("锁内路径不允许创建 Redis 客户端")
+
+    monkeypatch.setattr(storage, "_get_redis_client", forbidden)
+    assert storage.get_cached_redis_client() is None
+    assert calls["n"] == 0
+    sentinel = object()
+    storage._redis_clients[url] = sentinel
+    try:
+        assert storage.get_cached_redis_client() is sentinel
+        assert calls["n"] == 0
+    finally:
+        storage._redis_clients.pop(url, None)
+    print("✓ 锁内客户端读取只查缓存、不建连")
+
+
+def test_pg_add_chat_turn_prewarms_redis_client_outside_transaction(monkeypatch):
+    """守卫（墓碑 / 纪元）在事务与 advisory 锁内执行：共享客户端必须在
+    锁外预解析，from_url+ping / 5 秒单飞等待不能计入用户级锁持有时间。"""
+    from context import postgres_long_term_memory as pg
+
+    store = object.__new__(pg.PostgresLongTermMemory)
+    store.user_id = "u-prewarm"
+    store._closed = False
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        "context.storage.get_shared_redis_client",
+        lambda *args, **kwargs: calls.append(kwargs) or None,
+    )
+    monkeypatch.setattr(
+        store, "_run_with_import_wait_retry", lambda run: True
+    )
+    assert (
+        store.add_chat_turn("问", "答", "s", should_commit=lambda: True) is True
+    )
+    assert calls, "带守卫的落库必须在事务外预解析共享客户端"
+    calls.clear()
+    assert store.add_chat_turn("问", "答", "s") is True
+    assert calls == [], "无守卫路径不应额外触碰 Redis"
+    print("✓ 带守卫落库在锁外预解析共享客户端")
 
 
 if __name__ == "__main__":

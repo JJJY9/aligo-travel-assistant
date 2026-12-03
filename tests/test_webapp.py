@@ -2217,6 +2217,89 @@ def test_leased_streaming_response_settles_after_drain():
     print("✓ 流式响应在 drain 之后执行收尾回调")
 
 
+def test_leased_streaming_response_releases_after_second_cancel():
+    """二次取消（停机超时对在途任务再 cancel）命中收尾处的裸 sleep(0) 时，
+    租约释放仍必须执行：否则用户锁与会话 _active_turns 一直泄漏。"""
+    import contextlib
+
+    from webapp.server import _LeasedStreamingResponse
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        holder: dict = {}
+        released = {"value": False}
+
+        class _Lease:
+            async def stop_turn(self):
+                # 安排第二次取消：任务仍可能在 server_state.tasks 里，
+                # uvicorn 优雅停机超时会再调一次 t.cancel()
+                loop.call_soon(holder["task"].cancel)
+
+            def after_stop(self):
+                return None
+
+            def release(self):
+                released["value"] = True
+
+        async def _content():
+            await asyncio.sleep(10)
+            yield b"data: {}\n\n"
+
+        async def send(message):
+            return None
+
+        async def receive():
+            await asyncio.sleep(0)
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        response = _LeasedStreamingResponse(_content(), _Lease())
+        task = asyncio.create_task(
+            response({"type": "http", "method": "GET"}, receive, send)
+        )
+        holder["task"] = task
+        await asyncio.sleep(0.05)
+        task.cancel()  # 第一次取消：客户端断连
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert released["value"] is True, "二次取消跳过了租约释放"
+
+    asyncio.run(scenario())
+    print("✓ 二次取消时流式租约仍释放")
+
+
+def test_delete_preference_rejects_while_import_pending():
+    """已准入、仍在导入执行器排队的恢复也要按「正在恢复备份」拒绝删除。"""
+    client = _client()
+    state = client.app.state.aligo
+    user_id = _unique_user("pending_import_pref")
+    state.begin_pending_import(user_id)
+    try:
+        response = client.delete(
+            "/api/preferences/seat", params={"user_id": user_id}
+        )
+        assert response.status_code == 409, response.text
+        assert "正在恢复备份" in response.json()["detail"], response.text
+    finally:
+        state.end_pending_import(user_id)
+        _cleanup(user_id)
+    print("✓ 导入排队期删除偏好按恢复中归因")
+
+
+def test_pending_import_marker_lifecycle():
+    """排队登记纯信息性：begin / query / end 生命周期与异常清理。"""
+    from webapp.server import create_app
+
+    state = create_app(model=UsageTrackingModel(_FakeModel())).state.aligo
+    user_id = _unique_user("pending_import_marker")
+    assert state.is_import_pending(user_id) is False
+    state.begin_pending_import(user_id)
+    assert state.is_import_pending(user_id) is True
+    state.end_pending_import(user_id)
+    assert state.is_import_pending(user_id) is False
+    print("✓ 导入排队登记生命周期正确")
+
+
 def test_stream_abort_flag_recorded_as_499():
     """流式断连（终态未送达）由响应包装器打标：日志 / 指标记 499、不计耗时。"""
     from utils.metrics import REQUEST_METRICS
@@ -15383,6 +15466,9 @@ def test_lock_table_overflow_uses_shared_lock():
         assert state.lock_for("brand-new-user") is state.overflow_lock
         assert len(state.locks) == 2, "锁表占满时不能再为每个新用户建锁"
         assert state.lock_for("yet-another-user") is state.overflow_lock
+        # 借出方真正 acquire 后预约即结束（同步测试无法 await，直接清除
+        # 预约等价于 release 时「无等待者」分支的行为）
+        state.overflow_lock.mark_borrowed(0.0)
         # 有锁释放（且不再被任何请求引用）后可以重新入表
         setattr(held[0], "_locked", False)
         held.pop(0)

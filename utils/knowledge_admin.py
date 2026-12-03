@@ -276,9 +276,14 @@ def _acquire_agent_lock() -> None:
 def reset_knowledge_agent() -> None:
     """丢弃缓存的 RAG Agent（测试或知识库重建后使用）。"""
     global _agent, _read_agent
-    with _agent_lock:
+    # 与检索 / 写入路径同一有界等待：首载可在锁内停留分钟级，无界
+    # 等待会把调用方（及其共享线程池 worker）一直钉在这把锁上
+    _acquire_agent_lock()
+    try:
         _agent = None
         _read_agent = None
+    finally:
+        _agent_lock.release()
 
 
 def _get_agent() -> Any:

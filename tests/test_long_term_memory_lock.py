@@ -137,6 +137,9 @@ def test_permanent_disk_io_failure_maps_to_data_dir_error(monkeypatch, tmp_path)
     def boom(src, dst):
         raise OSError(errno.ENOSPC, "No space left on device")
 
+    monkeypatch.setattr(
+        "context.long_term_memory._FILE_LOCK_TIMEOUT_SEC", 0.05
+    )
     monkeypatch.setattr("context.long_term_memory.os.replace", boom)
     with pytest.raises(MemoryPersistenceError) as excinfo:
         memory.save_preference("home_location", "上海")
@@ -159,6 +162,9 @@ def test_shared_access_violation_stays_transient(monkeypatch, tmp_path):
     def boom(src, dst):
         raise PermissionError(errno.EACCES, "Access is denied")
 
+    monkeypatch.setattr(
+        "context.long_term_memory._FILE_LOCK_TIMEOUT_SEC", 0.05
+    )
     monkeypatch.setattr("context.long_term_memory.os.replace", boom)
     with pytest.raises(MemoryPersistenceError) as excinfo:
         memory.save_preference("home_location", "北京")
@@ -965,6 +971,18 @@ def test_migration_backup_lock_is_reentrant_in_write_path(tmp_path):
     assert backup.exists(), "写路径内嵌套备份锁必须可重入"
     assert json.loads(backup.read_text(encoding="utf-8")) == original
     print("✓ 写路径内迁移备份锁可重入")
+
+
+def test_replace_retry_budget_matches_file_lock_timeout():
+    """replace 重试预算与跨进程文件锁等待上限同口径：读者不持锁，读取
+    大文件可能超过旧的 1.5 秒预算，写侧不能提前放弃并误报 503。"""
+    from context.long_term_memory import _FILE_LOCK_TIMEOUT_SEC
+    from utils.file_lock import DEFAULT_TIMEOUT_SEC
+
+    assert _FILE_LOCK_TIMEOUT_SEC == DEFAULT_TIMEOUT_SEC
+    assert _FILE_LOCK_TIMEOUT_SEC >= 6.0
+    print("✓ replace 重试预算与文件锁等待上限对齐")
+
 
 if __name__ == "__main__":
     import inspect

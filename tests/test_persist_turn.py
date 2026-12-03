@@ -378,7 +378,7 @@ def test_persist_turn_defaults_to_shared_tombstone_guard(monkeypatch):
 
     calls = []
 
-    def deleted(user_id, session_id, force=False):
+    def deleted(user_id, session_id, force=False, create=True):
         calls.append((user_id, session_id))
         return True
 
@@ -397,7 +397,7 @@ def test_persist_turn_default_guard_commits_when_not_deleted(monkeypatch):
     """墓碑不存在时默认守卫放行，正常一次写入整轮。"""
     from utils import tombstones
 
-    monkeypatch.setattr(tombstones, "is_session_deleted", lambda u, s, force=False: False)
+    monkeypatch.setattr(tombstones, "is_session_deleted", lambda u, s, force=False, create=True: False)
     manager = MemoryManager("u-ok", "s-ok", storage_path=tempfile.mkdtemp())
     assert manager.persist_turn("问题", "回答") is True
     assert [item["role"] for item in manager.long_term.get_chat_history()] == [
@@ -415,7 +415,7 @@ def test_memory_manager_deleted_guard_runs_before_shared_tombstone(monkeypatch):
     from utils import tombstones
 
     monkeypatch.setattr(
-        tombstones, "is_session_deleted", lambda u, s, force=False: False
+        tombstones, "is_session_deleted", lambda u, s, force=False, create=True: False
     )
     tmp = tempfile.mkdtemp(prefix="chailv_guard_")
     manager = MemoryManager(
@@ -585,11 +585,11 @@ def test_memory_manager_persist_guard_vetoes_on_epoch_change(monkeypatch):
     manager.session_id = "s1"
 
     epochs = {"state": (True, "2")}
-    monkeypatch.setattr(tombstones, "is_session_deleted", lambda u, s, force=False: False)
+    monkeypatch.setattr(tombstones, "is_session_deleted", lambda u, s, force=False, create=True: False)
     monkeypatch.setattr(
         tombstones,
         "get_session_epoch_state",
-        lambda u, s, force=False: epochs["state"],
+        lambda u, s, force=False, create=True: epochs["state"],
     )
     assert manager.persist_guard((True, "1"), None)() is False, (
         "回合开始后会话被删除（纪元变化）必须否决"
@@ -611,7 +611,7 @@ def test_memory_manager_persist_guard_vetoes_on_epoch_change(monkeypatch):
     # 甚至现场建连 / 跟随创建波次数秒，吃掉 6 秒写锁预算）
     calls: list[bool] = []
 
-    def _record(u, s, force=False):
+    def _record(u, s, force=False, create=True):
         calls.append(force)
         return (False, None)
 
