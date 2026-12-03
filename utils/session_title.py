@@ -76,9 +76,11 @@ def session_title_from_content(content: object) -> str:
         return cleaned
     bounded = source[:_INVISIBLE_RESCAN_CHARS]
     stripped = strip_invisible_format(bounded)
-    if stripped == bounded:
-        return cleaned
-    return strip_invisible_format(_lazy_title(stripped, _TITLE_MAX_CHARS))
+    if stripped != bounded:
+        cleaned = strip_invisible_format(_lazy_title(stripped, _TITLE_MAX_CHARS))
+    # 仅 ZWJ / ZWNJ 等（strip_invisible_format 故意保留、但本身不可见）
+    # 也不能占用标题：返回空串让调用方继续回退后续真实提问
+    return cleaned if has_visible_content(cleaned) else ""
 
 
 def normalized_preview_from_content(content: object, limit: int) -> str:

@@ -1172,6 +1172,11 @@ def test_csv_preserves_text_whitespace_and_trims_dates():
         "出发地,目的地,出发日期,目的\n北京,   ,2026-12-01,   \n"
     )
     assert rows == [] and errors[0][1] == "目的地为空", errors
+    # 仅不可见字符的目的地与空白同口径
+    rows, errors = parse_trips_csv(
+        "出发地,目的地,出发日期\n北京,​,2026-12-01\n"
+    )
+    assert rows == [] and errors[0][1] == "目的地为空", errors
     rows, errors = parse_trips_csv(
         "目的地,出发日期,目的\n上海,2026-12-01,   \n"
     )

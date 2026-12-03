@@ -307,6 +307,11 @@ def test_add_document_maps_result(monkeypatch):
 
     with pytest.raises(ValueError):
         knowledge_admin.add_document("   ")
+    calls_before = list(agent.calls)
+    for invisible in ("​", "⁠", "﻿", "\x01"):
+        with pytest.raises(ValueError, match="不能为空"):
+            knowledge_admin.add_document(invisible)
+    assert agent.calls == calls_before, "不可见内容不得到达写入层"
     print("✓ 新增知识片段（参数校验 / 返回值映射）")
 
 
@@ -348,6 +353,11 @@ def test_update_document_rewrites_content(monkeypatch):
         knowledge_admin.update_document(99, "不存在")
     with pytest.raises(ValueError):
         knowledge_admin.update_document(7, "   ")
+    calls_before = list(agent.calls)
+    for invisible in ("​", "﻿", "\x01"):
+        with pytest.raises(ValueError, match="不能为空"):
+            knowledge_admin.update_document(7, invisible)
+    assert agent.calls == calls_before, "不可见内容不得触发更新"
     print("✓ 知识片段更新（存在性 / 内容清洗 / 缺省 id）")
 
 
@@ -950,16 +960,18 @@ def test_import_documents_sanitizes(monkeypatch):
             {"content": None},
             {"content": False},
             {"content": 0},
+            {"content": "​"},
+            {"content": "\x01"},
             {"content": long_content, "metadata": {}},
         ]
     )
     assert result == {
         "imported": 1,
-        "skipped": 6,
-        "skipped_invalid": 6,
+        "skipped": 8,
+        "skipped_invalid": 8,
         "skipped_duplicate": 0,
         "skipped_conflict": 0,
-    }, "超长单条内容按无效项跳过（不再静默截断）"
+    }, "超长 / 空 / 不可见单条内容按无效项跳过（不再静默截断）"
     sent = agent.calls[0]
     assert sent[0]["content"] == "a"
 

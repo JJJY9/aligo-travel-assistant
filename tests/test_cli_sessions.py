@@ -173,6 +173,24 @@ def test_list_query_uses_casefold_safe_ci_find(monkeypatch):
     print("✓ sessions --query 与 Web 同口径（大小写长度变化的 İ 等字符）")
 
 
+def test_list_query_does_not_match_synthetic_default_title(monkeypatch):
+    """合成的「新对话」只用于展示，不能成为 --query 的命中文本。"""
+    fake = _FakeStore(
+        [
+            _message("assistant", "好的", "s-asst"),
+            _message("user", "​", "s-zw"),
+            _message("user", "对话记录", "s-derived"),
+        ]
+    )
+    monkeypatch.setattr(storage, "create_long_term_memory", lambda *args, **kwargs: fake)
+    code, out = _run_list("u1", query="对话", as_json=True)
+    assert code == 0, out
+    data = json.loads(out)
+    ids = [item["session_id"] for item in data["sessions"]]
+    assert ids == ["s-derived"], data
+    print("✓ sessions --query 不命中合成默认标题")
+
+
 def test_list_json_output(monkeypatch):
     """--json 输出会话摘要（含命中片段），空结果也是合法 JSON。"""
     fake = _sessions_store()
@@ -791,6 +809,13 @@ def test_session_title_validation_and_failures(monkeypatch):
         code = cli.run_session_title_standalone("u1", "s-active", "长" * 61)
     assert code == 1 and "最多 60" in out.getvalue()
 
+    calls_before = list(store.title_calls)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_session_title_standalone("u1", "s-active", "​")
+    assert code == 1 and "可见字符" in out.getvalue()
+    assert store.title_calls == calls_before, "不可见标题不应写入存储"
+
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         code = cli.run_session_title_standalone("u1", "s-missing", "x")
@@ -1401,6 +1426,10 @@ def test_session_export_flag_parsing():
     assert cli._parse_session_export_args(["\t"]) is None
     assert cli._parse_kb_export_args([" "]) is None
     assert cli._parse_kb_export_args(["　"]) is None
+    # 仅不可见字符的路径（脚本变量被零宽字符污染）同样不是有效目标
+    assert cli._parse_export_args(["​"]) is None
+    assert cli._parse_session_export_args(["​"]) is None
+    assert cli._parse_kb_export_args(["﻿"]) is None
     print("✓ session-export 参数解析（--stdout / --ics / --query 与路径冲突被拒绝）")
 
 

@@ -1540,7 +1540,17 @@ def test_plan_trip_skips_failed_previous_results():
 def test_query_info_empty_list_input_is_handled():
     """reply([]) / 空提问不能抛 IndexError 或触发空搜索：返回可解释的失败。"""
     agent = _load_skill("query-info", "InformationQueryAgent")(model=None)
-    for _arg in ([], Msg(name="x", content="   ", role="user")):
+    for _arg in (
+        [],
+        Msg(name="x", content="   ", role="user"),
+        Msg(name="x", content="​", role="user"),
+        Msg(name="x", content="﻿", role="user"),
+        Msg(
+            name="x",
+            content=json.dumps({"context": {"rewritten_query": "​"}}),
+            role="user",
+        ),
+    ):
         data = json.loads(asyncio.run(agent.reply(_arg)).content)
         assert data.get("query_success") is False, data
         assert data.get("results", {}).get("message"), data
@@ -2868,6 +2878,14 @@ def test_rag_reply_filters_low_score_documents():
             self.model = None
 
     agent = _Agent()
+    calls = []
+    agent.search_knowledge = lambda *args, **kwargs: calls.append(args) or []
+    out = asyncio.run(
+        agent.reply(Msg(name="x", content="​", role="user"))
+    )
+    payload = json.loads(out.content)
+    assert payload["status"] == "no_knowledge", payload
+    assert calls == [], "仅不可见字符的问题不应进入嵌入检索"
     docs = [{"id": "1", "content": "无关片段", "metadata": {}, "distance": 0.3}]
     agent.search_knowledge = lambda q, k=None, s=False, hybrid=False, min_distance=None: list(docs)
     out = asyncio.run(

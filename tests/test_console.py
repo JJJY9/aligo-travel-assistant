@@ -87,6 +87,37 @@ def test_auto_decode_nul_and_bomless_utf16le():
     print("✓ NUL 剔除与 BOM-less UTF-16LE 解码")
 
 
+def test_auto_decode_utf16_strips_nul():
+    """UTF-16（BOM / BOM-less）路径同样剔除 NUL，命令匹配口径一致。"""
+    import codecs
+
+    assert (
+        _decode_all(codecs.BOM_UTF16_LE + "exit\x00\n".encode("utf-16-le"))
+        == "exit\n"
+    )
+    assert _decode_all("exit\x00\n".encode("utf-16-le")) == "exit\n"
+    print("✓ UTF-16 输入剔除 NUL")
+
+
+def test_auto_decode_universal_newlines():
+    """CRLF / 孤立 CR 与 TextIOWrapper 同口径断行，不合并成一行。"""
+    from utils.console import _AutoDecodeInput
+
+    shim = _AutoDecodeInput(_PipeBuffer(b"alice\rhello\r"), "utf-8")
+    assert shim.readline() == "alice\n"
+    assert shim.readline() == "hello\n"
+    assert shim.readline() == ""
+    crlf = _AutoDecodeInput(_PipeBuffer(b"a\r\nb\r\n"), "utf-8")
+    assert crlf.readline() == "a\n"
+    assert crlf.readline() == "b\n"
+    assert crlf.readline() == ""
+    u16 = _AutoDecodeInput(_PipeBuffer(("甲\r乙\r").encode("utf-16")), "utf-8")
+    assert u16.readline() == "甲\n"
+    assert u16.readline() == "乙\n"
+    assert u16.readline() == ""
+    print("✓ 通用换行：CRLF / 孤立 CR（含 UTF-16）")
+
+
 def test_stdin_fallback_prefers_locale_under_pythonutf8(monkeypatch):
     """PYTHONUTF8=1 时 stream.encoding 已是 utf-8，回退必须改用系统编码。
 
@@ -749,6 +780,8 @@ if __name__ == "__main__":
     finally:
         mp.undo()
     test_auto_decode_nul_and_bomless_utf16le()
+    test_auto_decode_utf16_strips_nul()
+    test_auto_decode_universal_newlines()
     test_auto_decode_peek_failure_uses_auto_mode()
     _mp = pytest.MonkeyPatch()
     try:

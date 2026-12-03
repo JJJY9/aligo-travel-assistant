@@ -53,6 +53,7 @@ from utils.atomic_write import (
 )
 from utils.errors import MemoryPersistenceError
 from utils.identifiers import is_valid_web_id, is_valid_web_session_id
+from utils.invisible_text import has_visible_content
 from utils.paths import default_data_root
 from utils.llm_resilience import RetryBudgetExhausted, retry_with_backoff
 from utils.llm_resilience import run_health_check as check_llm_health
@@ -153,6 +154,17 @@ def _plain_safe(value: object) -> str:
 def _table_cell(value: object) -> str:
     """Rich Table 单元格：单行化 + rich 标记转义（数据不是 markup）。"""
     return _field_safe(value)
+
+
+def _visible_command_key(text: str) -> str:
+    """交互命令匹配键：剥除不可见格式符与控制字符后去首尾空白再小写。
+
+    网页 / 输入法粘贴带入的零宽字符不应让 ``exit`` / ``help`` 等命令
+    变成一次 LLM 回合；普通查询仍把原文交给 process_query。
+    """
+    return "".join(
+        char for char in text if unicodedata.category(char) not in ("Cf", "Cc")
+    ).strip().lower()
 
 
 def _single_line_safe(value: object) -> str:
@@ -2448,12 +2460,12 @@ class AligoCLI:
                         )
                         break
 
-                    if not user_input.strip():
+                    if not has_visible_content(user_input):
                         continue
                     self._processed_any_command = True
 
                     # 处理命令
-                    command = user_input.strip().lower()
+                    command = _visible_command_key(user_input)
 
                     if command == "exit":
                         self.memory_manager.end_session()
@@ -3535,7 +3547,7 @@ def _parse_eval_cases_args(
                 value = args[index]
             else:
                 value = item[len("--out="):]
-            if not value.strip() or value.startswith("-"):
+            if not has_visible_content(value) or value.startswith("-"):
                 return None
             out_path = value
         else:
@@ -6201,20 +6213,21 @@ def _session_summaries(store, *, needle: str = "") -> list[dict]:
                     entry["_query_hit"] = True
     for entry in grouped.values():
         entry.pop("_query_hit", None)
-        entry["title"] = str(
-            titles.get(entry["session_id"])
-            or entry["title"]
-            or DEFAULT_SESSION_TITLE
+        # 真实标题（自定义 / 首条用户消息派生）与展示回退标题分开：
+        # 合成的「新对话」只用于展示，不能成为 --query 的可搜索文本
+        real_title = str(
+            titles.get(entry["session_id"]) or entry["title"] or ""
         )
+        entry["title"] = real_title or DEFAULT_SESSION_TITLE
         entry["pinned"] = entry["session_id"] in pinned
         entry["archived"] = entry["session_id"] in archived
         if needle:
             # 标题 + 消息内容（已归一空白）供 --query 关键词过滤与命中片段；
             # 标题同样折叠内部空白后再匹配，双空格不应让标题命中失效
-            entry["_parts"] = [
-                " ".join(entry["title"].split()),
-                *entry.pop("_parts", []),
-            ]
+            parts = [*entry.pop("_parts", [])]
+            if real_title:
+                parts.insert(0, " ".join(real_title.split()))
+            entry["_parts"] = parts
     return sorted(
         grouped.values(),
         key=lambda item: chronological_key(item["updated_at"]),
@@ -6688,6 +6701,10 @@ def run_session_title_standalone(
     cleaned = title.strip()
     if len(cleaned) > 60:
         return _fail("标题最多 60 个字符")
+    if cleaned and not has_visible_content(cleaned):
+        # 空标题是「清除自定义标题」的合法语义；仅不可见字符的标题会渲染
+        # 成空白并永久压掉自动标题回退
+        return _fail("标题需要包含可见字符")
 
     try:
         store = _open_cli_store(user_id)
@@ -6887,7 +6904,10 @@ def run_session_show_standalone(
     title = stored_title
     title_source = "custom" if stored_title else "auto"
     if not title:
-        title = " ".join(auto_title_from_messages(messages).split())
+        title = (
+            " ".join(auto_title_from_messages(messages).split())
+            or DEFAULT_SESSION_TITLE
+        )
 
     if as_json:
         from utils.json_safe import sanitize_json
@@ -8118,7 +8138,9 @@ def run_trip_update_standalone(
         mapped["end_date"] = None
     if not mapped:
         return _fail("没有需要更新的字段")
-    if "destination" in mapped and not str(mapped.get("destination") or "").strip():
+    if "destination" in mapped and not has_visible_content(
+        str(mapped.get("destination") or "")
+    ):
         return _fail("目的地不能为空")
     for label, key in (("出发地", "origin"), ("目的地", "destination"), ("目的", "purpose")):
         value = mapped.get(key)
@@ -9109,9 +9131,10 @@ def _parse_kb_export_args(args: list[str]) -> tuple[str | None, bool, bool] | No
             to_stdout = True
         elif item.startswith("-"):
             return None
-        elif not item.strip():
-            # 显式空路径 / 纯空白（如脚本里 `$OUT` 未设置）不是「未提供」：
-            # 静默写默认 exports/ 会让脚本以为写到了指定目录
+        elif not has_visible_content(item):
+            # 显式空路径 / 纯空白 / 仅不可见字符（如脚本里 `$OUT` 未设置
+            # 或被零宽字符污染）不是「未提供」：静默写默认 exports/ 会让
+            # 脚本以为写到了指定目录
             return None
         elif target is None:
             target = item
@@ -9140,8 +9163,8 @@ def _parse_session_export_args(
             html = True
         elif item.startswith("-"):
             return None
-        elif not item.strip():
-            # 显式空路径 / 纯空白按用法错误拒绝（同 _parse_kb_export_args）
+        elif not has_visible_content(item):
+            # 显式空路径 / 纯空白 / 仅不可见字符按用法错误拒绝（同 _parse_kb_export_args）
             return None
         else:
             paths.append(item)
@@ -9218,8 +9241,8 @@ def _parse_export_args(
             status = value.strip()
         elif item.startswith("-"):
             return None
-        elif not item.strip():
-            # 显式空路径 / 纯空白按用法错误拒绝（同 _parse_kb_export_args）
+        elif not has_visible_content(item):
+            # 显式空路径 / 纯空白 / 仅不可见字符按用法错误拒绝（同 _parse_kb_export_args）
             return None
         else:
             paths.append(item)
@@ -10357,7 +10380,7 @@ def _main_impl():
                 not 1 <= len(export_args) <= 2
                 or not _valid_user_id(export_args[0])
                 or (len(export_args) == 2 and export_args[1].startswith("-"))
-                or (len(export_args) == 2 and not export_args[1].strip())
+                or (len(export_args) == 2 and not has_visible_content(export_args[1]))
                 or any(item.startswith("-") for item in export_args)
             ):
                 print(

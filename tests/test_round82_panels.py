@@ -131,6 +131,38 @@ def test_cli_session_show_derives_auto_title(monkeypatch):
     assert data["title"] == "自定义标题"
     assert data["title_source"] == "custom"
 
+    # 空白 / 仅助手消息的会话：派生标题为空时回退「新对话」，与
+    # sessions 列表 / session-export / Web 详情同一口径
+    blank_store = _CliStore(
+        messages=[
+            {
+                "role": "user",
+                "content": "   ",
+                "timestamp": "2026-11-01T09:00:00",
+                "session_id": "s1",
+            },
+            {
+                "role": "assistant",
+                "content": "好的",
+                "timestamp": "2026-11-01T09:00:10",
+                "session_id": "s1",
+            },
+        ]
+    )
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: blank_store
+    )
+    code, text = _run_stdout(
+        cli.run_session_show_standalone, "u1", "s1", as_json=True
+    )
+    data = json.loads(text)
+    assert code == 0
+    assert data["title"] == "新对话", data
+    assert data["title_source"] == "auto", data
+    code, text = _run_stdout(cli.run_session_show_standalone, "u1", "s1")
+    assert code == 0
+    assert "（自动标题）" not in text, text
+
 
 def test_cli_preferences_text_order_matches_json(monkeypatch):
     """文本模式与 --json / Web 面板同按类型键排序。"""

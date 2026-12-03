@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any
 
-from utils.invisible_text import strip_invisible_format
+from utils.invisible_text import has_visible_content, strip_invisible_format
 
 # 单个偏好值序列化后的字符上限：与 Web PUT /api/preferences 的
 # _PREFERENCE_VALUE_MAX_JSON、CLI 偏好编辑、备份恢复同一口径。超过后
@@ -50,7 +50,7 @@ def _is_blank_item(value: Any) -> bool:
     if value is None:
         return True
     if isinstance(value, str):
-        return not value.strip()
+        return not has_visible_content(value)
     if isinstance(value, (list, tuple, dict, set)):
         return not value
     return False
@@ -109,7 +109,7 @@ def has_preference_value(value: Any) -> bool:
     if value is None:
         return False
     if isinstance(value, str):
-        return bool(value.strip())
+        return bool(has_visible_content(value))
     if isinstance(value, (list, tuple)):
         return any(not _is_blank_item(item) for item in value)
     if isinstance(value, dict):
@@ -161,6 +161,10 @@ def is_manageable_pref_type(pref_type: object) -> bool:
     # 面板 DELETE / CLI 都按原始键校验，永远 422 / 拒绝，落库后成了脏键
     if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", pref_type):
         # 控制字符 / 行分隔符会被写进 INFO 日志（%0A 伪造日志行）与面板路径
+        return False
+    if not has_visible_content(pref_type):
+        # 仅零宽等不可见字符组成的键在面板上渲染为空文本，落库后既无法
+        # 辨认也无法正常编辑
         return False
     text = pref_type.strip()
     if text in (".", ".."):

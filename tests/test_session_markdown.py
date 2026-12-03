@@ -817,6 +817,31 @@ def test_invisible_title_does_not_block_fallback():
     )
     for code_point in (0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF, 0x00AD):
         assert session_title_from_content(chr(code_point) * 50) == ""
+    # ZWJ / ZWNJ 是 strip_invisible_format 故意保留的连接符，但纯连接符
+    # 同样不可见；C0 控制符也不能充当标题
+    for code_point in (0x200C, 0x200D, 0x01, 0x07, 0x1B):
+        assert session_title_from_content(chr(code_point) * 50) == ""
+    assert (
+        auto_title_from_messages(
+            [
+                {"role": "user", "content": chr(0x200D)},
+                {"role": "user", "content": "真实问题"},
+            ]
+        )
+        == "真实问题"
+    )
+    assert (
+        auto_title_from_messages(
+            [
+                {"role": "user", "content": "\x01"},
+                {"role": "user", "content": "真实问题"},
+            ]
+        )
+        == "真实问题"
+    )
+    # 含可见字符的 ZWJ emoji 序列仍是有效标题
+    family = "\U0001F468‍\U0001F469‍\U0001F467"
+    assert session_title_from_content(family) == family
     assert (
         auto_title_from_messages(
             [

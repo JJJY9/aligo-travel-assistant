@@ -320,6 +320,16 @@ def test_missing_synonyms_contradict_substantive():
     print("✓ 事项缺失声明口语变体判矛盾")
 
 
+def test_event_value_rejects_invisible_only():
+    """仅不可见 / 控制字符的字段与空白同口径视为未提供。"""
+    module = _load_agent_module()
+    assert module._has_event_value("​") is False
+    assert module._has_event_value("\x01") is False
+    assert module._has_event_value("北京") is True
+    assert module._has_event_value("​北京") is True
+    print("✓ 事项字段空值口径（含不可见字符）")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -339,4 +349,5 @@ if __name__ == "__main__":
     test_event_collection_partial_prompt_echo_stripped()
     test_missing_info_dict_shapes_are_declaration()
     test_missing_synonyms_contradict_substantive()
+    test_event_value_rejects_invisible_only()
     print("\n全部通过")

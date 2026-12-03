@@ -15,6 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from utils.errors import AccountCapacityError
+from utils.invisible_text import has_visible_content
 from utils.trip_export import (
     _MAX_ICS_X_ATTR_CHARS,
     _needs_quote_guard,
@@ -240,7 +241,7 @@ def parse_trips_csv(
         end_date = normalize_identity_date(cell(row, "end_date", trim=True))
         origin = cell(row, "origin")
         purpose = cell(row, "purpose")
-        if not destination.strip():
+        if not has_visible_content(destination):
             errors.add((line_no, "目的地为空"))
             continue
         start_dt = _strict_date(start_date)
@@ -753,7 +754,7 @@ def _ics_event_row(
             purpose = parts["purpose"]
         else:
             destination = summary[:400]
-    if not destination.strip():
+    if not has_visible_content(destination):
         return None, "缺少目的地（SUMMARY 为空）", None
     for field, value in (
         ("origin", origin),

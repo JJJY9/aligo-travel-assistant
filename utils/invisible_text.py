@@ -46,11 +46,16 @@ def strip_display_format(text: object) -> str:
 
 
 def has_visible_content(text: object) -> bool:
-    """是否至少有一个非空白、非格式字符（Cf）的可见字符。"""
+    """是否至少有一个非空白、非格式字符（Cf）且非控制字符（Cc）的可见字符。
+
+    控制字符（ESC / 0x01 等）不渲染或只驱动终端行为，与格式符一样不能
+    充当消息、标题或搜索词的有效内容；正常文本里的 emoji（含 ZWJ 组合）、
+    标点与组合附加符不受影响。
+    """
     for char in str(text):
         if char.isspace():
             continue
-        if unicodedata.category(char) == "Cf":
+        if unicodedata.category(char) in ("Cf", "Cc"):
             continue
         return True
     return False

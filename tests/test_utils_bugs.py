@@ -380,12 +380,38 @@ def test_preference_blank_items_filtered():
     assert not has_preference_value([""])
     assert not has_preference_value(["  "])
     assert not has_preference_value("   ")
+    assert not has_preference_value("​")
+    assert not has_preference_value(["‎"])
     assert has_preference_value(["东航", None])
     assert has_preference_value(0) and has_preference_value(False)
+    # 含可见字符（可夹零宽）的值仍是有效偏好
+    assert has_preference_value("汉​庭")
+    assert has_preference_value(["⁠东航"])
     assert merge_preference_value(["东航"], [None]) == ["东航"]
     assert merge_preference_value(None, [""]) == []
     assert merge_preference_value(["东航", None], ["国航"]) == ["东航", "国航"]
-    print("✓ 偏好空值门禁与合并过滤（null / 空白串）")
+    from utils.preference_values import is_manageable_pref_type
+    from utils.preference_values import visible_preferences
+
+    assert not is_manageable_pref_type("​")
+    assert not is_manageable_pref_type("⁠")
+    assert is_manageable_pref_type("汉​庭")
+    assert visible_preferences({"home_location": "​"}) == {}
+    print("✓ 偏好空值门禁与合并过滤（null / 空白 / 不可见字符）")
+
+
+def test_has_visible_content_treats_control_chars_invisible():
+    """has_visible_content：空白 / Cf / Cc 不算可见内容，emoji 与文字仍可见。"""
+    from utils.invisible_text import has_visible_content
+
+    for text in ("", "   ", "\n", "​", "﻿", "\x01\x02", "\x1b", "‍"):
+        assert has_visible_content(text) is False, text
+    assert has_visible_content("你好") is True
+    assert has_visible_content("　你好") is True
+    assert has_visible_content("🙂") is True
+    assert has_visible_content("‍你好") is True
+    assert has_visible_content("\U0001F468‍\U0001F469‍\U0001F467") is True
+    print("✓ has_visible_content 口径（空白 / Cf / Cc 不可见）")
 
 
 def test_preference_value_depth_guard():
@@ -562,6 +588,7 @@ if __name__ == "__main__":
     test_extract_response_text_object_attribute()
     test_merge_preference_value_empty_list()
     test_merge_preference_value_unicode_equivalent_dedup()
+    test_has_visible_content_treats_control_chars_invisible()
     test_preference_blank_items_filtered()
     test_preference_value_depth_guard()
     test_preference_value_numeric_domain()

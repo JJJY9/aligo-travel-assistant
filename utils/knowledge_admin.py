@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from utils.errors import AccountCapacityError, PartialImportError
-from utils.invisible_text import strip_invisible_format
+from utils.invisible_text import has_visible_content, strip_invisible_format
 from utils.knowledge_paths import COLLECTION_NAME, knowledge_db_path
 from utils.milvus_client import get_milvus_client
 from utils.text_chunker import split_text
@@ -816,7 +816,7 @@ def _chunk_documents(
 def add_document(content: str, metadata: dict[str, str] | None = None) -> dict[str, Any]:
     """新增知识片段；长内容按语义边界拆成多条（返回最后一条 id 与分片数）。"""
     text = content.strip()
-    if not text:
+    if not text or not has_visible_content(text):
         raise ValueError("知识内容不能为空")
     if len(text) > DOC_MAX_CHARS:
         # Web / CLI / 导入共用同一文档大小上限：超长内容按 400 字拆片后
@@ -1146,7 +1146,7 @@ def update_document(
     重新添加）。
     """
     text = content.strip()
-    if not text:
+    if not text or not has_visible_content(text):
         raise ValueError("知识内容不能为空")
     if len(text) > JOINED_MAX_CHARS:
         # 整份编辑提交的是分片空串拼接文本（与 get_document_group 同口径）：
@@ -2258,8 +2258,13 @@ def import_documents(
         raw_content = item.get("content")
         meta = item.get("metadata")
         group = str(meta.get("group") or "") if isinstance(meta, dict) else ""
-        # 只接受字符串内容：JSON null / false / 0 不能变成 "None" / "False" / "0"
-        if not isinstance(raw_content, str) or not raw_content.strip():
+        # 只接受字符串内容：JSON null / false / 0 不能变成 "None" / "False" / "0"；
+        # 仅空白或不可见字符的条目与空内容同口径按无效跳过
+        if (
+            not isinstance(raw_content, str)
+            or not raw_content.strip()
+            or not has_visible_content(raw_content)
+        ):
             if group:
                 invalid_groups.add(group)
             invalid += 1
@@ -2598,7 +2603,7 @@ def import_documents(
                 invalid += 1
                 continue
             content = raw_content.strip()
-            if not content:
+            if not content or not has_visible_content(content):
                 invalid += 1
                 continue
             metadata = item.get("metadata")
