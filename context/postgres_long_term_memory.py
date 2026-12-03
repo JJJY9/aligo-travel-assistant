@@ -91,6 +91,7 @@ logger = logging.getLogger(__name__)
 
 # 偏好版本键 TTL：与墓碑会话纪元同口径（1 天）。MemoryManager 的快照缓存
 # 只有 5 秒，键过期只会让下一次读取多一次重读，不会把旧版本当新版本用。
+# 重建时由共享推进助手写入毫秒种子，避免新键从 "1" 起与旧缓存等值。
 _PREF_VERSION_TTL_SEC = 86400
 
 
@@ -1013,6 +1014,7 @@ class PostgresLongTermMemory:
         """
         try:
             from context.storage import (
+                bump_shared_version_key,
                 note_pref_version_failure,
                 note_pref_version_success,
                 pref_version_client,
@@ -1024,31 +1026,11 @@ class PostgresLongTermMemory:
             if client is None:
                 return
             key = f"aligo:prefver:{self.user_id}"
-            # INCR 与 EXPIRE 必须原子：两条独立命令之间进程中断 / EXPIRE
-            # 单独失败会让版本键永久没有 TTL（与「INCR 后 EXPIRE 1 天」的
-            # 不变量不符）。优先 Lua 原子执行；不支持 EVAL 的客户端
-            # （测试假实现 / 受限代理）退回原两命令口径
-            bumped = False
-            eval_fn = getattr(client, "eval", None)
-            if callable(eval_fn):
-                try:
-                    eval_fn(
-                        "redis.call('INCR', KEYS[1]); "
-                        "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1])); "
-                        "return 1",
-                        1,
-                        key,
-                        _PREF_VERSION_TTL_SEC,
-                    )
-                    bumped = True
-                except Exception:  # noqa: BLE001 - 退回 INCR/EXPIRE 两命令
-                    logger.debug(
-                        "偏好版本 Lua 推进失败，退回 INCR/EXPIRE", exc_info=True
-                    )
-            if not bumped:
-                client.incr(key)
-                # 快照缓存 TTL 只有 5 秒，键过期只会让下一次读取多一次重读
-                client.expire(key, _PREF_VERSION_TTL_SEC)
+            # INCR、新键毫秒种子与 EXPIRE 原子执行（与会话版本键同一助手）：
+            # 普通 INCR 在键过期 / 逐出后从 "1" 重新计数，会与旧快照缓存
+            # 里的版本等值，漏掉一次跨进程失效；种子保证重建后的值必然
+            # 与任何旧缓存不同
+            bump_shared_version_key(client, key, _PREF_VERSION_TTL_SEC)
         except Exception as exc:  # noqa: BLE001 - 版本推进失败由 TTL 兜底
             # 操作级冷却：故障期不再让每次偏好写入都等满 socket 超时
             note_pref_version_failure(exc)

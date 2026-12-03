@@ -323,8 +323,8 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 |------|------|------|
 | POST | `/api/chat` | 发送消息（一次性返回；`user_id` 必填，可选 `session_id` / `idempotency_key` / `timezone`；响应含 `persisted`） |
 | POST | `/api/chat/stream` | SSE 流式执行进度，最后返回完整结果；`done` 事件同样带 `persisted`；同键重复提交只回放并标记 `idempotent_replay` |
-| GET | `/api/health` | 版本 / 模型 / 技能数 / 存储与限流后端状态；降级时 `status=degraded` 并附原因（详见上节探活说明） |
-| GET | `/api/doctor` | 环境自检（`network=true` 时含 LLM 连通性检查；熔断打开 / 半开时附加检查项，顶层 `degraded` 与 `/api/health` 同口径） |
+| GET | `/api/health` | 版本 / 模型 / 技能数 / 存储与限流后端状态；`status=degraded` 仅在熔断 OPEN/HALF_OPEN、`skills.ok=false`（目录缺失或全部损坏）或 JSON 长期后端 `data_dir_ok=false` 时出现；存储 / 限流回退不改变 `status`，看 `storage.short_term_degraded` / `storage.long_term_degraded` / `rate_limit_degraded` 与 `/metrics` 的 `aligo_*_degraded` 指标（详见上节探活说明） |
+| GET | `/api/doctor` | 环境自检（`network=true` 时含 LLM 连通性检查；熔断打开 / 半开时附加检查项；顶层 `degraded` 与 `/api/health` 的熔断降级判定同口径，技能 / 数据目录问题由 `status=fail` 反映） |
 | GET | `/api/metrics` | 进程内 `/api` 请求指标（计数 / 状态分布 / Top 路径 / 平均、最大、P50、P95 / 熔断器 / 限流后端） |
 | GET | `/metrics` | Prometheus 文本指标（请求 / 熔断 / 缓存会话 / 技能可用性与数量 / 限流与存储降级；多实例分别采集） |
 | GET | `/api/status` | 用户数据概览（偏好 / 行程统计 / 对话数 / 用量与 7 天趋势；`tz` / `today` 可指定时区与「今天」） |
@@ -552,7 +552,7 @@ aligo-travel-assistant/
 - **幂等与断连**：幂等缓存是进程内状态（多实例需会话粘滞）；客户端断连按 499 记账，未确认落库的回合应先按会话历史对账再重试
 - **天气**：上游并发与每分钟额度是进程内闸门（多实例按进程数放大，可用 `WEATHER_UPSTREAM_MAX_IN_FLIGHT` / `WEATHER_UPSTREAM_MAX_PER_MINUTE` 按进程数下调）；共享缓存需 Redis；境外中文小地名可能解析不准，建议改用英文城市名
 - **限流键表上限**：进程内限流器有键表上限（`RATE_LIMIT_MAX_KEYS`，默认 10000），高基数部署请改用 Redis 后端
-- **升级遗留**：隔离数据的大小写变体等边界与知识体积轴已按冻结策略只修崩溃 / 数据丢失级问题；旧版检查点目录（CWD 下 `data/runtime/checkpoints`）会在启动时按 TTL 清理，可手动删除剩余目录
+- **升级遗留**：隔离数据的大小写变体等边界与知识体积轴已按冻结策略只修崩溃 / 数据丢失级问题；旧版检查点目录（CWD 下 `data/runtime/checkpoints`）会在默认检查点存储初始化时（首次带回合号的编排回合，或删除会话 / 末轮）按 TTL 清理，可手动删除剩余目录
 
 完整的历史细节与逐项修复记录见 [CHANGELOG.md](CHANGELOG.md)；安全报告与部署建议见 [SECURITY.md](SECURITY.md)。
 

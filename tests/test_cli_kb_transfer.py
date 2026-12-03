@@ -91,7 +91,20 @@ def test_export_writes_lf_newlines(monkeypatch):
             cli.run_knowledge_export_standalone, str(target), True
         )
         assert code == 0
-        assert target.read_bytes() == expected
+        second = target.read_bytes()
+        assert b"\r\n" not in second
+        # 按第二次导出自身的字节做回环校验：两次导出可能跨秒（exported_at
+        # 不同），不能拿第一次的 expected 逐字节比较（CI 上曾因此偶发失败）
+        assert second == json.dumps(
+            json.loads(second.decode("utf-8")), ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        # exported_at 取导出时刻（秒级）：逐字段比较时剔除该时间戳，
+        # 其余内容与字节口径保持一致
+        first_payload = json.loads(raw.decode("utf-8"))
+        second_payload = json.loads(second.decode("utf-8"))
+        first_payload.pop("exported_at", None)
+        second_payload.pop("exported_at", None)
+        assert second_payload == first_payload
     print("✓ kb-export 固定 LF 行尾")
 
 

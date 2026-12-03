@@ -1167,9 +1167,31 @@ def test_health_marks_configured_redis_fallback_degraded(monkeypatch):
         )
         assert data["rate_limit_configured"] is True
         assert data["rate_limit_degraded"] is True
+        # README 口径：存储 / 限流回退不改变顶层 status，看独立降级字段；
+        # 就绪探针不能把限流回退当成整体不健康
+        assert data["status"] == "ok", data
     finally:
         storage.reset_failure_cache()
     print("✓ 配置 Redis 但回退进程内限流时 health 标记降级（限流器仍为 Redis 实现）")
+
+
+def test_idempotency_ttl_covers_rate_limit_window(monkeypatch):
+    """429 的 Retry-After 最长可到整个限流窗口：幂等回放 TTL 不能短于它。"""
+    from config import RATE_LIMIT_CONFIG
+
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "window_sec", 1200)
+    client = _client()
+    state = client.app.state.aligo
+    assert state.idempotency.ttl_sec >= 1200, (
+        "按 429 建议等待后同键重试，回放记录不能已过期"
+    )
+
+    monkeypatch.setitem(RATE_LIMIT_CONFIG, "window_sec", 60)
+    default_client = _client()
+    assert default_client.app.state.aligo.idempotency.ttl_sec == 600.0, (
+        "默认窗口下回放保留期保持 600 秒不变"
+    )
+    print("✓ 幂等回放 TTL 覆盖限流窗口")
 
 
 def test_health_reports_any_degraded_limiter():
@@ -7155,6 +7177,10 @@ def test_open_long_term_failure_maps_503(monkeypatch):
     ):
         response = client.get(path, params={"user_id": "u-open-fail"})
         assert response.status_code == 503, (path, response.status_code)
+        assert response.headers.get("retry-after") == "5", (
+            path,
+            "可重试 503 必须带 Retry-After（README 约定）",
+        )
     print("✓ 长期记忆打开失败映射 503")
 
 
@@ -11233,6 +11259,60 @@ def test_delete_last_turn_clears_only_target_checkpoint(monkeypatch):
     finally:
         _cleanup(user_id)
     print("✓ 未删空时只清理被删轮次的检查点")
+
+
+def test_delete_last_turn_without_expect_clears_session_checkpoints(monkeypatch):
+    """未提供 expect 时无法定位该轮检查点键：按会话整清，不能残留到 TTL。"""
+    from context.storage import create_long_term_memory
+    from utils.turn_meta import attach_turn_meta
+    from webapp import server as server_module
+
+    client = _client()
+    user_id = _unique_user("web_test_ckpt_noexpect")
+    store = create_long_term_memory(user_id, str(MEMORY_DIR))
+    try:
+        store.add_chat_turn("第一问", "第一答", "s-ckpt-noexpect")
+        store.add_chat_message("user", "第二问", "s-ckpt-noexpect")
+        store.add_chat_message(
+            "assistant",
+            json.dumps(
+                attach_turn_meta(
+                    {"text": "第二答"}, {"client_turn_id": "turn-2"}
+                ),
+                ensure_ascii=False,
+            ),
+            "s-ckpt-noexpect",
+        )
+    finally:
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+
+    turn_calls: list[tuple] = []
+    session_calls: list[tuple] = []
+    monkeypatch.setattr(
+        server_module,
+        "clear_turn_checkpoint",
+        lambda *args: turn_calls.append(args) or True,
+    )
+    monkeypatch.setattr(
+        server_module,
+        "clear_session_checkpoints",
+        lambda *args: session_calls.append(args) or 0,
+    )
+    try:
+        # 只带 turn_id 不带 expect：删除成功后仍有第一轮，属于「未删空」
+        response = client.delete(
+            "/api/sessions/s-ckpt-noexpect/last-turn",
+            params={"user_id": user_id, "turn_id": "turn-2"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["removed"] == 2, response.text
+        assert session_calls == [(user_id, "s-ckpt-noexpect")]
+        assert turn_calls == []
+    finally:
+        _cleanup(user_id)
+    print("✓ 未提供 expect 时按会话清理检查点")
 
 
 def test_sessions_export_rejects_messages_without_session():
@@ -19092,6 +19172,36 @@ def test_skills_status_ttl_cache_and_signature(monkeypatch, tmp_path):
     assert calls["n"] == 3, "TTL 过期后重新校验"
     server_module._skills_status_cache.clear()
     print("✓ 技能校验 TTL 缓存与指纹失效")
+
+
+def test_skills_status_ttl_starts_after_validation(monkeypatch, tmp_path):
+    """60 秒 TTL 按校验完成时刻计：慢校验后写回的条目不能立即过期。"""
+    server_module, _agent = _skills_status_fixture(monkeypatch, tmp_path)
+    clock = {"t": 1_000_000.0}
+
+    class _Clock:
+        @staticmethod
+        def monotonic():
+            return clock["t"]
+
+    monkeypatch.setattr(server_module, "time", _Clock)
+    calls = {"n": 0}
+
+    def slow_count(scripts):
+        calls["n"] += 1
+        clock["t"] += server_module._SKILLS_STATUS_TTL_SEC + 1
+        return 1
+
+    monkeypatch.setattr(server_module, "skill_loadable_count", slow_count)
+    assert server_module._skills_status() == (True, 1, True, 1)
+    # 校验本身耗时超过 TTL；立即再查必须命中按完成时刻写回的缓存
+    assert server_module._skills_status() == (True, 1, True, 1)
+    assert calls["n"] == 1, "校验耗时应从完成时刻起计，不能写回即过期"
+    clock["t"] += server_module._SKILLS_STATUS_TTL_SEC + 1
+    server_module._skills_status()
+    assert calls["n"] == 2, "完成时刻 + TTL 之后才重新校验"
+    server_module._skills_status_cache.clear()
+    print("✓ 技能校验缓存 TTL 从完成时刻起算")
 
 
 def test_skills_status_fallback_on_validation_error(monkeypatch, tmp_path, caplog):

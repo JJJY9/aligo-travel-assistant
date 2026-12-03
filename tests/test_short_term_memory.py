@@ -3402,6 +3402,56 @@ def test_degraded_shadow_drops_deleted_session(monkeypatch):
     print("✓ 降级影子读取前检查跨实例删除墓碑")
 
 
+def test_shadow_deleted_check_first_call_after_boot(monkeypatch):
+    """monotonic 从开机起算：首次降级读取必须查墓碑，不能按 0.0 哨兵跳过。"""
+    from context import short_term_memory as module
+    from utils import tombstones
+
+    clock = {"t": 5.0}
+
+    class _Clock:
+        @staticmethod
+        def monotonic():
+            return clock["t"]
+
+    monkeypatch.setattr(module, "time", _Clock)
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    client = _FlakyRedis()
+    memory = module.RedisShortTermMemory(
+        client, "s-shadow-boot", max_turns=5, user_id="u1"
+    )
+    memory.add_message("user", "删除前的提问")
+    memory.add_message("assistant", "删除前的回答")
+    client.fail = True
+    monkeypatch.setattr(module, "_redis_degraded_until", 10_000.0)
+    calls: list[tuple[str, str]] = []
+    deleted = {"v": False}
+    monkeypatch.setattr(
+        tombstones,
+        "is_session_deleted",
+        lambda user_id, session_id, force=False: (
+            calls.append((user_id, session_id)) or deleted["v"]
+        ),
+    )
+    assert memory.get_recent_context() != []
+    assert calls == [("u1", "s-shadow-boot")], "首次降级读取必须查墓碑"
+
+    clock["t"] = 6.0
+    memory.get_recent_context()
+    assert len(calls) == 1, "60 秒节流窗口内不重复检查"
+
+    clock["t"] = 70.0
+    memory.get_recent_context()
+    assert len(calls) == 2, "节流到期后重新检查"
+
+    deleted["v"] = True
+    clock["t"] = 140.0
+    assert memory.get_recent_context() == [], "查询到删除后影子对话不再进入上下文"
+    assert len(calls) == 3
+    monkeypatch.setattr(module, "_redis_degraded_until", 0.0)
+    print("✓ 开机后首次降级读取检查墓碑（0.0 哨兵不再跳过）")
+
+
 def test_remove_turn_by_turn_id_mid_window(monkeypatch):
     """长期删除后并发追加：按回合 id 精确删除中间轮次，保留新末尾。"""
     from context import short_term_memory as module

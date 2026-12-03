@@ -508,8 +508,12 @@ def test_session_delete_writes_shared_tombstone(monkeypatch):
     code, out = _run_delete("u1", "s-active", as_json=True)
     assert code == 0
     assert json.loads(out)["shared_tombstone"] is True
-    assert len(redis.sets) == 1
-    key, value, nx, ex = redis.sets[0]
+    # 版本键推进同样走 set（无 EVAL 客户端的种子回退），这里只看墓碑写入
+    tombstone_sets = [
+        item for item in redis.sets if item[0].startswith("aligo:deleted:")
+    ]
+    assert len(tombstone_sets) == 1, redis.sets
+    key, value, nx, ex = tombstone_sets[0]
     assert key == "aligo:deleted:u1:s-active"
     assert value.startswith("cli-") and len(value) > len("cli-"), (
         "墓碑值必须是本进程唯一 token（并发 CLI 删除时归属可区分）"

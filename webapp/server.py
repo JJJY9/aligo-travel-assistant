@@ -2535,7 +2535,14 @@ class AligoWebApp:
         # 请求级幂等缓存（v2.0）：同一用户 + 会话 + 幂等键重复提交时直接
         # 返回上次成功响应，避免重复执行 Agent / 重复写偏好与行程。
         # 进程内 TTL + LRU；多实例部署可替换为 Redis 实现。
-        self.idempotency = IdempotencyCache()
+        # TTL 至少覆盖限流窗口：429 的 Retry-After 最长可建议等待整个
+        # 窗口，客户端按建议等待后带同一键重试时，回放记录不能已过期
+        # （否则回合被重新执行、二次落库）。默认窗口 60s 时仍为 600s。
+        self.idempotency = IdempotencyCache(
+            ttl_sec=max(
+                600.0, float(RATE_LIMIT_CONFIG.get("window_sec", 60))
+            )
+        )
         # 配置 REDIS_URL 且可用时，两个桶都使用 Redis 共享计数，多实例共享额度；
         # 未配置或 Redis 不可用时回退进程内滑动窗口（单个实例内仍然有效）
         redis_client = get_shared_redis_client()
@@ -4154,9 +4161,12 @@ def _skills_status() -> tuple[bool, int, bool, int]:
     with _skills_status_cache_lock:
         if len(_skills_status_cache) >= 32:
             _skills_status_cache.pop(next(iter(_skills_status_cache)), None)
+        # 截止时间按校验完成时刻计：技能多 / 慢盘上校验本身接近或超过
+        # TTL 时，用开始前的 now 会让条目写回即过期、高频轮询反复全量
+        # 校验（与数据目录探测同口径）
         _skills_status_cache[cache_key] = (
             signature,
-            now + _SKILLS_STATUS_TTL_SEC,
+            time.monotonic() + _SKILLS_STATUS_TTL_SEC,
             result,
         )
     return result
@@ -4938,6 +4948,13 @@ def _open_long_term(
         raise HTTPException(
             status_code=_persistence_failure_status(exc),
             detail=_persistence_failure_detail(exc, None),
+            # 503（冷却 / 瞬时占用）文案自称「稍后再试」，与聊天 / 导入路径
+            # 同口径给出退避提示；409（永久可修正状态）不带
+            headers=(
+                {"Retry-After": "5"}
+                if _persistence_failure_status(exc) == 503
+                else None
+            ),
         ) from exc
     except OSError as exc:
         # 数据根不可建 / 只读（错误盘符、父路径是普通文件、权限不足）：
@@ -5112,7 +5129,14 @@ def _storage_failure(action: str, exc: Exception) -> HTTPException:
     本函数只构造 503，不再重复写日志（此前每次故障产生两条 WARNING，
     且「%s失败」会拼出「保存失败失败」这类文案）。
     """
-    return HTTPException(status_code=503, detail=f"{action}，请稍后再试")
+    return HTTPException(
+        status_code=503,
+        detail=f"{action}，请稍后再试",
+        # 可重试 503 按 README 约定带退避提示（与聊天 / 导入路径同口径）；
+        # 数据目录只读 / 磁盘满等永久类 503 走 _persistence_failure_detail
+        # 的专门构造点，不经过这里
+        headers={"Retry-After": "5"},
+    )
 
 
 def _capacity_conflict(exc: Exception) -> HTTPException:
@@ -9581,11 +9605,20 @@ def create_app(model: Any = None) -> FastAPI:
                     await asyncio.to_thread(
                         clear_session_checkpoints, user_id, session_id
                     )
-                elif turn_id and expect:
-                    # 非删空：只清被删这一轮的检查点（含用户提问与子智能体
-                    # 结果），不能整会话清空——那会清掉其它失败 / 取消回合
-                    # 供同键重试复用的缓存。检查点键绑定提问内容摘要，
-                    # 存储层按 strip 后内容比较：原文与 strip 后各试一次
+                elif expect is None:
+                    # 未提供 expect：无法推导被删轮次的检查点键（键绑定
+                    # 提问内容摘要）。旧客户端 / 只带 turn_id 的请求按会话
+                    # 整清兜底——删除优先于缓存复用，否则该轮检查点（含
+                    # 用户提问与子智能体结果）会残留到 1 小时 TTL
+                    await asyncio.to_thread(
+                        clear_session_checkpoints, user_id, session_id
+                    )
+                elif turn_id:
+                    # 非删空且能精确定位：只清被删这一轮的检查点（含用户
+                    # 提问与子智能体结果），不能整会话清空——那会清掉其它
+                    # 失败 / 取消回合供同键重试复用的缓存。检查点键绑定
+                    # 提问内容摘要，存储层按 strip 后内容比较：原文与
+                    # strip 后各试一次
                     for candidate in {expect, expect.strip()}:
                         if candidate:
                             await asyncio.to_thread(
