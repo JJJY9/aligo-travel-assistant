@@ -2151,15 +2151,29 @@ class AligoCLI:
             )
             return
         try:
-            # 与 standalone user-export 同口径：损坏隔离后不能把空快照
-            # 当作成功备份写出
-            quarantined = _recovered_corrupt_backup(store)
-            if quarantined:
+            # 与 standalone user-export / Web 同口径：走统一隔离门禁。
+            # 标记损坏且无可用备份（或备份待完成）时不能把隔离标记文件
+            # 本身当备份路径展示，也不能把空快照当作成功备份写出
+            marker = _interactive_quarantine_marker(store)
+            if marker:
                 self._command_failed = True
-                self.console.print(
-                    "[red]导出中止：记忆文件损坏，已隔离备份到 "
-                    f"{_markup_safe(quarantined)}（当前会导出空快照）[/red]"
-                )
+                if marker == _QUARANTINE_NO_BACKUP_DISPLAY:
+                    self.console.print(
+                        "[red]导出中止：记忆文件损坏且未找到可用隔离备份"
+                        "（标记损坏或备份已被清理），请稍后重试或联系维护"
+                        "（当前会导出空快照）[/red]"
+                    )
+                elif marker == _QUARANTINE_PENDING_DISPLAY:
+                    self.console.print(
+                        "[red]导出中止：记忆文件损坏且隔离备份尚未完成"
+                        "（文件可能被占用），请稍后重试或联系维护"
+                        "（当前会导出空快照）[/red]"
+                    )
+                else:
+                    self.console.print(
+                        "[red]导出中止：记忆文件损坏，已隔离备份到 "
+                        f"{_markup_safe(marker)}（当前会导出空快照）[/red]"
+                    )
                 return
             snapshot = getattr(store, "export_snapshot", None)
             if callable(snapshot):
@@ -8012,7 +8026,15 @@ def run_trip_update_standalone(
                 end_dt = parsed
         if mapped.get("end_date") and start_dt is None:
             return _fail("填写返程日期前请先设置出发日期")
-        if start_dt is not None and end_dt is not None and end_dt < start_dt:
+        # 倒置复核只针对本次提交的日期字段：备份恢复带入的倒置历史日期
+        # 不能阻断仅修改目的 / 出发地等其它字段（与 Web PUT 和存储层
+        # update_trip 同口径，见 7982-7983 的注释）
+        if (
+            ("start_date" in mapped or "end_date" in mapped)
+            and start_dt is not None
+            and end_dt is not None
+            and end_dt < start_dt
+        ):
             return _fail("结束日期不能早于出发日期")
 
         try:

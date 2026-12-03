@@ -327,7 +327,6 @@ async function scenarioRace(source) {
     await promise;
     results.stale_load_more_toasts = runIn(env, "__toasts.slice()");
   }
-
   // (b) 已作废的会话加载失败：不清空当前会话、不弹提示
   {
     const env = buildEnv(source);
@@ -349,7 +348,6 @@ async function scenarioRace(source) {
       toasts: runIn(env, "__toasts.slice()"),
     };
   }
-
   // (c) 未作废的分页请求失败：照常提示
   {
     const env = buildEnv(source);
@@ -359,7 +357,6 @@ async function scenarioRace(source) {
     await promise;
     results.live_load_more_toasts = runIn(env, "__toasts.slice()");
   }
-
   // (d) 未作废的静默恢复失败（keepOnError 未设）：清空会话并回到欢迎页
   {
     const env = buildEnv(source);
@@ -1706,6 +1703,8 @@ async function scenarioKbSearchFlow(source) {
     els.kbSearch = makeField();
     els.kbCategory = makeField();
     els.kbList = { textContent: "", innerHTML: "", appendChild() {}, focus() {} };
+    els.kbStaleNotice = { hidden: true, textContent: "" };
+    els.kbListStatus = { textContent: "" };
     els.kbMore = {
       hidden: true,
       disabled: false,
@@ -1747,7 +1746,7 @@ async function scenarioKbSearchFlow(source) {
   );
   await tick();
   const after429 = run(
-    '({ items: state.kbItems.length, moreHidden: els.kbMore.hidden, toasts: __toasts.slice() })'
+    '({ items: state.kbItems.length, moreHidden: els.kbMore.hidden, toasts: __toasts.slice(), notice: { hidden: els.kbStaleNotice.hidden, text: els.kbStaleNotice.textContent } })'
   );
 
   // 3) 条件不一致时「加载更多」不得发请求（否则新查询 + 旧游标混合列表）
@@ -1763,7 +1762,7 @@ async function scenarioKbSearchFlow(source) {
   retry.resolve({ total: 1, items: rows("bar-", 1) });
   await tick();
   const afterRetry = run(
-    '({ query: state.kbQuery, loaded: state.kbLoadedQuery, items: state.kbItems.length })'
+    '({ query: state.kbQuery, loaded: state.kbLoadedQuery, items: state.kbItems.length, noticeHidden: els.kbStaleNotice.hidden })'
   );
 
   // 5) 输入法合成期间按回车不发请求；compositionend 恢复调度
@@ -9291,6 +9290,414 @@ async function scenarioVersionMismatch(source) {
   return results;
 }
 
+async function scenarioErrorSemanticsR111(source) {
+
+  // 错误语义与失败恢复：机器可读错误码 / 部分成功头 / 409 细分 /
+  // 404 幽灵行 / 删除视图守卫 / 清空回车 / 上次结果提示 / 去重本地对账
+  const out = {};
+  const runEnv = () => {
+    const env = buildEnv(source);
+    const run = (code) => runIn(env, code);
+    run(`
+      globalThis.__toasts = [];
+      toast = (message) => __toasts.push(String(message));
+      window.confirm = () => true;
+      confirm = () => true;
+    `);
+    return { env, run };
+  };
+  // (a) getJSON 保留机器可读错误码与部分成功头（不解析中文 detail）
+  {
+    const { run } = runEnv();
+    run(`
+      fetch = async () => ({
+        ok: false,
+        status: 409,
+        headers: {
+          get(name) {
+            const map = {
+              "x-aligo-error-code": "capacity",
+              "x-aligo-partial": "1",
+              "x-aligo-created": "3",
+              "x-aligo-removed": null,
+            };
+            return map[String(name).toLowerCase()] || null;
+          },
+        },
+        json: async () => ({ detail: "已提交 3 条；容量已达上限" }),
+      });
+    `);
+    // buildEnv 默认把 getJSON 替换成请求队列桩：这里用保存的原函数验证
+    // 响应头 → error 字段的透传
+    out.getJSON = await run(`(async () => {
+      try {
+        await __origGetJSON("/api/x");
+        return { threw: false };
+      } catch (error) {
+        return {
+          threw: true,
+          status: error.status,
+          code: error.code,
+          partial: error.partial,
+          created: error.created,
+          removed: error.removed,
+          message: error.message,
+        };
+      }
+    })()`);
+  }
+  // (b) 知识库保存 409 细分：容量上限不提示「重新编辑」；并发冲突保留后缀
+  {
+    const kbAdd = async (editingId, code, message) => {
+      const { run } = runEnv();
+      run(`
+        state.kbSaving = false;
+        state.kbEditingId = ${editingId === null ? "null" : editingId};
+        els.kbContent.value = "新内容";
+        els.kbCategory.value = "";
+        els.kbList = { querySelectorAll() { return []; } };
+        globalThis.__refreshes = 0;
+        getJSON = async () => {
+          throw Object.assign(new Error(${JSON.stringify(message)}), {
+            status: 409,
+            code: ${JSON.stringify(code)},
+          });
+        };
+        refreshKnowledge = async () => {};
+        refreshKnowledgeDocuments = async () => { __refreshes += 1; };
+        refreshKnowledgeCategories = async () => {};
+      `);
+      await run("addKnowledgeDocument({ preventDefault() {} })");
+      return run("({ toasts: __toasts.slice(), refreshes: __refreshes })");
+    };
+    out.kbCapacityNew = await kbAdd(
+      null,
+      "capacity",
+      "知识库片段总数已达上限（200000），请先删除旧片段",
+    );
+    out.kbCapacityEdit = await kbAdd(
+      21,
+      "capacity",
+      "知识库片段总数已达上限（200000），请先删除旧片段",
+    );
+    out.kbConflictEdit = await kbAdd(
+      21,
+      "",
+      "知识片段已在其他会话被修改，请刷新后重新编辑",
+    );
+  }
+  // (c) 偏好行内保存的容量 409：保留编辑器与草稿，不当并发冲突处理
+  {
+    const { run } = runEnv();
+    run(`
+      globalThis.__closed = 0;
+      globalThis.__refreshes = 0;
+      closeEditor = () => { __closed += 1; };
+      getJSON = () => Promise.reject(
+        Object.assign(
+          new Error("偏好条目已达上限（200），请先删除不用的偏好"),
+          { status: 409, code: "capacity" },
+        )
+      );
+      refreshStatus = async () => { __refreshes += 1; };
+      state.userId = "u1";
+      state.status = { preferences: { hotel_brands: ["汉庭", "如家"] } };
+      globalThis.__created = [];
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag) => {
+        const node = origCreate(tag);
+        __created.push(node);
+        return node;
+      };
+      globalThis.__valueEl = { textContent: "", replaceWith() {}, isConnected: true };
+      globalThis.__row = {
+        isConnected: true,
+        contains() { return false; },
+        querySelector(selector) {
+          return selector === ".pref-value" ? __valueEl : null;
+        },
+      };
+    `);
+    run('startEditPreference(__row, "hotel_brands", ["汉庭"])');
+    run('__created[__created.length - 1].value = "汉庭、锦江";');
+    run(
+      '__created[__created.length - 1].dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });',
+    );
+    await tick();
+    await tick();
+    out.prefCapacity = run(`({
+      toasts: __toasts.slice(),
+      closed: __closed,
+      refreshes: __refreshes,
+      value: __created[__created.length - 1].value,
+    })`);
+  }
+  // (d) 置顶 / 归档遇 404（会话已在别处删除）：本地移除幽灵行并刷新
+  {
+    const run404 = async (action, archived) => {
+      const { env, run } = runEnv();
+      run(`
+        document.querySelector = () => null;
+        globalThis.__loads = 0;
+        state.userId = "u1";
+        state.searchQuery = "";
+        state.showArchived = ${archived ? "true" : "false"};
+        state.sessions = [
+          { session_id: "A", pinned: false, archived: ${archived ? "true" : "false"} },
+          { session_id: "B" },
+        ];
+        state.sessionTotal = 2;
+        state.sessionsOffset = 2;
+        state.archivedCount = ${archived ? "1" : "0"};
+        loadSessions = async () => { __loads += 1; return false; };
+        renderHistory = () => {};
+        updateArchivedToggle = () => {};
+      `);
+      const promise = run(
+        action === "pin"
+          ? "togglePin(state.sessions[0])"
+          : "toggleArchive(state.sessions[0])",
+      );
+      const request = await waitRequest(env);
+      request.reject(Object.assign(new Error("会话不存在"), { status: 404 }));
+      await promise;
+      return run(`({
+        loads: __loads,
+        ids: state.sessions.map((item) => item.session_id),
+        total: state.sessionTotal,
+        offset: state.sessionsOffset,
+        archivedCount: state.archivedCount,
+        toasts: __toasts.slice(),
+      })`);
+    };
+    out.pin404 = await run404("pin", false);
+    out.archive404 = await run404("archive", true);
+  }
+  // (e) 重命名遇 404：退岀编辑态、移除幽灵行并提示「已不存在」
+  {
+    const { env, run } = runEnv();
+    run(`
+      state.userId = "u1";
+      state.searchQuery = "";
+      state.sessions = [
+        { session_id: "s1", title: "旧标题" },
+        { session_id: "s2", title: "B" },
+      ];
+      state.sessionTotal = 2;
+      state.sessionsOffset = 2;
+      globalThis.__loads = 0;
+      loadSessions = async () => { __loads += 1; return false; };
+      renderHistory = () => {};
+      globalThis.__created = [];
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag) => {
+        const node = origCreate(tag);
+        __created.push(node);
+        return node;
+      };
+      globalThis.__titleEl = { replaceWith() {}, isConnected: true, focus() {} };
+      globalThis.__item = {
+        querySelector(selector) {
+          return selector === ".hi-title" ? __titleEl : null;
+        },
+        isConnected: true,
+        focus() {},
+      };
+    `);
+    run('startRenameSession(__item, { session_id: "s1", title: "旧标题" })');
+    run(`(() => {
+      const input = __created[__created.length - 1];
+      input.value = "新标题";
+      input.dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });
+    })()`);
+    const request = await waitRequest(env);
+    request.reject(Object.assign(new Error("会话不存在"), { status: 404 }));
+    await tick();
+    out.rename404 = run(`({
+      loads: __loads,
+      ids: state.sessions.map((item) => item.session_id),
+      total: state.sessionTotal,
+      offset: state.sessionsOffset,
+      inputRemoved: __created[__created.length - 1].removed === true,
+      toasts: __toasts.slice(),
+    })`);
+  }
+  // (f) 删除会话成功路径：视图已变（新查询列表不含该行）时不得递减计数
+  {
+    const { env, run } = runEnv();
+    run(`
+      state.userId = "u1";
+      state.busy = false;
+      state.searchQuery = "";
+      state.showArchived = false;
+      state.sessionId = null;
+      state.deletingSessions = new Set();
+      state.sessions = [{ session_id: "S" }, { session_id: "B" }];
+      state.sessionTotal = 2;
+      state.sessionsOffset = 2;
+      globalThis.__loads = 0;
+      clearDeletedSessionView = () => {};
+      renderHistory = () => {};
+      refreshStatus = async () => {};
+      loadSessions = async () => { __loads += 1; return false; };
+    `);
+    const promise = run('deleteSession("S")');
+    // DELETE 在途：用户改了搜索词并完成一次新查询（列表 / 计数属于新查询）
+    run(`
+      state.searchQuery = "q";
+      state.sessions = [{ session_id: "X" }, { session_id: "Y" }, { session_id: "Z" }];
+      state.sessionTotal = 3;
+      state.sessionsOffset = 3;
+    `);
+    const request = await waitRequest(env);
+    request.resolve({ deleted: 1 });
+    await promise;
+    out.deleteAfterViewChange = run(`({
+      ids: state.sessions.map((item) => item.session_id),
+      total: state.sessionTotal,
+      offset: state.sessionsOffset,
+      loads: __loads,
+      toasts: __toasts.slice(),
+    })`);
+  }
+  // (g) 同视图删除成功：行确实在列表里时照常本地校正计数
+  {
+    const { env, run } = runEnv();
+    run(`
+      state.userId = "u1";
+      state.busy = false;
+      state.searchQuery = "";
+      state.showArchived = false;
+      state.sessionId = null;
+      state.deletingSessions = new Set();
+      state.sessions = [{ session_id: "S" }, { session_id: "B" }];
+      state.sessionTotal = 2;
+      state.sessionsOffset = 2;
+      globalThis.__loads = 0;
+      clearDeletedSessionView = () => {};
+      renderHistory = () => {};
+      refreshStatus = async () => {};
+      loadSessions = async () => { __loads += 1; return false; };
+    `);
+    const promise = run('deleteSession("S")');
+    const request = await waitRequest(env);
+    request.resolve({ deleted: 1 });
+    await promise;
+    out.deleteSameView = run(`({
+      ids: state.sessions.map((item) => item.session_id),
+      total: state.sessionTotal,
+      offset: state.sessionsOffset,
+    })`);
+  }
+  // (h) 搜索框清空后回车：失败按 keepCleared 处理，不回滚旧查询词
+  {
+    const { run } = runEnv();
+    run(`
+      state.userId = "u1";
+      state.sessionId = null;
+      state.showArchived = false;
+      state.searchQuery = "北京";
+      state.sessions = [{ session_id: "s-old" }];
+      state.sessionTotal = 1;
+      state.sessionsOffset = 1;
+      state.sessionsLoadedQuery = "北京";
+      state.sessionsLoadedArchived = false;
+      globalThis.__searchCalls = [];
+      loadSessions = (query, options) => {
+        __searchCalls.push({ query, options });
+        return Promise.resolve(false);
+      };
+      setTimeout = () => 0;
+      bindEvents();
+    `);
+    run(
+      'els.historySearch.value = ""; els.historySearch.dispatchEvent({ type: "keydown", key: "Enter", keyCode: 13, isComposing: false });',
+    );
+    out.enterCleared = run(`({
+      calls: __searchCalls.map((call) => ({
+        query: call.query,
+        keepCleared: Boolean(call.options && call.options.keepCleared),
+        reset: Boolean(call.options && call.options.reset),
+      })),
+    })`);
+  }
+  // (i) 行程去重成功后按服务端计划本地对账：收尾刷新失败不留幽灵行
+  {
+    const { run } = runEnv();
+    run(`
+      state.userId = "u1";
+      state.tripEditingId = null;
+      state.tripsExpanded = false;
+      state.tripsAll = [
+        { trip_id: "trip_1", origin: "北京", destination: "上海", start_date: "2026-12-01" },
+        { trip_id: "trip_2", origin: "北京", destination: "杭州", start_date: "2026-12-01" },
+        { trip_id: "trip_3", origin: "北京", destination: "成都", start_date: "2026-12-02" },
+      ];
+      state.tripsAllTotal = 3;
+      state.status = {
+        trip_count: 3,
+        preferences: {},
+        trips: [
+          { trip_id: "trip_1" },
+          { trip_id: "trip_2" },
+          { trip_id: "trip_3" },
+        ],
+      };
+      globalThis.__refreshCalls = 0;
+      refreshStatus = async () => { __refreshCalls += 1; return false; };
+      renderOverview = () => {};
+      bindEvents();
+      globalThis.__pendingReq = [];
+      getJSON = (url, options) => new Promise((resolve, reject) => {
+        __pendingReq.push({ url, options, resolve, reject });
+      });
+    `);
+    run("els.tripsDedupe.click();");
+    await tick();
+    run('__pendingReq[0].resolve({ would_remove: 1, ambiguous_ids: [] });');
+    await tick();
+    run('__pendingReq[1].resolve({ removed: 1, duplicates: [{ trip_id: "trip_2" }] });');
+    for (let i = 0; i < 30; i += 1) {
+      await tick();
+      if (!run("els.tripsDedupe.disabled")) break;
+    }
+    out.tripDedupe = run(`({
+      tripIds: state.status.trips.map((item) => item.trip_id),
+      allIds: state.tripsAll.map((item) => item.trip_id),
+      count: state.status.trip_count,
+      allTotal: state.tripsAllTotal,
+      refreshes: __refreshCalls,
+    })`);
+  }
+  // (j) 行程导入：X-Aligo-Partial 头（文案被改）也按部分写入对账并刷新
+  {
+    const { run } = runEnv();
+    run(`
+      state.userId = "u1";
+      globalThis.__refreshCalls = 0;
+      refreshStatus = async () => { __refreshCalls += 1; return false; };
+      els.memorySheet.hidden = false;
+      getJSON = async (url) => {
+        if (String(url).includes("dry_run=1")) {
+          return { created: 1, updated: 0, skipped: [], warnings: [], format: "csv" };
+        }
+        throw Object.assign(
+          new Error("导入失败：服务端返回了不同的文案"),
+          { status: 503, partial: true, created: 3 },
+        );
+      };
+      decodeImportFile = async () =>
+        "出发地,目的地,出发日期\\n北京,上海,2026-05-01\\n";
+    `);
+    await run("importTripsFromFile({ size: 20 })");
+    out.partialImportHeader = run(`({
+      toasts: __toasts.slice(),
+      refreshes: __refreshCalls,
+    })`);
+  }
+  return out;
+}
+
 async function main() {
   let source = fs.readFileSync(appPath, "utf8");
   const stripped = source.replace(/\ninit\(\);\s*$/, "\n// init() disabled by harness\n");
@@ -9563,6 +9970,8 @@ async function main() {
     payload = await scenarioArchiveRefreshWindow(source);
   } else if (scenario === "versionMismatch") {
     payload = await scenarioVersionMismatch(source);
+  } else if (scenario === "errorSemanticsR111") {
+    payload = await scenarioErrorSemanticsR111(source);
   } else {
     throw new Error(`unknown scenario: ${scenario}`);
   }

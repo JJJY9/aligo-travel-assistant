@@ -1434,6 +1434,57 @@ def test_trip_update_ignores_invalid_legacy_end(monkeypatch):
     print("✓ trip-update 历史脏日期不阻断其它字段更新")
 
 
+def test_trip_update_inverted_legacy_dates_only_blocks_date_changes(monkeypatch):
+    """备份恢复的倒置日期：仅改目的 / 出发地放行；提交日期仍严格校验。
+
+    此前对合并后的历史 start/end 无条件校验，连改 --purpose 都会被拒，
+    与 Web PUT / 存储层 update_trip 的作用域（只复核本次提交的日期）
+    不一致。
+    """
+
+    def make_store():
+        return _UpdateStore(
+            [
+                {
+                    "trip_id": "trip_1",
+                    "origin": "北京",
+                    "destination": "上海",
+                    "start_date": "2026-12-10",
+                    "end_date": "2026-12-01",
+                    "purpose": "出差",
+                }
+            ]
+        )
+
+    for fields in ({"purpose": "会议"}, {"origin": "天津"}):
+        store = make_store()
+        monkeypatch.setattr(
+            storage, "create_long_term_memory", lambda *a, **k: store
+        )
+        code, out = _run_trip_update("u1", "trip_1", fields)
+        assert code == 0, out
+        assert store.updates[-1] == ("trip_1", fields)
+
+    # 提交日期且合并结果仍倒置：拒绝，且不落库
+    for fields in ({"end_date": "2026-12-05"}, {"start_date": "2026-12-12"}):
+        store = make_store()
+        monkeypatch.setattr(
+            storage, "create_long_term_memory", lambda *a, **k: store
+        )
+        code, out = _run_trip_update("u1", "trip_1", fields)
+        assert code == 1 and "不能早于" in out, (fields, out)
+        assert store.updates == []
+
+    # 提交合法返程日期修复倒置：放行
+    store = make_store()
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *a, **k: store
+    )
+    code, out = _run_trip_update("u1", "trip_1", {"end_date": "2026-12-15"})
+    assert code == 0, out
+    print("✓ 倒置历史日期不阻断非日期更新")
+
+
 def test_trip_add_rejects_non_padded_date(monkeypatch):
     """2026-1-1 这类非补零写法绕不过去重，必须按格式错误拒绝。"""
     store = _UpdateStore([])
@@ -1557,6 +1608,7 @@ if __name__ == "__main__":
         test_trip_update_reports_success_when_post_save_read_fails,
         test_trip_update_args_and_dispatch,
         test_trip_update_ignores_invalid_legacy_end,
+        test_trip_update_inverted_legacy_dates_only_blocks_date_changes,
         test_trip_add_rejects_non_padded_date,
     ):
         mp = pytest.MonkeyPatch()

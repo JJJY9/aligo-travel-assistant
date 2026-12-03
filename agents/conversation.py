@@ -662,6 +662,15 @@ class ConversationRuntime:
                 "\n\n> ⚠️ 偏好 / 行程写入记忆失败，可在面板核对或重试："
                 + "、".join(deduped)
             )
+        history_backfill_failed = bool(
+            getattr(self, "_context_history_unavailable", False)
+        )
+        if history_backfill_failed:
+            # 本会话历史读取失败时上下文缺上文：回复不能装作一切正常
+            reply_text += (
+                "\n\n> ⚠️ 本会话历史暂时无法读取，本轮回答可能缺少上文，"
+                "可稍后重试。"
+            )
         # 本轮落库行程与既有行程重叠：与 Web POST/PUT 保存响应同口径提示
         # （对话路径此前静默入库）。字段来自用户数据（目的地可能含换行 /
         # 分隔符），必须中和 + 单行化后才能进入回复（回复还会进下一轮
@@ -701,7 +710,7 @@ class ConversationRuntime:
                 f"\n\n> ⚠️ 新保存的行程与{more}已有行程日期重叠："
                 f"{routes}（可在面板查看，必要时调整日期）"
             )
-        return {
+        payload: dict[str, Any] = {
             "reply": reply_text,
             "agents": agents,
             "usage": usage,
@@ -717,6 +726,10 @@ class ConversationRuntime:
                 else None
             ),
         }
+        if history_backfill_failed:
+            # 结构化降级标记：Web / CLI 可按需提示，而不必解析回复文本
+            payload["context_degraded"] = "history_unavailable"
+        return payload
 
     async def _request_staged_rollback(
         self,
@@ -1278,10 +1291,19 @@ class ConversationRuntime:
         偏好与最近对话的读取会访问 JSON 文件 / Redis，放到线程池执行，
         避免阻塞事件循环。
         """
-        preferences_raw, recent_context = await asyncio.to_thread(
+        preferences_raw, recent_context, history_unavailable = await asyncio.to_thread(
             self._memory_snapshot
         )
+        # 供回调组装处使用：本会话历史回填失败时给用户可见提示并透传
+        # 结构化的降级标记（「读取失败」不能与「确实没有历史」同形）
+        self._context_history_unavailable = history_unavailable
         memory_parts: list[str] = []
+
+        if history_unavailable:
+            memory_parts.append(
+                "【会话历史状态】本会话较早历史暂时无法读取，不要假定用户"
+                "没有上文；如用户提及之前内容，请先请其补充。"
+            )
 
         preferences = (
             visible_preferences(preferences_raw)
@@ -1353,8 +1375,16 @@ class ConversationRuntime:
         messages.append(Msg(name="user", content=user_input, role="user"))
         return messages
 
-    def _memory_snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """同步读取记忆快照（偏好 + 最近对话），供 ``asyncio.to_thread`` 调用。"""
+    def _memory_snapshot(
+        self,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+        """同步读取记忆快照（偏好 + 最近对话），供 ``asyncio.to_thread`` 调用。
+
+        第三个返回值 ``history_unavailable``：短期记忆为空且长期记忆回填
+        本会话历史时读取失败。调用方据此区分「读取失败」与「确实没有
+        历史」，避免把降级上下文当成功且不给用户任何提示。
+        """
+        history_unavailable = False
         get_preferences = getattr(self.memory, "get_preferences", None)
         preferences = (
             get_preferences()
@@ -1391,6 +1421,7 @@ class ConversationRuntime:
                 logger.warning(
                     "回填本会话历史失败，本轮上下文降级: %s", redacted_exc_text(exc)
                 )
+                history_unavailable = True
                 recent = []
             if recent:
                 # 回填必须写回短期记忆：编排器 _prepare_context 直接读
@@ -1462,7 +1493,7 @@ class ConversationRuntime:
                         "回填历史写回短期记忆失败，本轮上下文降级: %s",
                         redacted_exc_text(exc),
                     )
-        return preferences, recent
+        return preferences, recent, history_unavailable
 
     async def _call_with_resilience(
         self,

@@ -630,6 +630,8 @@ def test_ask_survives_memory_snapshot_shape():
     runtime, memory = _make_runtime()
     memory.get_preference = lambda: {}  # type: ignore[method-assign]
     memory.get_recent_context = lambda n_turns=5: []  # type: ignore[method-assign]
+    # 短期为空时回填长期历史：确实没有历史（返回空列表）不是降级
+    memory.get_chat_history = lambda limit=None, session_id=None: []  # type: ignore[method-assign]
 
     async def _no_summary(max_messages=30):
         return ""
@@ -1812,12 +1814,19 @@ def test_backfill_failure_logs_redacted_warning(caplog):
     memory.short_term = _EmptyShortTerm()
     memory.long_term = _FailingLongTerm()
     with caplog.at_level(logging.WARNING, logger="agents.conversation"):
-        asyncio.run(runtime.ask("帮我看下行程"))
+        result = asyncio.run(runtime.ask("帮我看下行程"))
     text = caplog.text
     assert "回填本会话历史失败" in text, text
     assert "S3cr3tPw" not in text, text
     assert "postgresql://***@" in text, text
-    print("✓ 回填失败记脱敏 WARNING")
+    # 读取失败不能与「确实没有历史」同形：结果带结构化降级标记、回复与
+    # 意图上下文都给出用户可见 / 模型可见的缺上文提示
+    assert result["context_degraded"] == "history_unavailable"
+    assert "本会话历史暂时无法读取" in result["reply"]
+    system = runtime.intention_agent.context[0]
+    assert system.role == "system"
+    assert "会话历史状态" in system.content
+    print("✓ 回填失败记脱敏 WARNING 并标记上下文降级")
 
 
 def test_backfill_window_follows_short_term_capacity_and_drops_orphan():
@@ -1989,7 +1998,7 @@ def test_redis_backfill_skipped_while_degraded(monkeypatch):
     monkeypatch.setattr(
         conversation_module, "redis_short_term_available", lambda: False
     )
-    _prefs, recent = runtime._memory_snapshot()
+    _prefs, recent, _degraded = runtime._memory_snapshot()
     assert len(recent) == 2, "回填结果仍用于本轮上下文"
     assert added == [], "Redis 降级期间不能把回填写入故障重放日志"
     # 回填写入影子缓存：编排器 / 子智能体本轮读取短期记忆时也能看到
@@ -2047,7 +2056,7 @@ def test_online_backfill_orders_history_before_concurrent_turn(monkeypatch):
     monkeypatch.setattr(
         conversation_module, "redis_short_term_available", lambda: True
     )
-    _prefs, recent = runtime._memory_snapshot()
+    _prefs, recent, _degraded = runtime._memory_snapshot()
     assert [m["content"] for m in recent] == ["旧问题", "旧回答"]
 
     contents = [

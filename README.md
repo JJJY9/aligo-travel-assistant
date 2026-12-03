@@ -695,6 +695,14 @@ python -m webapp.server            # 安装后也可直接执行 aligo-web
 | GET | `/api/trips` | 历史行程列表（`limit` / `offset` 分页，`order=asc\|desc` 切换记录顺序，`q` 按路线 / 日期 / 目的过滤，`status=active\|upcoming\|past` 按面板状态徽标过滤、`today=YYYY-MM-DD` 指定「今天」（面板传浏览器本地日期，缺省服务器本地日期），附带日期重叠信息；PostgreSQL 配置但不可用时 503，与状态 / 导出 / CLI 同口径，不回退陈旧 JSON） |
 | DELETE | `/api/trips/{id}` | 删除一条历史行程（同步统计与常去目的地） |
 
+> 错误约定：4xx/5xx 响应体统一为 `{"detail": "..."}`。`409` 通过机器可读响应头
+> `X-Aligo-Error-Code` 区分 `capacity`（容量上限，需先删除数据）与
+> `document_conflict`（并发编辑冲突，可刷新后重试）。批量导入 / 恢复 / 去重
+> 部分完成时返回 `503`，并带 `X-Aligo-Partial: 1` 与 `X-Aligo-Created` /
+> `X-Aligo-Updated` / `X-Aligo-Removed` 计数头（客户端不应解析中文 detail 判断
+> 「已写入一部分」）。导入 / 并发槽 / 对话持久化等可重试 `503` 带
+> `Retry-After: 5`，并发编辑冲突 `409` 带 `Retry-After: 1`。
+
 > 说明：短期记忆按会话级管理——进程内实现随服务重启清空，配置 `REDIS_URL` 后由 Redis TTL 控制；长期记忆与历史会话在默认 JSON（`data/memory/`）或 PostgreSQL 中持久化。用户 / 会话 ID 限制为中文、字母、数字、下划线与短横线（避免路径穿越）。服务默认只监听 `127.0.0.1`，按单机演示用途设计。
 
 ---

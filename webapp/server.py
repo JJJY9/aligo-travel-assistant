@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import functools
 import inspect
 import ipaddress
@@ -4905,6 +4906,32 @@ def _open_long_term(
             status_code=_persistence_failure_status(exc),
             detail=_persistence_failure_detail(exc, None),
         ) from exc
+    except OSError as exc:
+        # 数据根不可建 / 只读（错误盘符、父路径是普通文件、权限不足）：
+        # 部署配置问题，重试不会自愈。与聊天路径（_get_session_marked）
+        # 同一文案，给出 ALIGO_DATA_DIR / doctor 排查指引；ConnectionError /
+        # TimeoutError 等瞬时 OSError 仍走下方的通用可重试 503
+        logger.warning(
+            "打开长期记忆失败（%s，OSError）：%s",
+            user_id,
+            _safe_log_text(redact_paths(exc))[:MAX_LOG_TEXT],
+        )
+        if isinstance(
+            exc,
+            (
+                FileExistsError,
+                NotADirectoryError,
+                PermissionError,
+                FileNotFoundError,
+            ),
+        ) or getattr(exc, "errno", None) == errno.EROFS:
+            raise HTTPException(
+                status_code=503,
+                detail=_persistence_failure_detail(
+                    _data_dir_persistence_error(exc), None
+                ),
+            ) from exc
+        raise _storage_failure("存储暂不可用", exc) from exc
     except Exception as exc:  # noqa: BLE001 - 存储故障统一可重试的 503
         logger.warning(
             "打开长期记忆失败（%s）：%s",
@@ -4971,6 +4998,18 @@ _IMPORT_BUSY_PREFIXES = ("另一个导入正在进行",)
 # 配置问题，重试不会自愈，必须给出可执行指引而不是通用「存储暂时不可用」
 _DATA_DIR_PREFIXES = ("数据目录或会话存储不可用",)
 
+# JSON 长期记忆写盘遇到 ENOSPC/EROFS 等永久本地 I/O 失败：同上属部署
+# 问题，重试不会自愈，需要可执行的排查指引
+_DATA_WRITE_PREFIXES = ("长期记忆写盘失败",)
+
+
+def _data_dir_persistence_error(exc: Exception) -> MemoryPersistenceError:
+    """数据根不可建 / 不可写：聊天路径与 _open_long_term 共用的同一条目。"""
+    return MemoryPersistenceError(
+        "数据目录或会话存储不可用（请检查 ALIGO_DATA_DIR 是否可写）："
+        f"{exc}"
+    )
+
 
 def _persistence_failure_detail(
     exc: Exception, request_id: str | None = None
@@ -5011,6 +5050,13 @@ def _persistence_failure_detail(
             "数据目录不可写或会话存储初始化失败（请检查 ALIGO_DATA_DIR "
             f"是否指向可写目录，或运行 doctor 排查）{suffix}"
         )
+    if text.startswith(_DATA_WRITE_PREFIXES):
+        # 磁盘满 / 只读文件系统等永久 I/O 失败：重试不会成功，给出
+        # 可执行指引（不回显 errno 原文与本机路径）
+        return (
+            "数据目录不可写（磁盘空间不足或目录只读），请清理磁盘空间或"
+            f"检查 ALIGO_DATA_DIR 与数据目录权限后重试{suffix}"
+        )
     return f"存储暂时不可用，请稍后再试{suffix}"
 
 
@@ -5043,7 +5089,33 @@ def _capacity_conflict(exc: Exception) -> HTTPException:
     400 只保留给请求内容非法（解析失败、字段非法）。
     """
     logger.warning("容量上限拒绝: %s", redact_paths(exc))
-    return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(
+        status_code=409,
+        detail=str(exc),
+        # 机器可读错误码：容量上限与乐观并发冲突同为 409，前端据此区分
+        # 「先删除数据」与「刷新后重新编辑」
+        headers={"X-Aligo-Error-Code": "capacity"},
+    )
+
+
+def _partial_headers(
+    created: int | None = None,
+    updated: int | None = None,
+    removed: int | None = None,
+) -> dict[str, str]:
+    """批量操作部分成功的机器可读信号（detail 保持原中文文案）。
+
+    客户端不应解析自然语言 detail 判断「已写入一部分」：任何文案调整
+    都会让它们把半份状态当成完全失败（可能丢弃备份或错误处置半份数据）。
+    """
+    headers = {"X-Aligo-Partial": "1"}
+    if created is not None:
+        headers["X-Aligo-Created"] = str(created)
+    if updated is not None:
+        headers["X-Aligo-Updated"] = str(updated)
+    if removed is not None:
+        headers["X-Aligo-Removed"] = str(removed)
+    return headers
 
 
 _COLLECTION_MISSING_MARKERS = (
@@ -5101,6 +5173,20 @@ def _knowledge_unavailable(action: str, exc: Exception) -> HTTPException:
             detail=(
                 "知识库向量维度与当前嵌入模型不一致，请重新运行初始化脚本重建："
                 f"{knowledge_init_command()}"
+            ),
+        )
+    if (
+        "嵌入模型不可用" in lowered
+        or "配置的本地嵌入模型路径不存在" in lowered
+    ):
+        # 嵌入模型缺失 / 文件不完整 / 配置路径错误：永久配置问题，
+        # 不能混进通用「稍后再试」；原始消息可能含本机路径，先脱敏
+        logger.warning("%s失败（嵌入模型不可用）: %s", action, redact_paths(exc))
+        return HTTPException(
+            status_code=503,
+            detail=(
+                redact_paths(str(exc))
+                or "知识库嵌入模型不可用，请检查 RAG_CONFIG['embedding_model']"
             ),
         )
     return _storage_failure(action, exc)
@@ -6587,10 +6673,7 @@ async def _get_session_marked(
         # LongTermMemory 构造期的 mkdir 抛原始 OSError：转成统一的持久化
         # 失败，让两个聊天端点按 503 + 归还限流额度 + 可执行提示处理
         # （此前落到中间件兜底变成通用 500，重试还会耗尽限流额度）
-        raise MemoryPersistenceError(
-            "数据目录或会话存储不可用（请检查 ALIGO_DATA_DIR 是否可写）："
-            f"{exc}"
-        ) from exc
+        raise _data_dir_persistence_error(exc) from exc
 
 
 async def _cancel_turn_with_budget(runtime: Any, task: "asyncio.Task[Any]") -> None:
@@ -7030,6 +7113,7 @@ def create_app(model: Any = None) -> FastAPI:
                     raise HTTPException(
                         status_code=503,
                         detail="导出任务过多，请稍后再试",
+                        headers={"Retry-After": "5"},
                     )
                 try:
                     response = func(*args, **kwargs)
@@ -7976,7 +8060,10 @@ def create_app(model: Any = None) -> FastAPI:
             raise HTTPException(
                 status_code=409,
                 detail=str(exc),
-                headers={"Retry-After": "1"},
+                headers={
+                    "Retry-After": "1",
+                    "X-Aligo-Error-Code": "document_conflict",
+                },
             ) from exc
         except AccountCapacityError as exc:
             raise _capacity_conflict(exc) from exc
@@ -8189,6 +8276,7 @@ def create_app(model: Any = None) -> FastAPI:
                         "重试会跳过已导入内容"
                         f"（请求 ID：{_request_id(request)}）"
                     ),
+                    headers=_partial_headers(created=exc.created),
                 ) from exc
             except Exception as exc:  # noqa: BLE001 - 导入失败统一提示
                 logger.warning("导入知识片段失败: %s", redact_paths(exc))
@@ -8434,6 +8522,7 @@ def create_app(model: Any = None) -> FastAPI:
                         f"偏好条目已达上限（{MAX_PREFERENCE_ENTRIES}），"
                         "请先删除不用的偏好"
                     ),
+                    headers={"X-Aligo-Error-Code": "capacity"},
                 )
             append_value = None
             if payload.append:
@@ -8773,6 +8862,7 @@ def create_app(model: Any = None) -> FastAPI:
             raise HTTPException(
                 status_code=503,
                 detail=_persistence_failure_detail(exc, _request_id(request)),
+                headers={"Retry-After": "5"},
             ) from exc
         try:
             messages = store.get_chat_history(session_id=session_id)
@@ -9643,11 +9733,15 @@ def create_app(model: Any = None) -> FastAPI:
                 await asyncio.to_thread(
                     _refund_rate_limit, state, payload.user_id, request
                 )
+                status = _persistence_failure_status(exc)
                 raise HTTPException(
-                    status_code=_persistence_failure_status(exc),
+                    status_code=status,
                     detail=_persistence_failure_detail(
                         exc, _request_id(request)
                     ),
+                    # 503 文案自称「稍后再试」：与导入 / 锁忙路径同口径
+                    # 给出退避提示；409（聊天条数上限等永久状态）不带
+                    headers={"Retry-After": "5"} if status == 503 else None,
                 ) from exc
             except SessionCapacityError as exc:
                 logger.warning(
@@ -9714,7 +9808,11 @@ def create_app(model: Any = None) -> FastAPI:
                 # 条数硬上限是永久状态：与偏好 / 行程上限同样回 409，
                 # 客户端不能按「稍后重试」处理
                 status = _persistence_failure_status(exc)
-                raise HTTPException(status_code=status, detail=detail) from exc
+                raise HTTPException(
+                    status_code=status,
+                    detail=detail,
+                    headers={"Retry-After": "5"} if status == 503 else None,
+                ) from exc
             except UserFacingError as exc:
                 # 该类异常的消息是给用户看的固定文案（流式路径同样原样返回），
                 # 不能吞成通用 500 丢失「重试」提示；它全部来自服务端 / 上游
@@ -10027,9 +10125,11 @@ def create_app(model: Any = None) -> FastAPI:
                 await asyncio.to_thread(
                     _refund_rate_limit, state, payload.user_id, request
                 )
+                status = _persistence_failure_status(exc)
                 raise HTTPException(
-                    status_code=_persistence_failure_status(exc),
+                    status_code=status,
                     detail=_persistence_failure_detail(exc, rid),
+                    headers={"Retry-After": "5"} if status == 503 else None,
                 ) from exc
             except SessionCapacityError as exc:
                 logger.warning("会话容纳上限（%s）: %s", rid, redact_paths(exc))
@@ -10639,6 +10739,9 @@ def create_app(model: Any = None) -> FastAPI:
                         "可安全重跑"
                         f"（请求 ID：{_request_id(request)}）"
                     ),
+                    headers=_partial_headers(
+                        created=exc.created, updated=exc.updated
+                    ),
                 ) from exc
             except MemoryPersistenceError as exc:
                 # 与 /api/import 同口径：保留「另一个导入正在进行」等用户能
@@ -11064,6 +11167,7 @@ def create_app(model: Any = None) -> FastAPI:
                     raise HTTPException(
                         status_code=503,
                         detail=f"删除过程中失败，已删除 {removed} 条，可重试",
+                        headers=_partial_headers(removed=removed),
                     )
                 return _json_safe_value(
                     {
@@ -12013,6 +12117,9 @@ def create_app(model: Any = None) -> FastAPI:
                             f"{exc.updated} 条更新；重复导入按路线+日期"
                             "去重，可安全重跑"
                             f"（请求 ID：{_request_id(request)}）"
+                        ),
+                        headers=_partial_headers(
+                            created=exc.created, updated=exc.updated
                         ),
                     ) from exc
                 except MemoryPersistenceError as exc:

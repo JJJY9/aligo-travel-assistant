@@ -19,8 +19,9 @@ _MODELS: dict[str, Any] = {}
 # 冷却窗口内直接按上次的失败快速报错
 # 失败摘要只存文本：异常对象持有 traceback，会钉住构造过程中的局部变量
 # （transformers 加载失败时可能是部分权重 / 分词器状态），实例被闩死后
-# 冷却项可能保留到进程结束
-_FAILURES: dict[str, tuple[float, str]] = {}
+# 冷却项可能保留到进程结束。第三项标记该失败是否为永久配置问题
+# （transformers 对本地模型目录的 ValueError），冷却期内按同语义快速失败
+_FAILURES: dict[str, tuple[float, str, bool]] = {}
 _LOAD_FAILURE_COOLDOWN_SEC = 30.0
 # 等待其它线程完成首次加载的上限：嵌入模型是 RAG 的必需依赖（不能像
 # 重排模型那样降级继续），所以给足正常加载时间；但无界等锁会把请求线程
@@ -35,6 +36,22 @@ class EmbeddingLoadingError(RuntimeError):
     瞬时状态：调用方按「知识库正在加载」快速失败即可，不应计入加载
     失败冷却，也不应让调用方永久放弃嵌入。
     """
+
+
+class EmbeddingModelError(RuntimeError):
+    """嵌入模型不可用（模型文件不完整 / 配置错误）：永久状态。
+
+    与瞬时错误（加载中、网络抖动）区分：调用方不应引导用户无限重试，
+    而应提示检查 ``RAG_CONFIG['embedding_model']`` 或重新下载模型。
+    消息固定文案，绝不夹带本机绝对路径（transformers 的原始 ValueError
+    会回显模型目录路径，不能外泄到 Web 响应 / 日志之外的界面）。
+    """
+
+
+_EMBEDDING_MODEL_UNAVAILABLE_MESSAGE = (
+    "嵌入模型不可用（模型文件不完整或配置错误），"
+    "请检查 RAG_CONFIG['embedding_model'] 或重新下载模型"
+)
 
 
 def embedding_dimension(model: Any) -> int | None:
@@ -326,8 +343,12 @@ def get_embedding_model(model_path: str, cache_key: str | None = None) -> Any:
         if model is None:
             failed = _FAILURES.get(key)
             if failed is not None:
-                failed_at, error_text = failed
+                failed_at, error_text, permanent = failed
                 if time.monotonic() - failed_at < _LOAD_FAILURE_COOLDOWN_SEC:
+                    if permanent:
+                        raise EmbeddingModelError(
+                            _EMBEDDING_MODEL_UNAVAILABLE_MESSAGE
+                        )
                     raise RuntimeError(
                         f"嵌入模型加载失败（{error_text}），请稍后重试"
                     )
@@ -338,7 +359,22 @@ def get_embedding_model(model_path: str, cache_key: str | None = None) -> Any:
             try:
                 model = SentenceTransformer(str(model_path))
             except Exception as exc:
-                _FAILURES[key] = (time.monotonic(), str(exc))
+                # 本地模型目录存在但文件不完整 / 配置错误时，transformers
+                # 抛 ValueError（消息含本机绝对路径）：这是永久配置问题，
+                # 转成固定文案的 EmbeddingModelError，不当作「稍后重试」，
+                # 也不让绝对路径随异常文本流向 Web 响应。OSError /
+                # ConnectionError 等瞬时失败保持原样（可重试语义不变）
+                if isinstance(exc, ValueError):
+                    _FAILURES[key] = (time.monotonic(), str(exc), True)
+                    logger.warning(
+                        "嵌入模型配置错误（%s）：%s",
+                        key,
+                        str(exc).replace("\n", " ")[:500],
+                    )
+                    raise EmbeddingModelError(
+                        _EMBEDDING_MODEL_UNAVAILABLE_MESSAGE
+                    ) from exc
+                _FAILURES[key] = (time.monotonic(), str(exc), False)
                 raise
             _MODELS[key] = model
         return model

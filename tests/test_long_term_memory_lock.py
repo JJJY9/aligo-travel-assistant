@@ -124,6 +124,48 @@ def test_save_fsyncs_before_atomic_replace(monkeypatch, tmp_path):
     print("✓ 保存先 fsync 再原子替换")
 
 
+def test_permanent_disk_io_failure_maps_to_data_dir_error(monkeypatch, tmp_path):
+    """磁盘满 / 只读等永久 I/O 失败：带 cause 的可执行 MemoryPersistenceError。
+
+    重试不会自愈，不能压成通用「长期记忆写入失败」再被 Web 当「稍后再试」。
+    """
+    import errno
+
+    memory = LongTermMemory("diskfull", str(tmp_path))
+    memory.save_preference("home_location", "北京")
+
+    def boom(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("context.long_term_memory.os.replace", boom)
+    with pytest.raises(MemoryPersistenceError) as excinfo:
+        memory.save_preference("home_location", "上海")
+    assert "长期记忆写盘失败" in str(excinfo.value)
+    assert "磁盘空间不足或目录只读" in str(excinfo.value)
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, OSError) and cause.errno == errno.ENOSPC
+    # 原子写失败不破坏既有主文件：旧值仍可读
+    reopened = LongTermMemory("diskfull", str(tmp_path))
+    assert reopened.get_preference("home_location") == "北京"
+    print("✓ 永久磁盘 I/O 失败映射为数据目录错误")
+
+
+def test_shared_access_violation_stays_transient(monkeypatch, tmp_path):
+    """EACCES 共享冲突是瞬时占用：仍是通用写入失败，不误报永久磁盘故障。"""
+    import errno
+
+    memory = LongTermMemory("eacces", str(tmp_path))
+
+    def boom(src, dst):
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    monkeypatch.setattr("context.long_term_memory.os.replace", boom)
+    with pytest.raises(MemoryPersistenceError) as excinfo:
+        memory.save_preference("home_location", "北京")
+    assert str(excinfo.value) == "长期记忆写入失败"
+    print("✓ EACCES 仍按瞬时失败处理")
+
+
 def test_save_failure_logs_redacted_traceback(monkeypatch, tmp_path, caplog):
     """落盘失败是 _persist 无 cause 异常的唯一诊断来源：脱敏 traceback 必须保留。"""
     import logging
