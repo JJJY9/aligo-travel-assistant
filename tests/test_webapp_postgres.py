@@ -872,6 +872,76 @@ def test_export_snapshot_retries_after_connection_rebuild(monkeypatch):
         store.close()
 
 
+def test_pg_indexes_point_lookups_and_rollback_predicate():
+    """真实 PG：索引覆盖到位、会话点查与导入回滚（含 NULL 会话）语义正确。
+
+    覆盖本轮新增的 (user_id, session_id, id) / INCLUDE 覆盖索引、跨会话
+    总结窗口 CTE、单会话标题 / 置顶 / 归档点查与可索引的空安全谓词。
+    """
+    user_id = f"webpg-index-{uuid.uuid4().hex[:8]}"
+    store = PostgresLongTermMemory(user_id, TEST_POSTGRES_DSN)
+    try:
+        rows = store._fetchall(
+            "SELECT c.relname, i.indisvalid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = ANY(%s)",
+            (
+                [
+                    "idx_aligo_chat_user_session_id",
+                    "idx_aligo_chat_user_created_session",
+                    "idx_aligo_pinned_user_time",
+                    "idx_aligo_archived_user_time",
+                ],
+            ),
+        )
+        valid = {name: ok for name, ok in rows}
+        for name in (
+            "idx_aligo_chat_user_session_id",
+            "idx_aligo_chat_user_created_session",
+            "idx_aligo_pinned_user_time",
+            "idx_aligo_archived_user_time",
+        ):
+            assert valid.get(name) is True, rows
+        # 无重复 trip_id 的正常库：唯一索引存在（有重复时退化为 lookup 索引）
+        trip_rows = store._fetchall(
+            "SELECT c.relname FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname IN (%s, %s)",
+            ("idx_aligo_trips_user_trip", "idx_aligo_trips_user_trip_lookup"),
+        )
+        assert trip_rows, "trip_id 唯一索引或退化覆盖索引必须存在"
+
+        store.add_chat_message("user", "会话一", "s1")
+        store.add_chat_message("user", "会话二", "s2")
+        store.add_chat_message("user", "旧无会话", None)
+        window = store.get_chat_history(limit=10, exclude_session_id="s1")
+        # 升序（created_at, id）：s2 先插入、NULL 会话消息最后插入
+        assert [m["content"] for m in window] == ["会话二", "旧无会话"], window
+
+        assert store.delete_imported_messages(
+            [{"session_id": None, "role": "user", "content": "旧无会话"}]
+        ) == 1
+        assert all(
+            m["content"] != "旧无会话" for m in store.get_chat_history()
+        ), "NULL 会话的导入回滚必须精确命中所属行"
+
+        store.set_session_title("s1", "自定义标题")
+        store.set_session_pinned("s1", True)
+        store.set_session_archived("s1", True)
+        assert store.get_session_title("s1") == "自定义标题"
+        assert store.get_session_title("s2") == ""
+        assert store.is_session_pinned("s1") is True
+        assert store.is_session_pinned("s2") is False
+        assert store.is_session_archived("s1") is True
+        assert store.is_session_archived("s2") is False
+        print("✓ PG 索引覆盖、会话点查与导入回滚空安全谓词")
+    finally:
+        try:
+            store.delete_all()
+        finally:
+            store.close()
+
+
 _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_webapp_with_postgres_backend": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
     "test_advisory_lock_reacquired_after_reconnect": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
@@ -888,6 +958,7 @@ _DIRECT_RUN_SKIP: dict[str, str] = {
     "test_advisory_lock_serializes_threads_on_same_instance": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
     "test_export_snapshot_retries_after_connection_rebuild": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
     "test_postgres_preference_expect_ignores_blank_list_items": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
+    "test_pg_indexes_point_lookups_and_rollback_predicate": "需要真实 PostgreSQL（TEST_POSTGRES_DSN）",
 }
 
 if __name__ == "__main__":

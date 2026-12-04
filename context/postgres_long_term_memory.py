@@ -268,6 +268,13 @@ _SCHEMA_LOCK = threading.Lock()
 # 会话构建线程池（6 个 worker）逐个钉住
 _SCHEMA_SKIP_UNTIL: dict[str, float] = {}
 _SCHEMA_SKIP_SEC = 30.0
+# 索引就绪与建表就绪分开：索引 DDL 失败（CONCURRENTLY 中断 / 历史重复
+# trip_id / 5s 等锁超时）不阻止后端启用，但也不能把 DSN 永久标记为索引
+# 已建——Web 单进程常驻数周，失败后必须按退避在进程内重试，否则会话 /
+# 删除 / 导入回滚路径会长期没有覆盖索引（逐行回堆，随规模退化）
+_INDEXES_READY: set[str] = set()
+_INDEX_RETRY_AFTER: dict[str, float] = {}
+_INDEX_RETRY_SEC = 300.0
 # 多实例同时首次启动时串行化建表（跨进程）；滚动发布中旧实例不持此锁，
 # 目录竞争错误按「对象已存在」容忍并重试一次
 _SCHEMA_ADVISORY_LOCK = "aligo:schema_ddl"
@@ -367,6 +374,11 @@ CREATE INDEX IF NOT EXISTS idx_aligo_trips_user ON aligo_trips (user_id, id);
 CREATE TABLE IF NOT EXISTS aligo_trip_counters (
     user_id TEXT PRIMARY KEY,
     last_number BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS aligo_message_counters (
+    user_id TEXT PRIMARY KEY,
+    total BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS aligo_chat_messages (
@@ -536,7 +548,11 @@ class PostgresLongTermMemory:
         """
         key = self.dsn
         if key in _SCHEMA_READY:
-            return
+            if key in _INDEXES_READY:
+                return
+            if _INDEX_RETRY_AFTER.get(key, 0.0) > time.monotonic():
+                # 索引建失败后的退避窗口：跳过路径必须 O(1)，到期后只重试索引
+                return
         if not _SCHEMA_LOCK.acquire(timeout=_SCHEMA_LOCK_WAIT_SEC):
             # 另一线程正在执行整批 DDL（含 CREATE INDEX CONCURRENTLY）：
             # 重连 / 漂移路径持着实例连接锁排队，不能无限等这把进程锁。
@@ -544,7 +560,18 @@ class PostgresLongTermMemory:
             _SCHEMA_SKIP_UNTIL[key] = time.monotonic() + _SCHEMA_SKIP_SEC
             return
         try:
+            if key in _SCHEMA_READY and key in _INDEXES_READY:
+                return
             if key in _SCHEMA_READY:
+                # 表结构已就绪、索引未就绪：只重试索引 DDL，不重跑建表 /
+                # 加列（ACCESS EXCLUSIVE 锁不能进入启动 / 会话构造路径）
+                if _INDEX_RETRY_AFTER.get(key, 0.0) > time.monotonic():
+                    return
+                if self._retry_indexes():
+                    _INDEXES_READY.add(key)
+                    _INDEX_RETRY_AFTER.pop(key, None)
+                else:
+                    _INDEX_RETRY_AFTER[key] = time.monotonic() + _INDEX_RETRY_SEC
                 return
             if _SCHEMA_SKIP_UNTIL.get(key, 0.0) > time.monotonic():
                 # 上一次等锁超时跳过了 DDL：退避窗口内直接返回，避免每个
@@ -553,6 +580,11 @@ class PostgresLongTermMemory:
             # 等锁超时跳过 DDL 时不标记完成：下次构造重试
             if self._create_schema():
                 _SCHEMA_READY.add(key)
+                if getattr(self, "_indexes_ok", True):
+                    _INDEXES_READY.add(key)
+                    _INDEX_RETRY_AFTER.pop(key, None)
+                else:
+                    _INDEX_RETRY_AFTER[key] = time.monotonic() + _INDEX_RETRY_SEC
             else:
                 _SCHEMA_SKIP_UNTIL[key] = time.monotonic() + _SCHEMA_SKIP_SEC
         finally:
@@ -707,78 +739,7 @@ class PostgresLongTermMemory:
                                 "（下次构造重试）"
                             )
                             return False
-                        try:
-                            # 历史库可能已有重复 trip_id，建索引失败只记录，不阻止后端启用
-                            cursor.execute(
-                                "CREATE UNIQUE INDEX IF NOT EXISTS idx_aligo_trips_user_trip "
-                                "ON aligo_trips (user_id, trip_id)"
-                            )
-                        except Exception as exc:  # noqa: BLE001 - 仅提示，写入仍有 advisory lock 保护
-                            logger.warning(
-                                "无法创建 trip_id 唯一索引: %s",
-                                _safe_log_text(redact_secret(exc))
-                            )
-                        try:
-                            # 读取按 created_at 排序（恢复的旧消息 created_at
-                            # 很旧、id 最大）。CONCURRENTLY 不阻塞并发写入；
-                            # 构建失败只记录（读取仍正确、全量排序稍慢），
-                            # 下次启动重试。上次中断可能留下无效索引，先清理。
-                            cursor.execute(
-                                "SELECT i.indisvalid FROM pg_index i "
-                                "JOIN pg_class c ON c.oid = i.indexrelid "
-                                "WHERE c.relname = %s",
-                                ("idx_aligo_chat_user_created",),
-                            )
-                            index_row = cursor.fetchone()
-                            if index_row is not None and not index_row[0]:
-                                cursor.execute(
-                                    "DROP INDEX CONCURRENTLY IF EXISTS "
-                                    "idx_aligo_chat_user_created"
-                                )
-                            cursor.execute(
-                                "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
-                                "idx_aligo_chat_user_created "
-                                "ON aligo_chat_messages (user_id, created_at, id)"
-                            )
-                        except Exception as exc:  # noqa: BLE001 - 仅影响读取性能
-                            logger.warning(
-                                "无法创建消息时间索引（读取会稍慢）: %s",
-                                _safe_log_text(redact_secret(exc)),
-                            )
-                        try:
-                            # 会话级操作（详情 / 删除 / 编辑末条 / 改名 / 置顶 /
-                            # 归档）都按 user_id + session_id 过滤：没有该索引时
-                            # 只能先走 (user_id,...) 索引再逐行回堆取 session_id
-                            # 过滤，等于每次扫一遍该用户的全部消息（接近导入
-                            # 上限的账号要数十到近两百毫秒）。CONCURRENTLY 不阻塞
-                            # 并发写入；构建失败只记录、下次构造重试，中断留下
-                            # 的无效索引先清理
-                            cursor.execute(
-                                "SELECT i.indisvalid FROM pg_index i "
-                                "JOIN pg_class c ON c.oid = i.indexrelid "
-                                "WHERE c.relname = %s",
-                                ("idx_aligo_chat_user_session",),
-                            )
-                            session_index_row = cursor.fetchone()
-                            if (
-                                session_index_row is not None
-                                and not session_index_row[0]
-                            ):
-                                cursor.execute(
-                                    "DROP INDEX CONCURRENTLY IF EXISTS "
-                                    "idx_aligo_chat_user_session"
-                                )
-                            cursor.execute(
-                                "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
-                                "idx_aligo_chat_user_session "
-                                "ON aligo_chat_messages "
-                                "(user_id, session_id, created_at, id)"
-                            )
-                        except Exception as exc:  # noqa: BLE001 - 仅影响会话读取性能
-                            logger.warning(
-                                "无法创建消息会话索引（会话读取会稍慢）: %s",
-                                _safe_log_text(redact_secret(exc)),
-                            )
+                        self._indexes_ok = self._create_indexes(cursor)
                     finally:
                         with contextlib.suppress(Exception):
                             cursor.execute(
@@ -789,6 +750,176 @@ class PostgresLongTermMemory:
                 with contextlib.suppress(Exception):
                     cursor.execute("SET lock_timeout = 3000")
         return True
+
+    def _retry_indexes(self) -> bool:
+        """表结构已就绪、索引未就绪时只重试索引 DDL。
+
+        不重跑 ``CREATE TABLE`` / ``ALTER TABLE``（ACCESS EXCLUSIVE 锁不能
+        进入启动 / 会话构造路径）；索引批次与首次建表共用同一 advisory
+        lock 与 5 秒等锁预算，拿不到锁按未就绪返回、退避窗口后再试。
+        """
+        with self._conn.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '5s'")
+            locked = False
+            try:
+                try:
+                    cursor.execute(
+                        "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                        (_SCHEMA_ADVISORY_LOCK,),
+                    )
+                    locked = True
+                except Exception as exc:  # noqa: BLE001 - 等锁超时不能拖垮后端
+                    logger.warning(
+                        "等待索引重建锁超时，稍后重试: %s",
+                        _safe_log_text(redact_secret(exc)),
+                    )
+                    return False
+                if not locked:
+                    return False
+                return self._create_indexes(cursor)
+            finally:
+                if locked:
+                    with contextlib.suppress(Exception):
+                        cursor.execute(
+                            "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
+                            (_SCHEMA_ADVISORY_LOCK,),
+                        )
+                with contextlib.suppress(Exception):
+                    cursor.execute("SET lock_timeout = 3000")
+
+    def _create_indexes(self, cursor: Any) -> bool:
+        """创建查询覆盖所需的索引；返回全部索引是否可用。
+
+        调用方必须已持有 schema advisory lock 并设置好 lock_timeout。
+        单个索引失败只告警并标记未就绪，由 ``_ensure_schema`` 的退避重试
+        在进程内稍后再试（CONCURRENTLY 中断留下的无效索引先删除）。
+        """
+        ok = True
+
+        def drop_invalid(name: str) -> None:
+            cursor.execute(
+                "SELECT i.indisvalid FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = %s",
+                (name,),
+            )
+            row = cursor.fetchone()
+            if row is not None and not row[0]:
+                cursor.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+
+        def create(name: str, definition: str) -> bool:
+            nonlocal ok
+            try:
+                # CONCURRENTLY 不阻塞并发写入；构建失败只记录（读取仍正确、
+                # 可能稍慢），退避窗口后在进程内重试
+                drop_invalid(name)
+                cursor.execute(
+                    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} {definition}"
+                )
+                return True
+            except Exception as exc:  # noqa: BLE001 - 仅影响读取性能
+                logger.warning(
+                    "无法创建索引 %s（读取会稍慢）: %s",
+                    name,
+                    _safe_log_text(redact_secret(exc)),
+                )
+                ok = False
+                return False
+
+        # 历史库可能已有重复 trip_id：唯一索引建不起来时退化为非唯一
+        # 覆盖索引（去重正确性由 advisory lock 保证，索引只服务查询）
+        try:
+            cursor.execute(
+                "SELECT i.indisvalid FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = %s",
+                ("idx_aligo_trips_user_trip",),
+            )
+            trip_index = cursor.fetchone()
+        except Exception as exc:  # noqa: BLE001 - 目录查询失败按未建处理
+            trip_index = None
+            logger.warning(
+                "无法确认 trip_id 索引状态（尝试重建）: %s",
+                _safe_log_text(redact_secret(exc)),
+            )
+        if not (trip_index is not None and trip_index[0]):
+            if trip_index is not None:
+                # 上次 CONCURRENTLY 中断留下的无效唯一索引：同名
+                # IF NOT EXISTS 不会重建，先删掉再按重复情况选择索引
+                try:
+                    cursor.execute(
+                        "DROP INDEX CONCURRENTLY IF EXISTS "
+                        "idx_aligo_trips_user_trip"
+                    )
+                except Exception as exc:  # noqa: BLE001 - 删除失败按未就绪
+                    logger.warning(
+                        "无法清理无效 trip_id 索引: %s",
+                        _safe_log_text(redact_secret(exc)),
+                    )
+                    ok = False
+            has_duplicates = False
+            try:
+                cursor.execute(
+                    "SELECT EXISTS (SELECT 1 FROM aligo_trips "
+                    "GROUP BY user_id, trip_id HAVING count(*) > 1)"
+                )
+                row = cursor.fetchone()
+                has_duplicates = bool(row and row[0])
+            except Exception:  # noqa: BLE001 - 探测失败按无重复处理
+                has_duplicates = False
+            if has_duplicates:
+                create(
+                    "idx_aligo_trips_user_trip_lookup",
+                    "ON aligo_trips (user_id, trip_id, id)",
+                )
+            else:
+                try:
+                    cursor.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "idx_aligo_trips_user_trip "
+                        "ON aligo_trips (user_id, trip_id)"
+                    )
+                except Exception as exc:  # noqa: BLE001 - 仅提示，写入仍有 advisory lock 保护
+                    logger.warning(
+                        "无法创建 trip_id 唯一索引: %s",
+                        _safe_log_text(redact_secret(exc))
+                    )
+                    ok = False
+
+        # 读取按 created_at 排序（恢复的旧消息 created_at 很旧、id 最大）
+        create(
+            "idx_aligo_chat_user_created",
+            "ON aligo_chat_messages (user_id, created_at, id)",
+        )
+        # 跨会话总结用 session_id IS DISTINCT FROM 排除当前会话：DistinctExpr
+        # 不能作索引条件，INCLUDE 后「取 id 窗口」的子查询可 index-only
+        create(
+            "idx_aligo_chat_user_created_session",
+            "ON aligo_chat_messages (user_id, created_at, id) "
+            "INCLUDE (session_id)",
+        )
+        # 会话级操作（详情 / 删除 / 编辑末条 / 改名 / 置顶 / 归档）都按
+        # user_id + session_id 过滤：缺索引时每次扫一遍该用户全部消息
+        create(
+            "idx_aligo_chat_user_session",
+            "ON aligo_chat_messages (user_id, session_id, created_at, id)",
+        )
+        # 导入回滚按会话删「最旧 N 条」并按 id 排序：会话内 id 顺序直接
+        # 由索引提供，避免又走 (user_id, id) 用户级扫描后排序
+        create(
+            "idx_aligo_chat_user_session_id",
+            "ON aligo_chat_messages (user_id, session_id, id)",
+        )
+        # 置顶 / 归档列表按时间排序：主键不提供 pinned_at / archived_at 顺序
+        create(
+            "idx_aligo_pinned_user_time",
+            "ON aligo_pinned_sessions (user_id, pinned_at, session_id)",
+        )
+        create(
+            "idx_aligo_archived_user_time",
+            "ON aligo_archived_sessions (user_id, archived_at, session_id)",
+        )
+        return ok
 
     def _execute(
         self, sql: str, params: tuple | None = None, replay_safe: bool = True
@@ -898,6 +1029,8 @@ class PostgresLongTermMemory:
         if not key:
             return
         _SCHEMA_READY.discard(key)
+        _INDEXES_READY.discard(key)
+        _INDEX_RETRY_AFTER.pop(key, None)
         _TRIP_UID_COLUMN_READY.discard(key)
         _SCHEMA_SKIP_UNTIL.pop(key, None)
         # 表结构 / 数据被外部替换后，包裹行可能重新出现：清掉该 DSN 的
@@ -1678,6 +1811,57 @@ class PostgresLongTermMemory:
     def add_airline(self, airline: str) -> None:
         self._append_locked("airlines", airline)
 
+    # ---------- 消息计数（总量上限校验的 O(1) 维护） ----------
+
+    def _message_count_locked(self, cursor: Any) -> int:
+        """当前用户消息总数（调用方必须已持有 chat_messages 用户锁）。
+
+        计数器行缺失（首次部署 / 清空历史后）时用一次精确 COUNT 惰性回填；
+        之后的写入只做主键点查，不再每回合全用户 COUNT。所有插入 / 删除
+        都在同一事务、同一用户锁内提交或回滚，计数不会与行分叉，也不会有
+        「行在、计数不在」的中间态。
+        """
+        cursor.execute(
+            "SELECT total FROM aligo_message_counters WHERE user_id = %s",
+            (self.user_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            cursor.execute(
+                "INSERT INTO aligo_message_counters (user_id, total) "
+                "SELECT %s, COUNT(*) FROM aligo_chat_messages "
+                "WHERE user_id = %s ON CONFLICT (user_id) DO NOTHING",
+                (self.user_id, self.user_id),
+            )
+            cursor.execute(
+                "SELECT total FROM aligo_message_counters WHERE user_id = %s",
+                (self.user_id,),
+            )
+            row = cursor.fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def _message_count_exact_locked(self, cursor: Any) -> int:
+        """精确 COUNT 并顺带校正计数器（只在写入将跨越上限时调用）。"""
+        cursor.execute(
+            "SELECT COUNT(*) FROM aligo_chat_messages WHERE user_id = %s",
+            (self.user_id,),
+        )
+        row = cursor.fetchone()
+        exact = int(row[0] or 0) if row else 0
+        cursor.execute(
+            "UPDATE aligo_message_counters SET total = %s WHERE user_id = %s",
+            (exact, self.user_id),
+        )
+        return exact
+
+    def _message_count_add_locked(self, cursor: Any, delta: int) -> None:
+        """按本次实际写入 / 删除条数调整计数器（GREATEST 防止变负）。"""
+        cursor.execute(
+            "UPDATE aligo_message_counters SET total = GREATEST(total + %s, 0) "
+            "WHERE user_id = %s",
+            (delta, self.user_id),
+        )
+
     # ---------- 对话历史 ----------
 
     def add_chat_message(
@@ -1702,15 +1886,13 @@ class PostgresLongTermMemory:
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
-                cursor.execute(
-                    "SELECT COUNT(*) FROM aligo_chat_messages "
-                    "WHERE user_id = %s",
-                    (self.user_id,),
-                )
-                total_row = cursor.fetchone()
-                total = int(total_row[0] or 0) if total_row else 0
+                total = self._message_count_locked(cursor)
                 # 只拦「导入前未越限、本次会推过上限」的写入：已越限的
-                # 历史账号不再被永久拒绝，与导入侧按轴基线豁免一致
+                # 历史账号不再被永久拒绝，与导入侧按轴基线豁免一致。
+                # 计数器可能滞后（历史版本 / 手工改库）：将跨越上限时
+                # 用精确 COUNT 校正后再判定
+                if total + 1 > _MAX_MESSAGES:
+                    total = self._message_count_exact_locked(cursor)
                 if total <= _MAX_MESSAGES and total + 1 > _MAX_MESSAGES:
                     raise MemoryPersistenceError(
                         f"聊天消息总数已达上限 {_MAX_MESSAGES}，"
@@ -1739,6 +1921,7 @@ class PostgresLongTermMemory:
                         "VALUES (%s, %s, %s, %s)",
                         (self.user_id, role, content, session_id),
                     )
+                self._message_count_add_locked(cursor, 1)
 
         self._run_with_retry(run, replay_safe=False)
 
@@ -1806,15 +1989,12 @@ class PostgresLongTermMemory:
                 )
                 from utils.user_import import _MAX_MESSAGES
 
-                cursor.execute(
-                    "SELECT COUNT(*) FROM aligo_chat_messages "
-                    "WHERE user_id = %s",
-                    (self.user_id,),
-                )
-                total_row = cursor.fetchone()
-                total = int(total_row[0] or 0) if total_row else 0
+                total = self._message_count_locked(cursor)
                 # 写入层硬上限（与批量恢复同口径）：每轮两条，合计越限后
-                # /api/export 会永久 413，账号再也导不出可恢复的备份
+                # /api/export 会永久 413，账号再也导不出可恢复的备份；
+                # 将跨越上限时先用精确 COUNT 校正可能滞后的计数器
+                if total + 2 > _MAX_MESSAGES:
+                    total = self._message_count_exact_locked(cursor)
                 if total <= _MAX_MESSAGES and total + 2 > _MAX_MESSAGES:
                     raise MemoryPersistenceError(
                         f"聊天消息总数已达上限 {_MAX_MESSAGES}，"
@@ -1856,6 +2036,7 @@ class PostgresLongTermMemory:
                         ),
                     ],
                 )
+                self._message_count_add_locked(cursor, 2)
             return True
 
         return bool(self._run_with_import_wait_retry(run))
@@ -1980,14 +2161,11 @@ class PostgresLongTermMemory:
                 attempts["previous_kept"] = len(kept)
                 from utils.user_import import _MAX_MESSAGES
 
-                cursor.execute(
-                    "SELECT COUNT(*) FROM aligo_chat_messages "
-                    "WHERE user_id = %s",
-                    (self.user_id,),
-                )
-                total_row = cursor.fetchone()
-                total = int(total_row[0] or 0) if total_row else 0
-                # 写入层硬上限：合计越限后 /api/export 会永久 413
+                total = self._message_count_locked(cursor)
+                # 写入层硬上限：合计越限后 /api/export 会永久 413。
+                # 将跨越上限时先用精确 COUNT 校正可能滞后的计数器
+                if total + len(kept) > _MAX_MESSAGES:
+                    total = self._message_count_exact_locked(cursor)
                 if (
                     total <= _MAX_MESSAGES
                     and total + len(kept) > _MAX_MESSAGES
@@ -2011,6 +2189,7 @@ class PostgresLongTermMemory:
                     "VALUES (%s, %s, %s, %s, %s)",
                     [(self.user_id, *row) for row in rows],
                 )
+                self._message_count_add_locked(cursor, len(rows))
                 by_session: dict[str, int] = {}
                 for message in kept:
                     sid = message.get("session_id")
@@ -2070,16 +2249,32 @@ class PostgresLongTermMemory:
                     (f"aligo:chat_messages:{self.user_id}",),
                 )
                 for (session_id, role, content), count in groups.items():
+                    # 空安全等值拆成可索引形式：IS NOT DISTINCT FROM 生成
+                    # DistinctExpr，不能作为 btree 索引条件，会话索引失效后
+                    # 每组删除都退化为该用户全量消息扫描（导入回滚在写锁内，
+                    # 组数 × 消息数放大）。NULL 会话单独走 IS NULL
+                    if session_id is None:
+                        session_clause = "session_id IS NULL"
+                        params: tuple[Any, ...] = (
+                            self.user_id,
+                            role,
+                            content,
+                            count,
+                        )
+                    else:
+                        session_clause = "session_id = %s"
+                        params = (self.user_id, session_id, role, content, count)
                     cursor.execute(
                         "DELETE FROM aligo_chat_messages WHERE id IN ("
                         " SELECT id FROM aligo_chat_messages"
-                        " WHERE user_id = %s"
-                        " AND session_id IS NOT DISTINCT FROM %s"
+                        f" WHERE user_id = %s AND {session_clause}"
                         " AND role = %s AND content = %s"
                         " ORDER BY id LIMIT %s)",
-                        (self.user_id, session_id, role, content, count),
+                        params,
                     )
                     removed += cursor.rowcount or 0
+                if removed:
+                    self._message_count_add_locked(cursor, -removed)
             return removed
 
         rollback = int(self._run_with_retry(run, replay_safe=False) or 0)
@@ -2147,12 +2342,31 @@ class PostgresLongTermMemory:
             # 用数据库 now() 会让 DB 主机时钟落后超过容差时把真实新消息
             # 全判为未来（远端库 / VM 快照恢复 / 时钟漂移）
             cutoff = datetime.now().astimezone() + FUTURE_SKEW
-            rows = self._fetchall(
-                "SELECT role, content, session_id, created_at FROM aligo_chat_messages "
-                f"WHERE {where} AND created_at <= %s "
-                "ORDER BY created_at DESC, id DESC LIMIT %s",
-                (*params, cutoff, limit),
-            )
+            if exclude_session_id:
+                # 跨会话总结每轮用 session_id IS DISTINCT FROM 排除当前
+                # 会话：DistinctExpr 不能作索引条件，直接取正文会让每行
+                # 回堆。先用只含 id / created_at 的物化 CTE 截窗口
+                # （INCLUDE (session_id) 覆盖索引可 index-only），再按
+                # 主键回查窗口内的 50 行正文；谓词与排序完全不变
+                rows = self._fetchall(
+                    "WITH window_rows AS MATERIALIZED ("
+                    " SELECT id, created_at FROM aligo_chat_messages "
+                    f"WHERE {where} AND created_at <= %s "
+                    "ORDER BY created_at DESC, id DESC LIMIT %s"
+                    ") "
+                    "SELECT m.role, m.content, m.session_id, m.created_at "
+                    "FROM aligo_chat_messages m "
+                    "JOIN window_rows w ON w.id = m.id "
+                    "ORDER BY w.created_at DESC, w.id DESC",
+                    (*params, cutoff, limit),
+                )
+            else:
+                rows = self._fetchall(
+                    "SELECT role, content, session_id, created_at FROM aligo_chat_messages "
+                    f"WHERE {where} AND created_at <= %s "
+                    "ORDER BY created_at DESC, id DESC LIMIT %s",
+                    (*params, cutoff, limit),
+                )
             rows = list(reversed(rows))
         else:
             # 按时间排序而不是插入顺序：备份恢复会把旧消息以旧 created_at
@@ -2227,6 +2441,8 @@ class PostgresLongTermMemory:
                     (self.user_id, session_id),
                 )
                 removed = cursor.rowcount or 0
+                if removed:
+                    self._message_count_add_locked(cursor, -removed)
                 cursor.execute(
                     "DELETE FROM aligo_session_titles "
                     "WHERE user_id = %s AND session_id = %s",
@@ -2395,6 +2611,8 @@ class PostgresLongTermMemory:
                     ),
                 )
                 removed = cursor.rowcount or 0
+                if removed:
+                    self._message_count_add_locked(cursor, -removed)
                 # 会话消息已被删空时同步清理标题 / 置顶 / 归档标记。清理
                 # 无条件执行（语句自带 NOT EXISTS，会话仍有消息时是 no-op）：
                 # 即使 DELETE 影响 0 行（并发已删），标记也不该残留
@@ -2940,6 +3158,19 @@ class PostgresLongTermMemory:
         )
         return {session_id: title for session_id, title in rows}
 
+    def get_session_title(self, session_id: str) -> str:
+        """单会话自定义标题（主键点查）；无自定义标题返回空串。
+
+        会话详情 / 改标题 / 导出每请求只关心一个会话：全量取标题表再
+        字典查找在会话多的账号上白读整表。
+        """
+        row = self._fetchone(
+            "SELECT title FROM aligo_session_titles "
+            "WHERE user_id = %s AND session_id = %s",
+            (self.user_id, session_id),
+        )
+        return str(row[0]) if row else ""
+
     @_session_meta_guard
     def set_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """置顶 / 取消置顶会话。返回会话是否存在。"""
@@ -2977,6 +3208,15 @@ class PostgresLongTermMemory:
             (self.user_id,),
         )
         return [row[0] for row in rows]
+
+    def is_session_pinned(self, session_id: str) -> bool:
+        """单会话是否置顶（主键点查）。"""
+        row = self._fetchone(
+            "SELECT 1 FROM aligo_pinned_sessions "
+            "WHERE user_id = %s AND session_id = %s LIMIT 1",
+            (self.user_id, session_id),
+        )
+        return row is not None
 
     @_session_meta_guard
     def set_session_archived(self, session_id: str, archived: bool) -> bool:
@@ -3019,6 +3259,15 @@ class PostgresLongTermMemory:
             (self.user_id,),
         )
         return [row[0] for row in rows]
+
+    def is_session_archived(self, session_id: str) -> bool:
+        """单会话是否归档（主键点查）。"""
+        row = self._fetchone(
+            "SELECT 1 FROM aligo_archived_sessions "
+            "WHERE user_id = %s AND session_id = %s LIMIT 1",
+            (self.user_id, session_id),
+        )
+        return row is not None
 
     # ---------- 历史行程 ----------
 
@@ -3138,6 +3387,8 @@ class PostgresLongTermMemory:
             # 路线字段同样按存储身份口径（CRLF / CR → LF）归一后比较，否则
             # 换行写法不同的同一趟行程会被重复插入；城市行政后缀由
             # _trip_route_key_candidates 以 IN 变体覆盖存量行
+            dest_key = normalize_identity_text(destination)
+            origin_key = normalize_identity_text(origin)
             candidates = self._fetchall(
                 "SELECT id, trip_id, start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
@@ -3148,13 +3399,9 @@ class PostgresLongTermMemory:
                 (
                     self.user_id,
                     _TRIP_ROUTE_CONTROL_CHARS,
-                    *_trip_route_key_candidates(
-                        normalize_identity_text(destination)
-                    ),
+                    *_trip_route_key_candidates(dest_key),
                     _TRIP_ROUTE_CONTROL_CHARS,
-                    *_trip_route_key_candidates(
-                        normalize_identity_text(origin)
-                    ),
+                    *_trip_route_key_candidates(origin_key),
                 ),
             )
             # 候选快照跨连接重建即失效：空档里其它实例可能已插入同行程 /
@@ -3254,22 +3501,31 @@ class PostgresLongTermMemory:
         return trip_id
 
     def _next_trip_number(self) -> int:
-        """下一个行程序号：持久化计数与现有最大值取大后 +1（删除后不复用）。"""
-        rows = self._fetchall(
-            "SELECT trip_id FROM aligo_trips WHERE user_id = %s", (self.user_id,)
-        )
-        max_number = 0
-        for (trip_id,) in rows:
-            number = trip_id_number(trip_id)
-            if number is not None:
-                max_number = max(max_number, number)
+        """下一个行程序号：持久化计数与现有最大值取大后 +1（删除后不复用）。
+
+        计数器存在且为合法水位时直接使用（两条 INSERT 路径都在写入时
+        维护 last_number，计数器 >= 任何已生成编号），省掉每次新增行程
+        对用户全部 trip_id 的一次全量读取；计数器缺失 / 非法（旧库首次
+        升级、手工改库）才回退扫描现有编号。
+        """
         row = self._fetchone(
             "SELECT last_number FROM aligo_trip_counters WHERE user_id = %s",
             (self.user_id,),
         )
-        if row is not None:
-            max_number = max(max_number, _trip_counter_number(row[0]))
-        number = max_number + 1
+        counter = _trip_counter_number(row[0]) if row is not None else 0
+        if counter > 0:
+            number = counter + 1
+        else:
+            rows = self._fetchall(
+                "SELECT trip_id FROM aligo_trips WHERE user_id = %s",
+                (self.user_id,),
+            )
+            max_number = 0
+            for (trip_id,) in rows:
+                number_value = trip_id_number(trip_id)
+                if number_value is not None:
+                    max_number = max(max_number, number_value)
+            number = max_number + 1
         self._execute(
             """
             INSERT INTO aligo_trip_counters (user_id, last_number)
@@ -3471,6 +3727,10 @@ class PostgresLongTermMemory:
                 # 与 save_trip_history / JSON 后端 _find_same_trip 的去重口径
                 # 一致：历史行可能是未补零日期（2026-1-5），SQL 等值比较会把
                 # 补零后的更新当成不重复；按路线取候选行后在 Python 侧归一比对
+                origin_key = normalize_identity_text(
+                    str(merged.get("origin") or "")
+                )
+                dest_key = normalize_identity_text(destination)
                 candidates = self._fetchall(
                     "SELECT id, start_date, end_date FROM aligo_trips "
                     "WHERE user_id = %s "
@@ -3481,15 +3741,9 @@ class PostgresLongTermMemory:
                     (
                         self.user_id,
                         _TRIP_ROUTE_CONTROL_CHARS,
-                        *_trip_route_key_candidates(
-                            normalize_identity_text(destination)
-                        ),
+                        *_trip_route_key_candidates(dest_key),
                         _TRIP_ROUTE_CONTROL_CHARS,
-                        *_trip_route_key_candidates(
-                            normalize_identity_text(
-                                str(merged.get("origin") or "")
-                            )
-                        ),
+                        *_trip_route_key_candidates(origin_key),
                     ),
                 )
                 want_start = normalize_identity_date(start_date)
@@ -3880,6 +4134,7 @@ class PostgresLongTermMemory:
         self._delete_user_rows(
             (
                 "aligo_chat_messages",
+                "aligo_message_counters",
                 "aligo_trips",
                 "aligo_session_titles",
                 "aligo_pinned_sessions",
@@ -3891,6 +4146,7 @@ class PostgresLongTermMemory:
         self._delete_user_rows(
             (
                 "aligo_chat_messages",
+                "aligo_message_counters",
                 "aligo_trips",
                 "aligo_trip_counters",
                 "aligo_preferences",

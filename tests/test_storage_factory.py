@@ -7499,11 +7499,15 @@ def test_pg_add_chat_turn_locks_before_guard():
     assert "pg_advisory_xact_lock(hashtextextended(%s, 0))" in events[3][1]
     assert events[3][2] == ("aligo:chat_messages:u-order",)
     assert events[4][0] == "execute"
-    assert "COUNT(*)" in events[4][1]
+    assert "FROM aligo_message_counters" in events[4][1], (
+        "总量上限校验必须先读消息计数器（O(1)），不能每回合全用户 COUNT"
+    )
     assert events[5][0] == "executemany"
     rows = events[5][2]
     assert [row[1] for row in rows] == ["user", "assistant"]
     assert [row[2] for row in rows] == ["问", "答"]
+    assert events[6][0] == "execute"
+    assert "UPDATE aligo_message_counters" in events[6][1]
 
     # 守卫否决：拿到锁后直接结束，不插入任何消息
     events.clear()
@@ -11114,6 +11118,336 @@ def test_pg_add_chat_turn_prewarms_redis_client_outside_transaction(monkeypatch)
     assert store.add_chat_turn("问", "答", "s") is True
     assert calls == [], "无守卫路径不应额外触碰 Redis"
     print("✓ 带守卫落库在锁外预解析共享客户端")
+
+
+def test_pg_delete_imported_messages_uses_indexable_session_predicate():
+    """导入回滚按会话删除：空安全等值必须拆成 = / IS NULL（可索引），
+    不能再用 IS NOT DISTINCT FROM 让会话索引失效后退化为用户级扫描。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    statements: list[tuple[str, tuple | None]] = []
+
+    class _Tx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            statements.append((" ".join(str(sql).split()), params))
+
+        rowcount = 1
+
+    class _Conn:
+        def transaction(self):
+            return _Tx()
+
+        def cursor(self):
+            return _Cursor()
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-rollback"
+    store._conn = _Conn()
+    store._run_with_retry = lambda operation, replay_safe=True: operation()
+
+    removed = store.delete_imported_messages(
+        [
+            {"session_id": "s1", "role": "user", "content": "hi"},
+            {"session_id": None, "role": "assistant", "content": "old"},
+        ]
+    )
+    assert removed == 2
+    deletes = [item for item in statements if item[0].startswith("DELETE FROM")]
+    assert len(deletes) == 2, statements
+    joined = "\n".join(sql for sql, _ in deletes)
+    assert "IS NOT DISTINCT FROM" not in joined, statements
+    session_delete = next(sql for sql, _ in deletes if "session_id = %s" in sql)
+    null_delete = next(sql for sql, _ in deletes if "session_id IS NULL" in sql)
+    assert "ORDER BY id LIMIT %s" in session_delete
+    assert "ORDER BY id LIMIT %s" in null_delete
+    params = next(params for sql, params in deletes if "session_id = %s" in sql)
+    assert params == ("u-rollback", "s1", "user", "hi", 1)
+    print("✓ 导入回滚的会话删除使用可索引的空安全谓词")
+
+
+def test_pg_create_indexes_covers_session_meta_and_rollback_paths():
+    """索引批次覆盖导入回滚 / 跨会话总结 / 置顶 / 归档；trip_id 有重复时
+    退化为非唯一覆盖索引，避免每次重试都撞 UniqueViolation。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    statements: list[str] = []
+
+    class _Cursor:
+        def __init__(self):
+            self._answers: list[object] = [None, (True,)]
+
+        def execute(self, sql, params=None):
+            statements.append(" ".join(str(sql).split()))
+
+        def fetchone(self):
+            return self._answers.pop(0) if self._answers else None
+
+    store = object.__new__(PostgresLongTermMemory)
+    assert store._create_indexes(_Cursor()) is True
+    joined = "\n".join(statements)
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_aligo_trips_user_trip_lookup "
+        "ON aligo_trips (user_id, trip_id, id)" in joined
+    ), statements
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_aligo_trips_user_trip" not in joined
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_aligo_chat_user_session_id "
+        "ON aligo_chat_messages (user_id, session_id, id)" in joined
+    ), statements
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+        "idx_aligo_chat_user_created_session "
+        "ON aligo_chat_messages (user_id, created_at, id) INCLUDE (session_id)"
+    ) in joined, statements
+    assert "idx_aligo_pinned_user_time" in joined
+    assert "idx_aligo_archived_user_time" in joined
+    assert "idx_aligo_trips_user_route" not in joined, (
+        "路线表达式索引因 PostgreSQL 目录行 8160 字节上限无法创建，不得再下发"
+    )
+    print("✓ 索引批次覆盖会话元数据与导入回滚，重复 trip_id 走非唯一索引")
+
+
+def test_pg_get_chat_history_exclude_window_uses_covering_cte():
+    """排除当前会话 + limit：先物化 (id, created_at) 窗口再回查正文，
+    让 INCLUDE 覆盖索引承担过滤器，正文只读窗口内的行。"""
+    from datetime import datetime as datetime_cls
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-window"
+    calls = []
+
+    def fake_fetchall(sql, params=None):
+        calls.append((" ".join(str(sql).split()), params))
+        return [("assistant", "答", "s-other", datetime_cls(2026, 1, 1, 9, 0, 0))]
+
+    store._fetchall = fake_fetchall
+    history = store.get_chat_history(limit=5, exclude_session_id="s-cur")
+    sql, params = calls[0]
+    assert "WITH window_rows AS MATERIALIZED" in sql
+    assert "JOIN window_rows w ON w.id = m.id" in sql
+    assert "session_id IS DISTINCT FROM %s" in sql
+    assert params[:2] == ("u-window", "s-cur") and params[-1] == 5
+    assert [m["content"] for m in history] == ["答"]
+
+    # 普通最近窗口（不排除会话）保持单条简单查询，不引入 CTE
+    calls.clear()
+    store.get_chat_history(limit=5, session_id="s-other")
+    assert "WITH window_rows" not in calls[0][0]
+    print("✓ 跨会话总结窗口先物化 id 窗口再回查正文")
+
+
+def test_pg_session_meta_point_lookups():
+    """会话详情 / 置顶 / 归档单会话读取走主键点查，不再全量读表。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-point"
+    calls = []
+
+    def fake_fetchone(sql, params=None):
+        text = " ".join(str(sql).split())
+        calls.append((text, params))
+        target = params[1] if params else None
+        if "aligo_session_titles" in text:
+            return ("标题",) if target == "s1" else None
+        if "aligo_pinned_sessions" in text:
+            return (1,) if target == "s1" else None
+        return None
+
+    store._fetchone = fake_fetchone
+    assert store.get_session_title("s1") == "标题"
+    assert store.get_session_title("s2") == ""
+    assert store.is_session_pinned("s1") is True
+    assert store.is_session_archived("s1") is False
+    for text, params in calls:
+        assert "WHERE user_id = %s AND session_id = %s" in text, calls
+        assert params[0] == "u-point"
+    print("✓ 单会话标题 / 置顶 / 归档走主键点查")
+
+
+def test_json_session_meta_point_lookups_match_full_reads():
+    """JSON 后端的点查与全量读取同口径（含整数 / 空白历史脏条目）。"""
+    storage = tempfile.mkdtemp()
+    memory = LongTermMemory("u-point-json", storage)
+    memory.add_chat_message("user", "hi", "s1")
+    memory.set_session_title("s1", "标题")
+    memory.data["pinned_sessions"] = [123, " s1"]
+    memory.data["archived_sessions"] = ["s1"]
+
+    assert memory.get_session_title("s1") == "标题"
+    assert memory.get_session_title("s2") == ""
+    assert memory.is_session_pinned("s1") is True
+    assert memory.is_session_pinned("123") is True
+    assert memory.is_session_pinned("s2") is False
+    assert memory.is_session_archived("s1") is True
+    assert memory.is_session_archived("s2") is False
+    print("✓ JSON 点查与全量读取同口径")
+
+
+def test_pg_index_failure_retries_without_table_ddl():
+    """索引建失败不把 DSN 永久标记为就绪：退避到期后只重试索引，
+    不重跑 CREATE TABLE / ALTER TABLE。"""
+    from context import postgres_long_term_memory as pg
+
+    dsn = "postgresql://index-retry/test"
+    pg._SCHEMA_READY.discard(dsn)
+    pg._INDEXES_READY.discard(dsn)
+    pg._INDEX_RETRY_AFTER.pop(dsn, None)
+    store = object.__new__(pg.PostgresLongTermMemory)
+    store.dsn = dsn
+    calls: list[str] = []
+
+    def fake_schema():
+        calls.append("schema")
+        store._indexes_ok = False
+        return True
+
+    store._create_schema = fake_schema
+    try:
+        store._ensure_schema()
+        assert calls == ["schema"]
+        assert dsn in pg._SCHEMA_READY and dsn not in pg._INDEXES_READY
+        assert pg._INDEX_RETRY_AFTER.get(dsn, 0.0) > 0
+
+        # 退避窗口内不再发起任何 DDL
+        store._ensure_schema()
+        assert calls == ["schema"]
+
+        # 退避到期：只走索引重试，不重跑建表
+        pg._INDEX_RETRY_AFTER[dsn] = 0.0
+        retried: list[int] = []
+
+        def fake_retry():
+            retried.append(1)
+            return True
+
+        store._retry_indexes = fake_retry
+        store._ensure_schema()
+        assert retried == [1]
+        assert calls == ["schema"], "索引重试不得重跑建表 / 加列"
+        assert dsn in pg._INDEXES_READY
+    finally:
+        pg._SCHEMA_READY.discard(dsn)
+        pg._INDEXES_READY.discard(dsn)
+        pg._INDEX_RETRY_AFTER.pop(dsn, None)
+    print("✓ 索引失败按退避重试且不重跑表 DDL")
+
+
+def test_pg_next_trip_number_prefers_counter_without_trip_scan():
+    """取号优先用持久化计数器（两条写入路径都维护它）：命中时不读取
+    用户全部 trip_id，计数器缺失才回退扫描。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-counter-trip"
+    store._fetchone = lambda sql, params=None: (40,)
+    store._fetchall = lambda sql, params=None: (_ for _ in ()).throw(
+        AssertionError("计数器存在时不得全量读取 trip_id")
+    )
+    executed: list[tuple] = []
+    store._execute = lambda sql, params=None, **kwargs: executed.append((sql, params))
+    assert store._next_trip_number() == 41
+    assert executed and executed[-1][1] == ("u-counter-trip", 41)
+
+    # 计数器缺失：回退扫描现有编号
+    store._fetchone = lambda sql, params=None: None
+    store._fetchall = lambda sql, params=None: [("trip_7",), ("bad",)]
+    executed.clear()
+    assert store._next_trip_number() == 8
+    print("✓ 行程取号计数器优先，缺失时回退编号扫描")
+
+
+def test_pg_message_counter_keeps_hot_path_count_free():
+    """消息计数器存在时写入 / 删除只做主键点查与增减，热路径不再 COUNT；
+    计数器缺失时只做一次惰性精确回填。"""
+    import contextlib
+
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    statements: list[str] = []
+
+    class _Cursor:
+        def __init__(self, answers):
+            self._answers = list(answers)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            statements.append(" ".join(str(sql).split()))
+
+        def executemany(self, sql, rows):
+            statements.append(" ".join(str(sql).split()))
+
+        def fetchone(self):
+            return self._answers.pop(0) if self._answers else None
+
+        rowcount = 3
+
+    class _Conn:
+        def __init__(self, answers):
+            self._answers = answers
+
+        def transaction(self):
+            return contextlib.nullcontext()
+
+        def cursor(self):
+            return _Cursor(self._answers)
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-counter"
+    store._conn = _Conn([(5,)])
+    store._run_with_retry = lambda operation, replay_safe=True: operation()
+
+    store.add_chat_message("user", "hi", "s1")
+    assert not any("COUNT(*) FROM aligo_chat_messages" in s for s in statements), (
+        "计数器存在时写入热路径不得全用户 COUNT"
+    )
+    assert any("FROM aligo_message_counters" in s for s in statements)
+    assert any(
+        "UPDATE aligo_message_counters SET total = GREATEST(total + %s, 0)"
+        in s
+        for s in statements
+    ), statements
+
+    # 删除路径按实际删除行数扣减（不走 COUNT 重算）
+    statements.clear()
+    store.delete_chat_session("s1")
+    assert not any("COUNT(*) FROM aligo_chat_messages" in s for s in statements)
+    assert any(
+        "UPDATE aligo_message_counters SET total = GREATEST(total + %s, 0)"
+        in s
+        for s in statements
+    ), statements
+
+    # 计数器行缺失：先点查、再惰性 INSERT ... SELECT COUNT 回填、再点查
+    statements.clear()
+    lazy_cursor = _Cursor([None, (7,)])
+    assert store._message_count_locked(lazy_cursor) == 7
+    assert any(
+        "INSERT INTO aligo_message_counters (user_id, total) "
+        "SELECT %s, COUNT(*) FROM aligo_chat_messages" in s
+        for s in statements
+    ), statements
+    print("✓ 消息计数器热路径 O(1)，删除同步扣减，缺失时惰性回填")
 
 
 if __name__ == "__main__":
