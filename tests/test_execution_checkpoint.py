@@ -251,6 +251,29 @@ def test_default_root_follows_data_dir():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_default_root_is_owner_only():
+    """默认检查点根是应用自有目录：新建时 POSIX 下按 0700 创建。"""
+    import stat as stat_module
+
+    if os.name != "posix":
+        print("✓ 默认检查点目录 0700（Windows 跳过 POSIX 断言）")
+        return
+    old = os.environ.get("ALIGO_DATA_DIR")
+    root = tempfile.mkdtemp(prefix="chailv_ckpt_perm_")
+    os.environ["ALIGO_DATA_DIR"] = root
+    try:
+        store = CheckpointStore()
+        mode = stat_module.S_IMODE(store.root.stat().st_mode)
+        assert mode == 0o700, oct(mode)
+        print("✓ 默认检查点目录按 0700 创建")
+    finally:
+        if old is None:
+            os.environ.pop("ALIGO_DATA_DIR", None)
+        else:
+            os.environ["ALIGO_DATA_DIR"] = old
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_init_prunes_expired_and_stale_temp():
     root = tempfile.mkdtemp(prefix="chailv_ckpt_init_")
     try:
@@ -976,6 +999,7 @@ if __name__ == "__main__":
     test_key_is_hashed_on_disk()
     test_raw_key_not_written_to_disk()
     test_default_root_follows_data_dir()
+    test_default_root_is_owner_only()
     test_init_prunes_expired_and_stale_temp()
     test_init_prunes_future_mtime_temp_files()
     test_clear_scope_removes_only_matching_session()

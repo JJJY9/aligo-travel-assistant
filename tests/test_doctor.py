@@ -494,6 +494,43 @@ def test_check_config_key_source_strips_env(monkeypatch):
     print("✓ check_config 按去 BOM / strip 后判断密钥来源")
 
 
+def test_check_config_warns_on_world_readable_local_file(monkeypatch):
+    """config_local.py 权限过宽时 doctor 告警（含 API Key，源码形态会执行）。"""
+    import shutil
+    import stat as stat_module
+
+    from config import LLM_CONFIG
+    from utils import doctor as doctor_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+    tmp_dir = Path(tempfile.mkdtemp())
+    old_cwd = os.getcwd()
+    try:
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.setitem(LLM_CONFIG, "api_key", "sk-test")
+        monkeypatch.delitem(sys.modules, "config_local", raising=False)
+        monkeypatch.chdir(tmp_dir)
+        path = tmp_dir / "config_local.py"
+        path.write_text('API_KEY = "sk-test"\n', encoding="utf-8")
+        os.chmod(path, 0o644)
+
+        result = doctor_module.check_config()
+        assert result.status == STATUS_WARN, result
+        assert "chmod 600" in result.detail, result.detail
+
+        os.chmod(path, 0o600)
+        result = doctor_module.check_config()
+        assert result.status == STATUS_OK, result
+        assert stat_module.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        # 先离开临时目录再删除：conftest 的 mkdtemp 回收夹具会在 teardown
+        # 读 cwd，cwd 指向已删除目录会让整个用例报 FileNotFoundError
+        os.chdir(old_cwd)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    print("✓ doctor 对 config_local.py 权限告警")
+
+
 def test_parse_doctor_args_case_insensitive():
     """doctor / weather 的 flag 与其他命令同一口径：大小写不敏感。"""
     from cli import _parse_doctor_args
@@ -1621,6 +1658,7 @@ if __name__ == "__main__":
         test_version_check_missing_version_and_static_tag,
         test_run_doctor_includes_network_check,
         test_check_config_key_source_strips_env,
+        test_check_config_warns_on_world_readable_local_file,
         test_storage_postgres_configured_but_json,
         test_version_check_unreadable_index,
         test_default_model_dir_falls_back,

@@ -7,6 +7,7 @@
 ## 仓库约定
 
 - 仓库**不包含任何真实密钥**：大模型 API Key 通过环境变量 `LLM_API_KEY` 或本地 `config_local.py`（已 gitignore）提供，示例值见 `.env.example`
+- **落盘权限**：POSIX 下应用新建的敏感目录（记忆 / 检查点 / 知识库）按 0700、记忆 / 备份 / 导出文件按 0600 创建，存量 0644 的记忆与备份在加载 / 备份时收紧；`config_local.py` 含 API Key，请自行 `chmod 600`（`doctor` 会对过宽权限告警）。Windows 的访问控制由目录 ACL 继承决定、`chmod` 不生效：多账号共享主机上请把 `ALIGO_DATA_DIR` 与导出目录放在按用户隔离的位置，勿在共享目录使用默认数据根
 - `data/memory/`、`data/models/`、`rag_knowledge/`、`.env` 等运行时产物与本地配置不入库
 - Web 服务默认仅监听 `127.0.0.1`；用户 / 会话 ID 会做字符集校验，接口带基础安全响应头（CSP / `X-Frame-Options` / `/api/` 的 `Cache-Control: no-store` 等）与请求频率限制（对话接口按用户 + IP，知识库写入 / 导入 / 导出 / 语义检索按 IP，天气查询按 IP）
 

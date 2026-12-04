@@ -87,3 +87,28 @@ def default_data_root() -> Path:
         # XDG Base Directory 规范：非绝对路径的 XDG_DATA_HOME 应被忽略
         base_path = Path.home() / ".local" / "share"
     return base_path / "aligo" / "data"
+
+
+def ensure_private_dir(
+    path: str | os.PathLike[str], *, tighten_existing: bool = False
+) -> Path:
+    """创建应用自有的敏感目录，POSIX 下叶子目录以 0700 落盘。
+
+    - 新建目录以 ``mode=0o700`` 创建（umask 只会进一步收紧，不会放宽）；
+      中间父目录由 ``parents=True`` 按默认 mode 创建，但不影响叶子目录
+      对其他本地用户不可遍历；
+    - 已存在目录默认保持原状：可能是用户有意共享的部署，不能静默改掉；
+    - ``tighten_existing=True`` 仅用于应用自有的知识库目录，对已存在目录
+      best-effort 收紧到 0700（失败静默，如只读挂载 / 非属主）；
+    - Windows 的访问控制由 ACL 继承决定、POSIX mode 位不生效，这里与普通
+      ``mkdir`` 等价（Windows 隔离请使用按用户目录，见 SECURITY.md）。
+    """
+    target = Path(path)
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix" and tighten_existing:
+        try:
+            if not target.is_symlink():
+                os.chmod(target, 0o700)
+        except OSError:
+            pass
+    return target

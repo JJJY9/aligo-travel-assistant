@@ -25,7 +25,9 @@ import importlib
 import importlib.util
 import json
 import logging
+import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -244,6 +246,22 @@ def _redact_secret(text: object) -> str:
     return redact_secret(text)
 
 
+def _config_local_file_mode() -> int | None:
+    """实际加载的 ``config_local.py`` 的 POSIX 权限位；读不到返回 None。
+
+    ``config.py`` 只从当前工作目录读取该文件；源码形态会执行其内容
+    （``from config_local import API_KEY``），因此组 / 其他用户可写时
+    不仅是密钥泄露，还可能被注入代码。
+    """
+    module = sys.modules.get("config_local")
+    file_path = getattr(module, "__file__", None) if module is not None else None
+    path = Path(file_path) if file_path else Path.cwd() / "config_local.py"
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return None
+
+
 def check_config() -> CheckResult:
     """检查大模型配置（API Key 是否就绪）。"""
     from config import LLM_CONFIG
@@ -268,11 +286,22 @@ def check_config() -> CheckResult:
             if any(ch.isspace() for ch in str(base_url))
             else _redact_secret(base_url)
         )
-        return CheckResult(
-            "大模型配置",
-            STATUS_OK,
-            f"{model_name} @ {shown_url}（密钥来自 {source}）",
-        )
+        status = STATUS_OK
+        detail = f"{model_name} @ {shown_url}（密钥来自 {source}）"
+        if not env_key and os.name == "posix":
+            # 只读提示，不自动改权限：用户可能有意共享该文件
+            file_mode = _config_local_file_mode()
+            if file_mode is not None and file_mode & 0o077:
+                status = STATUS_WARN
+                detail += (
+                    f"；config_local.py 权限为 0{file_mode:o}，同机其他用户"
+                    "可读（含 LLM API Key），建议 chmod 600 config_local.py"
+                )
+                if file_mode & 0o022:
+                    detail += (
+                        "；组/其他用户可写，源码形态会执行该文件（可注入代码）"
+                    )
+        return CheckResult("大模型配置", status, detail)
     return CheckResult(
         "大模型配置",
         STATUS_FAIL,

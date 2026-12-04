@@ -172,6 +172,8 @@ aligo            # 启动交互式 CLI
 
 从 main 构建的 wheel 版本号带 `.devN` 后缀（如 `aligo_travel_assistant-2.0.0.dev0-py3-none-any.whl`），与正式版可区分，请勿混用同一缓存 / 分发目录。wheel 安装后数据目录为平台用户目录（`%LOCALAPPDATA%/aligo/data` 或 `$XDG_DATA_HOME/aligo/data`），可用 `ALIGO_DATA_DIR` 指定；源码运行时为 `<仓库>/data`。从 v1.6.0 升级时旧数据不会自动搬移，`doctor` 的「数据目录」检查会给出 WARN。`config_local.py` 按当前运行目录加载，wheel 形态只读取 `API_KEY = "..."` 字面量。
 
+> 落盘权限：POSIX 下应用新建的数据目录按 0700、记忆 / 备份 / 导出文件按 0600 创建，存量 0644 的记忆与备份会在加载 / 备份时收紧。Windows 的访问控制由目录 ACL 继承决定（`chmod` 不生效），共享主机上请把 `ALIGO_DATA_DIR` 与导出目录指向按用户隔离的位置（如 `%LOCALAPPDATA%`），并确认目录未对 `Authenticated Users` 授予读写权限；`doctor` 会提示 `config_local.py` 权限过宽的情况。
+
 RAG 文档、嵌入模型与记忆数据属于运行时数据，不随安装包分发；技能目录可用 `ALIGO_SKILLS_DIR` 整目录替换（用 `aligo skills` / `aligo doctor` / `python cli.py skills` 确认技能数，源码 / 本仓库构建的 wheel 为 12 个）。
 
 ### 2. 配置模型
@@ -183,6 +185,8 @@ RAG 文档、嵌入模型与记忆数据属于运行时数据，不随安装包�
 ```python
 API_KEY = "sk-你的密钥"
 ```
+
+**POSIX 下请执行 `chmod 600 config_local.py`**：文件含 LLM API Key，且源码形态会执行其内容（组 / 其他用户可写时可被注入代码）；`doctor` 在权限对其他用户开放时会给出 WARN。Windows 请把该文件放在 `%USERPROFILE%` 等按用户隔离的目录（`config_local.py` 按当前运行目录加载）。
 
 **方式二：环境变量**
 

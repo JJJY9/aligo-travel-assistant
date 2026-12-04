@@ -60,20 +60,52 @@ def _release(handle) -> None:
         pass
 
 
+def _open_lock(lock_path: Path):
+    """打开 / 创建锁文件；POSIX 上以 0600 创建并收紧历史遗留文件。
+
+    POSIX 的 flock 不要求写权限：锁文件若是 0644（旧版 ``open(..., 'a+b')``
+    的默认 mode），同机其他用户可只读打开并长期独占加锁，让该账号的
+    写入全部 503。``os.open`` 在 Windows 忽略 mode，``os.fchmod`` 也不
+    存在，因此收紧仅 POSIX 执行；Windows 沿用原有的继承 ACL 语义。
+    """
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        handle = os.fdopen(fd, "a+b")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    if os.name == "posix":
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            try:
+                fchmod(handle.fileno(), 0o600)
+            except OSError:
+                pass
+    return handle
+
+
 @contextmanager
 def file_lock(path: str, timeout: float = DEFAULT_TIMEOUT_SEC) -> Iterator[None]:
     """独占锁定 ``<path>.lock``；拿不到锁（含权限 / 路径故障）抛 ``TimeoutError``。"""
     lock_path = Path(f"{path}.lock")
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(lock_path, "a+b")
+        handle = _open_lock(lock_path)
     except OSError as exc:
         # 契约只承诺 TimeoutError：权限不足 / 路径不可写等 OSError 也要按
         # 「拿不到锁」处理，调用方（长期记忆）统一转成 MemoryPersistenceError；
         # 裸 OSError 会被重试层当成可重试的网络错误
         raise TimeoutError(f"无法获取文件锁：{lock_path}（{exc}）") from exc
     try:
-        _acquire(handle, timeout)
+        try:
+            _acquire(handle, timeout)
+        except TimeoutError:
+            # fdopen 句柄的 ``name`` 是整数 fd：对外仍报锁文件路径，与
+            # _ensure_lockable 失败时的文案保持同一口径
+            raise TimeoutError(f"无法获取文件锁：{lock_path}") from None
         try:
             # 补预置字节必须在拿到锁之后：Windows 字节锁会把 [0,1) 区段
             # 锁住，另一个进程此时对同区段 write/flush 会 PermissionError。

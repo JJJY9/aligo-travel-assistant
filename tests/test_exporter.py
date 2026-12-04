@@ -636,6 +636,19 @@ def test_claim_export_path_is_exclusive(tmp_path):
     assert claim_export_path(target) is False
 
 
+def test_claim_export_path_creates_owner_only_placeholder(tmp_path):
+    """占名占位文件按 0600 创建（崩溃残留也不会被其他本地用户填充）。"""
+    import stat as stat_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+    target = tmp_path / "u1_20260101T100000.json"
+    assert claim_export_path(target) is True
+    mode = stat_module.S_IMODE(target.stat().st_mode)
+    assert mode == 0o600, oct(mode)
+    print("✓ 导出占位文件按 0600 创建")
+
+
 def test_markdown_exported_at_carries_offset():
     """CLI Markdown 导出时间为带偏移 ISO（与 Web format=md / 会话导出同形）。"""
     from datetime import datetime
@@ -674,6 +687,11 @@ if __name__ == "__main__":
     test_markdown_chat_body_escapes_html_and_backslash_cells()
     import shutil
 
+    _tmp_perm = Path(tempfile.mkdtemp())
+    try:
+        test_claim_export_path_creates_owner_only_placeholder(_tmp_perm)
+    finally:
+        shutil.rmtree(_tmp_perm, ignore_errors=True)
     _tmp_orphan = Path(tempfile.mkdtemp())
     try:
         test_export_files_cleans_orphan_crash_temp(_tmp_orphan)
