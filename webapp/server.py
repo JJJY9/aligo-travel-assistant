@@ -2536,6 +2536,11 @@ class AligoWebApp:
         # 会话缓存同样会被线程池里的 drop_session 与事件循环里的 get_session
         # 并发修改（插入 / move_to_end / popitem），需要独立互斥
         self._sessions_lock = threading.Lock()
+        # 停机代际：close_all 清扫缓存时递增。会话构造在锁外进行，构造
+        # 跨越一次清扫后不能再插回已清空的缓存（否则该会话及其 PG 连接
+        # 在停机后无人回收）；_closing 供取消回调判断是否要关闭迟到会话
+        self._sessions_generation = 0
+        self._closing = False
         # 构造 _WebSession 会新建 Redis / PostgreSQL 连接：并发构造数量限制
         # 在会话上限以内，否则一批并发新会话会同时打爆数据库连接数
         self._session_build_slots = threading.BoundedSemaphore(
@@ -2994,6 +2999,7 @@ class AligoWebApp:
             # 预检与插入之间仍有竞态，构造后的复检（下方 reject_capacity）
             # 负责把并发下的上界收回到 max_sessions
             with self._sessions_lock:
+                generation = self._sessions_generation
                 can_admit = len(self.sessions) < self.max_sessions or any(
                     (
                         (not item.in_use())
@@ -3028,7 +3034,12 @@ class AligoWebApp:
                     ),
                 )
                 with self._sessions_lock:
-                    found = self.sessions.get(key)
+                    if self._sessions_generation != generation:
+                        # 构造期间发生了停机清扫：不再插入（下方按容量
+                        # 拒绝路径关闭 candidate 并抛出）
+                        found = None
+                    else:
+                        found = self.sessions.get(key)
                     if found is not None:
                         # 并发首请求：另一线程已抢先插入，使用已有实例
                         session = found
@@ -3040,6 +3051,8 @@ class AligoWebApp:
                         self._evict_idle_locked(key, evicted)
                         if mark_in_use:
                             session.begin_turn()
+                    elif self._sessions_generation != generation:
+                        reject_capacity = True
                     else:
                         # 容量守卫：缓存上限只淘汰空闲会话；全部会话都在用的
                         # 突发（同一 IP 突发 120 个并发对话即可）此前会无限
@@ -3645,6 +3658,11 @@ class AligoWebApp:
         线程仍在后台的会话同样跳过。这些连接随进程退出由操作系统回收。
         """
         with self._sessions_lock:
+            # 停机清扫之后不再接受新构造完成的结果：close_all 已快速失败
+            # 未来请求，构造线程把 candidate 插回已清空的缓存会导致该会话
+            # （含 PG 连接 / 整账号快照）在停机后无人关闭
+            self._closing = True
+            self._sessions_generation += 1
             sessions = list(self.sessions.values())
             self.sessions.clear()
         for session in sessions:
@@ -3656,6 +3674,25 @@ class AligoWebApp:
             if _session_has_pending_writes(session):
                 continue
             session.close()
+
+    def drop_session_if_closing(self, session: _WebSession) -> None:
+        """停机期间关闭取消回调里迟到的会话。
+
+        ``_get_session_marked`` 被取消时构造线程仍会完成并 ``begin_turn``，
+        回调只补 ``end_turn``。若停机清扫此时已跑过（会话被跳过未关闭 /
+        构造跨越代际未插入），该会话及其 PG 连接无人回收——仅在 _closing
+        时关闭，正常断连仍保留缓存会话。
+        """
+        if not self._closing:
+            return
+        with self._sessions_lock:
+            for key, item in list(self.sessions.items()):
+                if item is session:
+                    del self.sessions[key]
+                    break
+        if session.in_use() or _session_has_pending_writes(session):
+            return
+        session.close()
 
     def lock_for(self, user_id: str) -> asyncio.Lock:
         """同一用户的请求串行处理，避免长期记忆并发写覆盖。
@@ -6838,6 +6875,11 @@ async def _get_session_marked(
             except Exception:  # noqa: BLE001 - 构造失败没有占用可释放
                 return
             late_session.end_turn()
+            # 停机清扫已跑过时，迟到的会话没有其它人关闭（close_all 跳过了
+            # 在用会话且执行器 shutdown 停不下运行中的构造线程）
+            drop = getattr(state, "drop_session_if_closing", None)
+            if callable(drop):
+                drop(late_session)
 
         future.add_done_callback(_release_late)
         raise
@@ -7048,6 +7090,12 @@ def create_app(model: Any = None) -> FastAPI:
                     "数据目录不可写，长期记忆接口将不可用：%s", problem
                 )
         yield
+        # 先关掉 PG 落库的「等导入锁 300s 重试」放大器：落库线程跑在
+        # 事件循环默认执行器，优雅停机窗口只取消 asyncio 任务，写线程
+        # 会被 Runner.close/atexit join，继续重试会把进程退出拖到分钟级
+        from context.postgres_long_term_memory import begin_shutdown
+
+        begin_shutdown()
         # close 会取长期记忆实例锁（迟到写入持锁期间可等数十秒）：放进线程
         # 池避免停机期间冻结事件循环（总退出时长不变，连接由进程退出回收）
         await asyncio.to_thread(state.close_all)

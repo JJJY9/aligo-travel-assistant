@@ -1553,6 +1553,8 @@ def test_main_keyboard_interrupt_exits_130(monkeypatch):
 
 def test_closed_stdout_pipe_does_not_traceback():
     """`| head` 提前关闭 stdout：交互模式也不打 traceback / 非零退出。"""
+    import threading
+
     proc = subprocess.Popen(
         [sys.executable, "cli.py"],
         stdin=subprocess.PIPE,
@@ -1560,6 +1562,22 @@ def test_closed_stdout_pipe_does_not_traceback():
         stderr=subprocess.PIPE,
         cwd=project_root,
     )
+    # 下面两处管道读没有超时参数：一旦 CLI 卡住，read 会永久阻塞、
+    # wait(timeout) 根本执行不到。看门狗线程在预算到期后 kill 子进程，
+    # 管道写端随之关闭，阻塞读立即 EOF 返回，finally 也能确定回收。
+    done = threading.Event()
+    timed_out = threading.Event()
+
+    def _watchdog() -> None:
+        if not done.wait(60):
+            timed_out.set()
+            if proc.poll() is None:
+                proc.kill()
+
+    watcher = threading.Thread(target=_watchdog, daemon=True)
+    watcher.start()
+    stderr = b""
+    code = None
     try:
         assert proc.stdout is not None
         proc.stdout.read(1)  # 等首屏输出后再关闭读端
@@ -1569,6 +1587,13 @@ def test_closed_stdout_pipe_does_not_traceback():
         stderr = proc.stderr.read() if proc.stderr else b""
         code = proc.wait(timeout=60)
     finally:
+        done.set()
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if stream:
@@ -1576,6 +1601,9 @@ def test_closed_stdout_pipe_does_not_traceback():
             except Exception:
                 pass
     text = stderr.decode("utf-8", errors="replace")
+    # 被看门狗强杀的子进程退出码同样落在下面的 (0, 1)：必须先明确失败
+    assert not timed_out.is_set(), (code, text)
+    assert code is not None
     assert "Traceback" not in text, text
     assert "Exception ignored" not in text, text
     # 无 API Key 的 CI 环境初始化失败退出码为 1；本机配置了 Key 时为 0

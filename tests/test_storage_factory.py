@@ -11058,6 +11058,33 @@ def test_add_chat_turn_retries_lock_timeout(monkeypatch):
     print("✓ 整轮落库在等锁超时后有界重试")
 
 
+def test_import_wait_retry_stops_after_shutdown_signal(monkeypatch):
+    """停机置位后不再为导入锁重试：退出不会被 300s 预算拖住。"""
+    from context import postgres_long_term_memory as pg
+
+    store = object.__new__(pg.PostgresLongTermMemory)
+    calls = {"n": 0}
+
+    def lock_timeout(operation, replay_safe=True):
+        calls["n"] += 1
+        cause = RuntimeError("lock timeout")
+        cause.sqlstate = "55P03"  # type: ignore[attr-defined]
+        raise MemoryPersistenceError("PostgreSQL 操作失败") from cause
+
+    monkeypatch.setattr(store, "_run_with_retry", lock_timeout)
+    sleeps: list[float] = []
+    monkeypatch.setattr(pg.time, "sleep", sleeps.append)
+    pg.begin_shutdown()
+    try:
+        with pytest.raises(MemoryPersistenceError) as excinfo:
+            store._run_with_import_wait_retry(lambda: None)
+    finally:
+        pg._SHUTDOWN.clear()
+    assert "停机" in str(excinfo.value)
+    assert calls["n"] == 0 and not sleeps, (calls, sleeps)
+    print("✓ 停机后停止等待导入锁")
+
+
 def test_advisory_lock_keys_use_64bit_hash():
     """PG advisory 锁键必须用 64 位哈希：hashtext 返回 int4，符号扩展后
     锁空间只有 2^32，不同用户 / 锁名的键碰撞会把无关写入串行到 55P03。"""

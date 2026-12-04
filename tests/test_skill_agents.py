@@ -140,6 +140,51 @@ def test_weather_executor_queue_budget_returns_busy(monkeypatch):
     print("✓ 天气执行器排队预算")
 
 
+def test_ddgs_status_patch_breaks_reference_cycle():
+    """状态码记录补丁必须可恢复：client→闭包→绑定方法的环会把 primp
+    连接池拖到循环 GC 才释放。恢复后客户端应按引用计数确定性释放。"""
+    import weakref
+
+    module = _load_skill_module("query-info")
+
+    class _Response:
+        status_code = 429
+
+    class _Client:
+        def request(self, *args, **kwargs):
+            return _Response()
+
+    class _Engine:
+        def __init__(self):
+            self.http_client = _Client()
+
+    class _DG:
+        def __init__(self):
+            self.engine = _Engine()
+
+        def _get_engines(self, category, backend):
+            return [self.engine]
+
+    dg = _DG()
+    client = dg.engine.http_client
+    statuses: list[int] = []
+    patched = module._record_ddgs_http_statuses(dg, "auto", statuses)
+    assert len(patched) == 1
+    assert client.request("GET") is not None
+    assert statuses == [429], "补丁期间状态码照常记录"
+    for patched_client, original, had_own in patched:
+        if had_own:
+            patched_client.request = original
+        else:
+            del patched_client.request
+    # 循环变量同样持有 client（绑定方法 / 实例），一并释放后再看引用计数
+    del patched, patched_client, original, had_own
+    ref = weakref.ref(client)
+    del dg, client
+    assert ref() is None, "恢复补丁后客户端应被确定性释放（不等循环 GC）"
+    print("✓ ddgs 状态码补丁可恢复、引用环被打破")
+
+
 def test_search_summary_prompt_treats_results_as_data():
     agent = _load_skill("query-info", "InformationQueryAgent")(model=_FakeModel())
     summary = asyncio.run(

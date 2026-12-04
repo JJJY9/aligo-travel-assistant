@@ -55,9 +55,22 @@ def test_cross_process_increments_are_not_lost():
             for _ in range(3)
         ]
         start.write_text("go", encoding="utf-8")
-        for process in processes:
-            _, err = process.communicate(timeout=90)
-            assert process.returncode == 0, err.decode("utf-8", "replace")
+        try:
+            for process in processes:
+                _, err = process.communicate(timeout=90)
+                assert process.returncode == 0, err.decode("utf-8", "replace")
+        finally:
+            # 失败路径必须回收未 communicate 的 worker：它们可能仍持有
+            # 临时目录内的 .lock/数据文件句柄，TemporaryDirectory 清理
+            # 会在 Windows 抛 WinError 32 并掩盖原始断言/超时错误
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+            for process in processes:
+                try:
+                    process.communicate(timeout=10)
+                except (subprocess.TimeoutExpired, ValueError):
+                    pass
 
         memory = LongTermMemory("lockuser", tmp)
         assert memory.get_statistics()["total_queries"] == 60

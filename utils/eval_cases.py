@@ -257,7 +257,11 @@ def dump_cases(
     ``O_CREAT|O_EXCL`` 占名而不是 ``exists()`` 预检：并发两次导出都可能
     在文件尚不存在时通过检查，后者会静默覆盖先写者的完整用例集。
     """
-    from utils.atomic_write import write_text_atomic
+    from utils.atomic_write import (
+        cleanup_legacy_export_temp_files,
+        cleanup_orphan_temp_files,
+        write_text_atomic,
+    )
     from utils.exporter import claim_export_path
 
     output = Path(path)
@@ -265,6 +269,11 @@ def dump_cases(
         raise IsADirectoryError(f"目标是一个目录：{output}（--out 需要文件路径）")
     if output.parent.exists() and not output.parent.is_dir():
         raise NotADirectoryError(f"父路径不是目录：{output.parent}")
+    # --out 可每次用不同名字：原子写的同目标前缀清理命不中上次硬杀
+    # （SIGKILL / 断电）留下的 .tmp-<哈希>.<随机>.tmp 完整用例残留，
+    # 与其它导出入口同口径按临时名形状清扫过期孤儿
+    cleanup_orphan_temp_files(output.parent)
+    cleanup_legacy_export_temp_files(output.parent)
     text = "".join(
         json.dumps(case, ensure_ascii=False) + "\n" for case in cases
     )
