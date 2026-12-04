@@ -915,7 +915,8 @@ def test_pg_indexes_point_lookups_and_rollback_predicate():
         store.add_chat_message("user", "会话二", "s2")
         store.add_chat_message("user", "旧无会话", None)
         window = store.get_chat_history(limit=10, exclude_session_id="s1")
-        assert [m["content"] for m in window] == ["旧无会话", "会话二"], window
+        # 升序（created_at, id）：s2 先插入、NULL 会话消息最后插入
+        assert [m["content"] for m in window] == ["会话二", "旧无会话"], window
 
         assert store.delete_imported_messages(
             [{"session_id": None, "role": "user", "content": "旧无会话"}]
