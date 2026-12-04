@@ -6273,6 +6273,15 @@ function forgetTripInLocalState(tripId) {
       (item) => String(item && item.trip_id) !== id,
     );
   }
+  // next_trip 可能不在最近 5 条里：删除命中时一并清空，收尾刷新失败也不会
+  // 让侧栏卡片继续显示已删除的行程（renderUpcoming 会自然回落/隐藏）
+  if (
+    state.status &&
+    state.status.next_trip &&
+    String(state.status.next_trip.trip_id || "") === id
+  ) {
+    state.status.next_trip = null;
+  }
   // 总行程数与该行是否落在「最近 5 条」窗口无关：删除成功即减一
   if (state.status && Number(state.status.trip_count || 0) > 0) {
     state.status.trip_count = Math.max(0, Number(state.status.trip_count) - 1);
@@ -6311,6 +6320,15 @@ function rememberTripInLocalState(trip, created) {
   }
   if (state.status && created) {
     state.status.trip_count = Number(state.status.trip_count || 0) + 1;
+  }
+  // 更新的行恰好是侧栏「下一行程」时同步合并：刷新失败时卡片日期/路线
+  // 仍与列表行一致（部分字段更新沿用既有行，不凭空补字段）
+  if (
+    state.status &&
+    state.status.next_trip &&
+    String(state.status.next_trip.trip_id || "") === id
+  ) {
+    state.status.next_trip = { ...state.status.next_trip, ...trip };
   }
   if (state.tripLatest && typeof state.tripLatest.set === "function") {
     // 更新走合并：PUT 返回整行时等价于替换，部分字段更新（去重命中）
@@ -6539,9 +6557,7 @@ function renderOverview() {
         badge.className = "trip-status conflict";
         badge.textContent = "重叠";
         const lines = conflicts.map((item) => {
-          const dates = item.start_date
-            ? `（${item.start_date}${item.end_date ? ` ~ ${item.end_date}` : ""}）`
-            : "";
+          const dates = item.start_date ? `（${tripDatesText(item)}）` : "";
           return `${item.origin || "—"} → ${item.destination || "—"}${dates}`;
         });
         if (conflictTotal > conflicts.length) {
@@ -6551,12 +6567,8 @@ function renderOverview() {
         badge.setAttribute("aria-label", `与其它行程日期重叠：${badge.title}`);
         meta.appendChild(badge);
       }
-      const start = trip.start_date || "";
-      const end = trip.end_date || "";
       meta.appendChild(
-        document.createTextNode(
-          start && end ? `${start} ~ ${end}` : start || end || "日期未记录",
-        ),
+        document.createTextNode(tripDatesText(trip)),
       );
       row.append(route, meta);
       if (trip.session_id) {
@@ -6954,6 +6966,45 @@ function todayISO() {
   ).padStart(2, "0")}`;
 }
 
+// Unicode 十进制数字（Nd）区块起始码点（每个区块恰为 0-9 十个连续码点）。
+// 后端 normalize_identity_date 用 Python 的 \d + int() 接受任意 Nd 数字，
+// 前端 JS 的 \d 只认 ASCII：不折算就会出现「服务端按进行中筛选/统计、
+// 面板行没有徽标」的口径分叉。表由 unicodedata 15 生成；更老的引擎没有
+// Unicode 属性转义时退回只折全角数字（既有行为）。
+const ND_BLOCK_STARTS = [
+  0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6,
+  0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0,
+  0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50,
+  0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0,
+  0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0,
+  0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0,
+  0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
+  0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+];
+
+function foldUnicodeDigits(value) {
+  const text = String(value);
+  let digitPattern;
+  try {
+    digitPattern = new RegExp("\\p{Nd}", "u");
+  } catch {
+    return text;
+  }
+  const chars = Array.from(text);
+  let changed = false;
+  for (let index = 0; index < chars.length; index += 1) {
+    if (!digitPattern.test(chars[index])) continue;
+    const code = chars[index].codePointAt(0);
+    const block = ND_BLOCK_STARTS.find(
+      (start) => code >= start && code < start + 10,
+    );
+    if (block === undefined) continue;
+    chars[index] = String.fromCharCode(48 + (code - block));
+    changed = true;
+  }
+  return changed ? chars.join("") : text;
+}
+
 function normalizeISODate(value) {
   // 与后端 normalize_identity_date / trip_interval 的身份口径一致：
   // 接受 YYYY-M-D / YYYY/M/D / 点号（2026.12.1）/ 中文（2026年12月10日、
@@ -6964,7 +7015,12 @@ function normalizeISODate(value) {
   // 全角数字（２０２６-０３-１２）同样按身份口径归一：后端
   // normalize_identity_date 用 Python \d + int() 接受它，前端的 JS \d 只认
   // ASCII，不转就出现「后端算进行中、前端无徽标」
-  const text = String(value || "")
+  const raw = String(value || "");
+  // 后端身份投影保留 U+FEFF，strptime 失败按「无日期」处理；JS trim() 默认
+  // 把 BOM 当空白剥掉，会让前端单独出徽标、而筛选/统计/next_trip 查不到。
+  // 显式按无日期处理，与后端保持同一接受集合。
+  if (raw.includes("\ufeff")) return null;
+  const text = foldUnicodeDigits(raw)
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .replace(/－/g, "-")
     .replace(/／/g, "/")
@@ -7005,6 +7061,22 @@ function tripStatus(trip) {
   return { label: "进行中", cls: "active" };
 }
 
+// 行程日期展示：9999-12-31「返程未定」占位与倒置区间在状态徽标、冲突
+// 判定里都按出发当日计算（与后端 trip_interval 同口径），展示层也要折叠，
+// 否则同一行/同一卡片出现「2026-12-01 ~ 9999-12-31」却标「已结束」，
+// 冲突气泡还会显示跨约 8000 年的重叠区间。存储与 CSV/ICS/Markdown 导出
+// 仍保真保留原值。
+function tripDatesText(trip) {
+  const start = (trip && trip.start_date) || "";
+  const end = (trip && trip.end_date) || "";
+  if (!start || !end) return start || end || "日期未记录";
+  const startDate = normalizeISODate(start);
+  const endDate = normalizeISODate(end);
+  if (endDate && endDate.startsWith("9999-")) return `${start}（返程未定）`;
+  if (startDate && endDate && endDate < startDate) return start;
+  return `${start} ~ ${end}`;
+}
+
 function pickUpcomingTrip(trips) {
   const candidates = (trips || [])
     .filter((trip) => trip.start_date)
@@ -7034,7 +7106,25 @@ function pickUpcomingTrip(trips) {
   return upcoming ? upcoming.trip : null;
 }
 
+// /api/status 的 next_trip 是抓取时的 today 快照：跨午夜或收尾刷新静默
+// 失败后，选中项可能已经结束 / 日期被改掉。渲染前按当前 today 复核；
+// 只有在展开视图加载了完整、未筛选的列表时才重选，否则隐藏卡片——
+// 不能用最近 5 条或筛选子集臆造「下一行程」。
+function upcomingTripForDisplay(trip) {
+  if (!trip) return null;
+  const status = tripStatus(trip);
+  if (status && status.cls !== "past") return trip;
+  const completeList =
+    state.tripsExpanded &&
+    !state.tripsFilter.trim() &&
+    !state.tripsStatusFilter &&
+    Array.isArray(state.tripsAll) &&
+    Number(state.tripsAllTotal || 0) <= state.tripsAll.length;
+  return completeList ? pickUpcomingTrip(state.tripsAll) : null;
+}
+
 function renderUpcoming(trip) {
+  trip = upcomingTripForDisplay(trip);
   if (!trip) {
     els.upcoming.hidden = true;
     loadUpcomingWeather("");
@@ -7046,9 +7136,7 @@ function renderUpcoming(trip) {
   els.upcoming.dataset.session = trip.session_id || "";
   els.upcomingLabel.textContent = status ? status.label : "即将出行";
   els.upcomingRoute.textContent = `${trip.origin || "—"} → ${trip.destination || "—"}`;
-  els.upcomingDate.textContent = `${trip.start_date}${
-    trip.end_date ? ` ~ ${trip.end_date}` : ""
-  } · ${trip.purpose || "出行"}`;
+  els.upcomingDate.textContent = `${tripDatesText(trip)} · ${trip.purpose || "出行"}`;
   loadUpcomingWeather(trip.destination || "", trip.start_date || "");
 }
 

@@ -4415,6 +4415,13 @@ def run_stats_standalone(
 
     from utils.travel_stats import summarize_travel
 
+    # 概览的行程统计只取一次「今天」：请求级时钟绑定时与回合内其它环节
+    # 同一口径，未绑定时与 datetime.now().date() 相同
+    if today is None:
+        from utils.clock import today as clock_today
+
+        today = clock_today()
+
     if not _valid_web_id(user_id):
         return _cli_fail(
             "用户 ID 只能包含中文、字母、数字、下划线和短横线",
@@ -6171,7 +6178,7 @@ def _json_trip_view(trip: dict, today: date | None = None) -> dict:
     """
     from utils.trip_conflicts import trip_state_label
 
-    view = {"state": trip_state_label(trip, today), **trip}
+    view = {**trip, "state": trip_state_label(trip, today)}
     if "timestamp" in view:
         view["timestamp"] = _json_timestamp_text(
             str(view.get("timestamp") or "")
@@ -7391,6 +7398,13 @@ def run_trips_export_standalone(
         trip_ics_end_unparsable,
         trip_ics_start_unparsable,
     )
+
+    # 一次命令只取一次「今天」：--status 过滤与整份导出的状态判定必须
+    # 共享同一日期，否则命令执行期间跨过午夜时两处会得出相反结论
+    if today is None:
+        from utils.clock import today as clock_today
+
+        today = clock_today()
 
     if not _valid_web_id(user_id):
         return _export_fail(
@@ -8638,6 +8652,13 @@ def run_trips_list_standalone(
         trips_with_conflicts,
     )
     from utils.trip_sort import trip_sort_key
+
+    # --status 过滤、文本徽标与 --json 的 state 共用同一个「今天」：
+    # 缺省在入口冻结一次，避免输出循环里再读系统时钟（跨午夜自相矛盾）
+    if today is None:
+        from utils.clock import today as clock_today
+
+        today = clock_today()
 
     if not _valid_web_id(user_id):
         return _cli_fail(

@@ -170,6 +170,23 @@ def test_frontend_render_helpers():
     assert results["date_chinese"] == "2026-12-10", results["date_chinese"]
     assert results["date_day_suffix"] == "2026-12-10", results["date_day_suffix"]
     assert results["date_time_suffix"] is None, results["date_time_suffix"]
+    # 非全角 Unicode 十进制数字（后端 Python \d + int() 接受）同样要归一
+    assert results["date_arabic_indic"] == "2026-12-04", (
+        results["date_arabic_indic"]
+    )
+    assert results["date_math_digits"] == "2026-12-04", (
+        results["date_math_digits"]
+    )
+    # 后端身份投影保留 BOM → strptime 失败按无日期；前端不能单独出徽标
+    assert results["date_bom"] is None, results["date_bom"]
+    # 「返程未定」占位 / 倒置区间在展示层与状态徽标同口径折叠
+    assert results["dates_placeholder"] == "2026-12-01（返程未定）", (
+        results["dates_placeholder"]
+    )
+    assert results["dates_inverted"] == "2026-12-05", results["dates_inverted"]
+    assert results["dates_plain"] == "2026-12-01 ~ 2026-12-03", (
+        results["dates_plain"]
+    )
     # 9999-12-31 是「返程未定」占位：后端按出发当日计算，前端徽标同口径
     assert results["status_placeholder_end"]["label"] == "已结束", (
         results["status_placeholder_end"]
@@ -2916,6 +2933,21 @@ def test_health_version_mismatch_notice():
     print("✓ 前后端版本不一致时提示刷新（同版本 / 无构建版本不提示）")
 
 
+def test_upcoming_trip_follows_current_today_and_local_mutations():
+    """侧栏「下一行程」陈旧快照：按当前 today 复核，删除清空、更新合并。"""
+    results = _run_harness("tripStateR128")
+    assert results["staleHidden"] is True, "已结束的陈旧 next_trip 不能继续展示"
+    assert results["reselected"]["hidden"] is False
+    assert results["reselected"]["route"].endswith("杭州"), results["reselected"]
+    assert results["reselected"]["label"] == "即将出行", results["reselected"]
+    assert results["afterForget"]["nextTrip"] is None
+    assert results["afterForget"]["count"] == 0
+    assert results["forgetHidden"] is True
+    assert results["rememberedEnd"] == results["expectedEnd"]
+    assert results["expectedEnd"] in results["cardText"], results["cardText"]
+    print("✓ 下一行程按当前 today 复核 / 删除清空 / 更新合并")
+
+
 if __name__ == "__main__":
     import _tmp_registry
 
@@ -2941,6 +2973,7 @@ if __name__ == "__main__":
         print("未安装 node，跳过前端行为直跑用例（请通过 pytest 运行）")
         raise SystemExit(0)
     test_session_request_race_guards()
+    test_upcoming_trip_follows_current_today_and_local_mutations()
     test_retired_thread_reset_on_open_session()
     test_knowledge_preview_locates_hits_in_original_text()
     test_id_shape_regex_is_runtime_catchable()
