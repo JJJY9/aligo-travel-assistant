@@ -101,6 +101,20 @@ def test_id_shape_regex_is_runtime_catchable():
     assert "new RegExp(" in source
 
 
+def test_markdown_render_cache_is_bounded():
+    """打开会话的重复渲染走有界缓存，超长单条不进缓存。"""
+    source = open(APP_JS, encoding="utf-8").read()
+    assert "function renderMarkdownUncached(" in source, (
+        "renderMarkdown 必须包一层缓存，原实现保留为 Uncached"
+    )
+    assert "const markdownCache = new Map();" in source
+    assert "MARKDOWN_CACHE_MAX_ENTRIES" in source
+    assert "MARKDOWN_CACHE_MAX_CHARS" in source
+    assert "MARKDOWN_CACHE_MAX_ENTRY_CHARS" in source, (
+        "超长单条不能进缓存，否则 20 万条上限的大消息会整体留在内存"
+    )
+
+
 def test_frontend_render_helpers():
     """转义 / 高亮 / Markdown 渲染 / 截断 / 偏好格式化的回归基线。"""
     results = _run_harness("render")
@@ -2930,6 +2944,7 @@ if __name__ == "__main__":
     test_retired_thread_reset_on_open_session()
     test_knowledge_preview_locates_hits_in_original_text()
     test_id_shape_regex_is_runtime_catchable()
+    test_markdown_render_cache_is_bounded()
     test_frontend_render_helpers()
     test_markdown_table_code_spans_and_bidi_display()
     test_frontend_detail_fixes()

@@ -364,6 +364,18 @@ def _cached_chronological_key(
     return chronological_key(timestamp)
 
 
+def trim_chronological_memo(min_entries: int = 1 << 16) -> None:
+    """回收合集导出用的时间戳记忆化缓存。
+
+    一次 12 万条消息的合集导出会把缓存填到约 26MB，Web worker 进程会长期
+    持有；与其它时间戳缓存不同，它不在 ``_trim_timestamp_memos`` 的字节
+    预算管理里。较小账号（≤ 65536 条）保留热缓存以加速重复导出，超过
+    阈值时整体清空（纯函数缓存，清空只影响下次命中的速度）。
+    """
+    if _cached_chronological_key.cache_info().currsize > min_entries:
+        _cached_chronological_key.cache_clear()
+
+
 def _latest_timestamp(messages: list[dict[str, Any]]) -> str:
     """会话内最大消息时间戳（与 /api/sessions、cli sessions 同一口径）。
 

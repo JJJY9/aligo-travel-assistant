@@ -607,6 +607,35 @@ class _AgentTimeoutInternal(Exception):
     """技能执行超过单智能体上限：内部信号，与技能自身抛出的超时区分。"""
 
 
+def _extras_digest_for(
+    context: dict[str, Any], previous_results: list[dict]
+) -> str:
+    """整轮重试缓存键里的「本步骤实际可见输入」摘要。
+
+    同一批并行任务共享同一份 context / previous_results：批内每个智能体
+    各算一次相同的 json.dumps + sha256（合法上限偏好下可达数十毫秒且
+    同步占用事件循环），批级只算一次即可，字节与逐智能体计算相同。
+    """
+    input_extras = {
+        "previous_results": previous_results,
+        "user_preferences": context.get("user_preferences") or {},
+        "key_entities": context.get("key_entities") or {},
+        "rewritten_query": context.get("rewritten_query") or "",
+        "recent_dialogue": context.get("recent_dialogue") or [],
+        "user_query": context.get("user_query") or "",
+    }
+    if not any(input_extras.values()):
+        return ""
+    return hashlib.sha256(
+        json.dumps(
+            input_extras,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 class OrchestrationAgent(AgentBase):
     """协调器智能体 - 调度和协调多个子智能体"""
 
@@ -970,12 +999,17 @@ class OrchestrationAgent(AgentBase):
         intention_data, results = payload
 
         async def _commit() -> bool:
-            await asyncio.to_thread(self._update_memory, intention_data, results)
+            wrote_trips = await asyncio.to_thread(
+                self._update_memory, intention_data, results
+            )
             # 复查与写入之间会话仍可能被删除（TOCTOU）：删除方清空的行程
             # 链接会被本次晚到的写入重新指回已删除会话。写后再查一次墓碑，
-            # 命中时定向清空链接（只清链接、不删行程）。复查/清理失败按
-            # 「未删除」处理，不把已成功写入的记忆报成失败
-            await asyncio.to_thread(self._clear_deleted_session_trip_links)
+            # 命中时定向清空链接（只清链接、不删行程）。只有本轮确实写过
+            # 行程才需要复查：纯偏好 / 闲聊回合没有可被重新指回的链接，
+            # 每轮强制读一次共享墓碑只会在 Redis 降级时白等一个超时。
+            # 复查/清理失败按「未删除」处理，不把已成功写入的记忆报成失败
+            if wrote_trips:
+                await asyncio.to_thread(self._clear_deleted_session_trip_links)
             return True
 
         task = asyncio.ensure_future(_commit())
@@ -1387,6 +1421,9 @@ class OrchestrationAgent(AgentBase):
         # 多个任务并行执行
         logger.info(f"Executing {len(tasks)} agents in parallel")
 
+        # 批内各智能体可见的输入完全相同：摘要只算一次（含 2MB 级偏好 /
+        # 对话上下文时逐智能体重复序列化会同步阻塞事件循环数十毫秒）
+        batch_extras_digest = _extras_digest_for(context, previous_results)
         # 创建并行任务
         parallel_coroutines = []
         for task in tasks:
@@ -1407,6 +1444,7 @@ class OrchestrationAgent(AgentBase):
                 on_event=on_event,
                 retry_cache=retry_cache,
                 cache_key=self._retry_cache_key(task),
+                batch_extras_digest=batch_extras_digest,
             )
             parallel_coroutines.append((agent_name, priority, coroutine))
 
@@ -1582,6 +1620,7 @@ class OrchestrationAgent(AgentBase):
         on_event: ProgressCallback | None = None,
         retry_cache: dict[str, dict[str, Any]] | None = None,
         cache_key: str = "",
+        batch_extras_digest: str | None = None,
     ) -> dict[str, Any]:
         """执行单个智能体，并在开始 / 结束时发出进度事件。"""
         # 注册器两种名称都接受，但事件与结果统一用标准名（frontmatter
@@ -1597,26 +1636,18 @@ class OrchestrationAgent(AgentBase):
         # 设备继续聊），子智能体会拿到「旧对话下产出」的缓存结果。
         # recent_dialogue 由 _prepare_context 剥离了回合元数据（时间戳 /
         # client_turn_id 不入摘要），同轮正常重试摘要稳定、仍可复用。
-        input_extras = {
-            "previous_results": previous_results,
-            "user_preferences": context.get("user_preferences") or {},
-            "key_entities": context.get("key_entities") or {},
-            "rewritten_query": context.get("rewritten_query") or "",
-            "recent_dialogue": context.get("recent_dialogue") or [],
-            "user_query": context.get("user_query") or "",
-        }
         extras_digest = ""
         effective_key = cache_key
-        if cache_key and any(input_extras.values()):
-            extras_digest = hashlib.sha256(
-                json.dumps(
-                    input_extras,
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    default=str,
-                ).encode("utf-8")
-            ).hexdigest()
-            effective_key = f"{cache_key}|{extras_digest}"
+        if cache_key:
+            # 并行批内由调用方一次算好同一份摘要（见 _extras_digest_for）；
+            # 单任务 / 外部直调路径（未传）保持逐智能体计算，字节一致
+            extras_digest = (
+                batch_extras_digest
+                if batch_extras_digest is not None
+                else _extras_digest_for(context, previous_results)
+            )
+            if extras_digest:
+                effective_key = f"{cache_key}|{extras_digest}"
         if (
             retry_cache is not None
             and effective_key
@@ -2473,9 +2504,12 @@ class OrchestrationAgent(AgentBase):
         Args:
             intention_data: 意图识别结果
             results: 智能体执行结果
+
+        Returns:
+            本轮是否真正写入过行程（提交后的墓碑复查据此决定是否执行）。
         """
         if not self.memory_manager:
-            return
+            return False
         # 每轮重新统计：上一轮的失败不能带到本轮回复提示里
         self._last_memory_write_failures = []
         self._last_trip_conflicts = []
@@ -2483,9 +2517,12 @@ class OrchestrationAgent(AgentBase):
         long_term = getattr(self.memory_manager, "long_term", None)
         batch_factory = getattr(long_term, "write_batch", None)
         if callable(batch_factory):
+            wrote_trips = False
             try:
                 with batch_factory():
-                    self._apply_memory_updates(intention_data, results)
+                    wrote_trips = self._apply_memory_updates(
+                        intention_data, results
+                    )
             except Exception:
                 # 批量落盘失败（磁盘满 / 写锁超时）：逐条失败的记录已在
                 # _apply_memory_updates 内部登记；整份落盘失败时已写入的
@@ -2498,15 +2535,21 @@ class OrchestrationAgent(AgentBase):
                 self._last_trip_conflicts = []
                 self._last_trip_conflict_total = 0
                 raise
-            return
-        self._apply_memory_updates(intention_data, results)
+            return wrote_trips
+        return self._apply_memory_updates(intention_data, results)
 
     def _apply_memory_updates(
         self, intention_data: dict[str, Any], results: list[dict]
-    ):
-        """把智能体结果写入长期记忆（调用方负责加锁 / 批量语义）。"""
+    ) -> bool:
+        """把智能体结果写入长期记忆（调用方负责加锁 / 批量语义）。
+
+        返回本轮是否真正写入过行程（新增 / 去重更新或补齐出发地、返程
+        日期）：提交后的墓碑复查只需在写过行程时执行，否则纯偏好 / 闲聊
+        回合会白付一次强制 Redis 往返（黑洞时最多 1.5 秒）。
+        """
         if not self.memory_manager:
-            return
+            return False
+        wrote_trips = False
 
         # 提取并保存信息到长期记忆
         for result in results:
@@ -2843,6 +2886,7 @@ class OrchestrationAgent(AgentBase):
                                                 str(old["trip_id"]),
                                                 {"origin": origin},
                                             )
+                                            wrote_trips = True
                                             break
                             except Exception as exc:  # noqa: BLE001 - 补齐失败不阻断保存
                                 logger.warning(
@@ -2918,6 +2962,7 @@ class OrchestrationAgent(AgentBase):
                                             updater(
                                                 str(old["trip_id"]), fields
                                             )
+                                            wrote_trips = True
                                             break
                             except Exception as exc:  # noqa: BLE001 - 补齐失败不阻断保存
                                 logger.warning(
@@ -2957,6 +3002,7 @@ class OrchestrationAgent(AgentBase):
                                 trip_id = self.memory_manager.long_term.save_trip_history(
                                     record
                                 )
+                                wrote_trips = True
                                 logger.info("Saved trip to long-term memory")
                                 self._record_trip_conflicts(
                                     trip_id, record, start_date, end_date
@@ -2969,3 +3015,4 @@ class OrchestrationAgent(AgentBase):
                                 self._last_memory_write_failures.append("行程")
 
         logger.info("Memory updated after orchestration")
+        return wrote_trips

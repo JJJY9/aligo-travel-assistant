@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from utils.json_safe import sanitize_message_content
-from utils.timestamps import chronological_key, parse_iso_datetime
+from utils.timestamps import import_chronological_key, parse_iso_datetime
 
 _MESSAGE_ROLES = frozenset({"user", "assistant"})
 
@@ -78,7 +78,7 @@ def prepare_import_messages(
     keys: list[str] = []
     for message in rows:
         raw = message.get("timestamp")
-        keys.append(chronological_key(raw) if raw else "")
+        keys.append(import_chronological_key(raw) if raw else "")
 
     # 同一会话「后一条带时间戳消息」的时间键（从后往前）
     next_keys: list[str] = [""] * len(rows)

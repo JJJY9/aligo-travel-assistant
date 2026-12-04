@@ -9,7 +9,9 @@ naive 时间戳按「该时刻」的本机时区解释（含夏令时）：不�
 ``datetime.now().astimezone().tzinfo``——那是一个定值偏移，夏令时地区在
 7 月运行时会用 +02:00 解释 1 月的墙钟时间，排序相差一小时。
 """
+import functools
 import re
+import time
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
@@ -165,6 +167,35 @@ def chronological_key(value: Any) -> str:
         # 极端年份（如 0001-01-01+08:00）换算 UTC 会越出 datetime 范围：
         # 与解析失败同一口径排在最前，不能让排序键把整份导出 / 导入打崩
         return ""
+
+
+# 备份导入对同一条时间戳串至少解析三遍（预检 prepare、写入 prepare、
+# 合并排序各一次），每遍都走完整 ISO 解析与时区换算。只在导入链路的
+# 纯函数入口记忆化：键含时区世代，进程内切换时区后旧值不再命中；导入
+# 结束（utils/user_import.import_user_data）清空，避免大备份长期占用
+# 进程内存。缓存只接受字符串键——chronological_key 的调用方还可能传入
+# datetime / None 等不可哈希值，那些走原函数。
+def _tz_epoch() -> tuple[int, int, int, tuple[str, str]]:
+    return (time.timezone, time.altzone, time.daylight, time.tzname)
+
+
+@functools.lru_cache(maxsize=1 << 17)
+def _cached_import_chronological_key(
+    tz_epoch: tuple[int, int, int, tuple[str, str]], value: str
+) -> str:
+    return chronological_key(value)
+
+
+def import_chronological_key(value: Any) -> str:
+    """导入链路专用：与 :func:`chronological_key` 同口径、按字符串记忆化。"""
+    if isinstance(value, str):
+        return _cached_import_chronological_key(_tz_epoch(), value)
+    return chronological_key(value)
+
+
+def clear_import_chronological_cache() -> None:
+    """清空导入链路的排序键缓存（导入结束 / 测试隔离用）。"""
+    _cached_import_chronological_key.cache_clear()
 
 
 def future_cutoff_key(now: "datetime | None" = None) -> str:

@@ -50,7 +50,12 @@ from utils.preference_values import (
     has_preference_value,
     is_manageable_pref_type,
 )
-from utils.timestamps import chronological_key, parse_iso_datetime, to_aware
+from utils.timestamps import (
+    chronological_key,
+    import_chronological_key,
+    parse_iso_datetime,
+    to_aware,
+)
 from utils.trip_dedupe import trip_id_number, trip_id_text
 from utils.turn_meta import extract_turn_meta
 
@@ -305,9 +310,36 @@ def _merge_messages_chronologically(
     """
     if not incoming and not history:
         return False
+    # 导入链路用记忆化键：同一批时间戳在预检 prepare、写入 prepare 与本
+    # 函数排序之间重复解析（大备份三段合计 3n 次，单次导入数秒）
+    def key_of(message: dict[str, Any]) -> str:
+        return import_chronological_key(message.get("timestamp"))
+    if not incoming:
+        # 幂等重导（入站为空）只为确认顺序是否变化：已有序时不必重排
+        keys = [key_of(message) for message in history]
+        if all(before <= after for before, after in zip(keys, keys[1:])):
+            return False
+    elif history:
+        history_keys = [key_of(message) for message in history]
+        # 恢复消息整体落在既有历史之后且两侧各自有序时，稳定排序的结果
+        # 就是「原有在前、恢复在后」，直接追加（稳定排序等键时既有在前）
+        incoming_keys = [key_of(message) for message in incoming]
+        if (
+            all(
+                before <= after
+                for before, after in zip(history_keys, history_keys[1:])
+            )
+            and all(
+                before <= after
+                for before, after in zip(incoming_keys, incoming_keys[1:])
+            )
+            and history_keys[-1] <= incoming_keys[0]
+        ):
+            history.extend(incoming)
+            return True
     original = list(history)
     combined = original + list(incoming)
-    combined.sort(key=lambda message: chronological_key(message.get("timestamp")))
+    combined.sort(key=key_of)
     changed = len(combined) != len(original) or any(
         before is not after for before, after in zip(original, combined)
     )
