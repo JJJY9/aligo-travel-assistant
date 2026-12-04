@@ -485,6 +485,42 @@ def test_print_stdout_swallows_pipe_errors_only(monkeypatch):
     print("✓ --stdout 仅吞管道类 OSError")
 
 
+def test_print_stdout_closes_devnull_fd_on_pipe_error(monkeypatch):
+    """管道断开兜底打开 devnull 后必须关闭源 fd：同进程多次触发不泄漏。"""
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracking_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def tracking_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    def fake_print(*args, **kwargs):
+        raise OSError(22, "invalid argument")
+
+    real_print = print
+    monkeypatch.setattr("builtins.print", fake_print)
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    saved_fd = os.dup(1)
+    try:
+        for _ in range(3):
+            cli_module._print_stdout("x")
+    finally:
+        os.dup2(saved_fd, 1)
+        os.close(saved_fd)
+    monkeypatch.setattr("builtins.print", real_print)
+    assert len(opened) >= 3, opened
+    assert set(opened) <= set(closed), (opened, closed)
+    print("✓ 坏管道兜底的 devnull fd 被关闭")
+
+
 def test_repl_foreign_cancelled_error_propagates(monkeypatch):
     """非 SIGINT 发起的 CancelledError（如关闭阶段）不能被 REPL 吞掉。
 
@@ -964,6 +1000,11 @@ if __name__ == "__main__":
     mp = pytest.MonkeyPatch()
     try:
         test_print_stdout_swallows_pipe_errors_only(mp)
+    finally:
+        mp.undo()
+    mp = pytest.MonkeyPatch()
+    try:
+        test_print_stdout_closes_devnull_fd_on_pipe_error(mp)
     finally:
         mp.undo()
     mp = pytest.MonkeyPatch()

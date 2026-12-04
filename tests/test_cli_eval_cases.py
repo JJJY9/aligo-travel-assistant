@@ -206,6 +206,32 @@ def test_eval_cases_dispatch_invalid_args(monkeypatch):
     print("✓ eval-cases 非法参数退出 2")
 
 
+def test_dump_cases_cleans_stale_orphan_temp_files():
+    """一次性输出名的硬崩溃残留：dump_cases 按完整临时名形状清扫。"""
+    from utils.atomic_write import _temp_prefix
+    from utils.eval_cases import dump_cases
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        stale = root / f"{_temp_prefix(root / 'batch_a.jsonl')}deadbeef.tmp"
+        stale.write_text("old", encoding="utf-8")
+        os.utime(stale, (1_000_000.0, 1_000_000.0))
+        fresh = root / f"{_temp_prefix(root / 'batch_b.jsonl')}cafebabe.tmp"
+        fresh.write_text("active", encoding="utf-8")
+        foreign = root / ".tmp-deadbeef.tmp"
+        foreign.write_text("other", encoding="utf-8")
+        os.utime(foreign, (1_000_000.0, 1_000_000.0))
+
+        dump_cases(root / "batch_b.jsonl", [{"id": "case_0001"}], force=True)
+
+        assert not stale.exists(), "旧目标的硬崩溃残留应被清扫"
+        assert fresh.exists(), "新鲜临时文件可能是活跃写者，不能删"
+        assert foreign.exists(), "异形文件不能删"
+        data = (root / "batch_b.jsonl").read_text(encoding="utf-8")
+        assert json.loads(data.strip()) == {"id": "case_0001"}
+    print("✓ eval-cases 导出清扫旧目标硬崩溃残留")
+
+
 if __name__ == "__main__":
     import _stdio
 
@@ -216,6 +242,7 @@ if __name__ == "__main__":
     test_run_eval_cases_json_contract_and_overwrite_guard()
     test_eval_cases_strips_terminal_controls_from_output()
     test_build_cases_rejects_zero()
+    test_dump_cases_cleans_stale_orphan_temp_files()
     mp = pytest.MonkeyPatch()
     try:
         test_eval_cases_dispatch(mp)
