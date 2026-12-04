@@ -3277,6 +3277,10 @@ class LongTermMemory:
         """返回全部会话自定义标题。"""
         return dict(self.data.get("session_titles") or {})
 
+    def get_session_title(self, session_id: str) -> str:
+        """单会话自定义标题；无自定义标题返回空串（与全量字典查找同口径）。"""
+        return str((self.data.get("session_titles") or {}).get(session_id) or "")
+
     @_locked_mutation
     def set_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """置顶 / 取消置顶会话。返回会话是否存在。"""
@@ -3301,6 +3305,13 @@ class LongTermMemory:
         """返回置顶会话 ID（按置顶时间先后）。"""
         return list(self.data.get("pinned_sessions") or [])
 
+    def is_session_pinned(self, session_id: str) -> bool:
+        """单会话是否置顶；历史整数 / 首尾空白条目按同一字符串口径归一。"""
+        return any(
+            _session_ref_matches(item, session_id)
+            for item in (self.data.get("pinned_sessions") or [])
+        )
+
     @_locked_mutation
     def set_session_archived(self, session_id: str, archived: bool) -> bool:
         """归档 / 恢复会话；归档只影响会话列表展示，不删除消息。返回会话是否存在。"""
@@ -3323,6 +3334,13 @@ class LongTermMemory:
     def get_archived_sessions(self) -> list[str]:
         """返回归档会话 ID。"""
         return list(self.data.get("archived_sessions") or [])
+
+    def is_session_archived(self, session_id: str) -> bool:
+        """单会话是否归档；历史整数 / 首尾空白条目按同一字符串口径归一。"""
+        return any(
+            _session_ref_matches(item, session_id)
+            for item in (self.data.get("archived_sessions") or [])
+        )
 
     @_locked_mutation
     def set_session_titles(

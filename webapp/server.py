@@ -9112,14 +9112,15 @@ def create_app(model: Any = None) -> FastAPI:
             ) from exc
         try:
             messages = store.get_chat_history(session_id=session_id)
-            titles = store.get_session_titles()
-            archived_ids = _id_set(store.get_archived_sessions())
+            # 单会话详情只关心自己的标题 / 归档状态：全量读取两张表再查找
+            # 在会话多的账号上是白读整表，主键点查即可
+            title = store.get_session_title(session_id)
+            archived = store.is_session_archived(session_id)
         except Exception as exc:  # noqa: BLE001 - 读取失败统一提示
             logger.warning("读取会话失败（%s）：%s", session_id, redact_paths(exc))
             raise _storage_failure("读取会话失败", exc) from exc
         finally:
             _close_long_term(store)
-        title = str(titles.get(session_id) or "")
         if not title:
             # 与列表 / 合集导出同口径：首条用户消息为空白时继续找后续提问
             title = auto_title_from_messages(messages)
@@ -9172,7 +9173,7 @@ def create_app(model: Any = None) -> FastAPI:
         payload = {
             "session_id": session_id,
             "title": _json_safe_value(title or DEFAULT_SESSION_TITLE),
-            "archived": session_id in archived_ids,
+            "archived": archived,
             "messages": rendered_messages,
         }
         # 显式返回 Response：FastAPI 对 Response 分支不会再合并注入 Response
@@ -9212,7 +9213,7 @@ def create_app(model: Any = None) -> FastAPI:
             # 提交，读回只用于回显存储态；PG 断连时不能把已生效的写入报成
             # 「保存失败」让客户端进入结果未知态
             try:
-                saved = (store.get_session_titles() or {}).get(session_id, "")
+                saved = store.get_session_title(session_id)
             except Exception as exc:  # noqa: BLE001 - 写后读回失败
                 logger.warning("设置会话标题后读取失败: %s", redact_paths(exc))
                 saved = payload.title
@@ -9234,7 +9235,8 @@ def create_app(model: Any = None) -> FastAPI:
         _enforce_write_rate_limit(state, request)
         # strict：同标题接口，PG 故障期不能作用在回退 JSON 上
         store = _open_long_term(payload.user_id, strict=True)
-        pinned_ids: list[str] | None = None
+        # 读回失败时回显提交值
+        pinned_value = payload.pinned
         read_warning: str | None = None
         try:
             try:
@@ -9247,19 +9249,14 @@ def create_app(model: Any = None) -> FastAPI:
                 raise _storage_failure("保存失败", exc) from exc
             # 写后读回失败≠保存失败：读回失败降级为回显提交值 + warning
             try:
-                pinned_ids = store.get_pinned_sessions()
+                # 单会话主键点查（与 _id_set 的 strip 口径一致，历史整数 /
+                # 空白条目由存储层归一）
+                pinned_value = store.is_session_pinned(session_id)
             except Exception as exc:  # noqa: BLE001 - 写后读回失败
                 logger.warning("设置会话置顶后读取失败: %s", redact_paths(exc))
                 read_warning = "置顶状态已保存，但暂时无法读取，请稍后刷新"
         finally:
             _close_long_term(store)
-        # 读回按字符串归一（与 _group_sessions 的置顶标记同口径）：
-        # 历史整数置顶条目下精确成员判断会把已置顶的会话报成 pinned=false
-        pinned_value = (
-            payload.pinned
-            if pinned_ids is None
-            else session_id in _id_set(pinned_ids)
-        )
         result: dict[str, Any] = {"session_id": session_id, "pinned": pinned_value}
         if read_warning:
             result["warning"] = read_warning
@@ -9290,8 +9287,9 @@ def create_app(model: Any = None) -> FastAPI:
             # 写后读回失败≠保存失败：只影响回显权威值，降级为提交值 + warning
             try:
                 # 读回存储态再回显：历史脏条目（整数 / 首尾空白）下写入结果
-                # 可能与入参不同，直接回显会把失败报成成功（与 pin 端点同口径）
-                archived = session_id in _id_set(store.get_archived_sessions())
+                # 可能与入参不同，直接回显会把失败报成成功（与 pin 端点同口径；
+                # 点查在存储层按同一字符串口径归一）
+                archived = store.is_session_archived(session_id)
             except Exception as exc:  # noqa: BLE001 - 写后读回失败
                 logger.warning("归档会话后读取失败: %s", redact_paths(exc))
                 archived = payload.archived
@@ -9332,7 +9330,7 @@ def create_app(model: Any = None) -> FastAPI:
             # 单会话成本会回退）：PG 后端这两次读取之间仍有重命名窗口，
             # 标题与消息可能来自不同版本；合集导出已改走一致快照
             messages = store.get_chat_history(session_id=session_id)
-            titles = store.get_session_titles()
+            raw_title = store.get_session_title(session_id)
         except Exception as exc:  # noqa: BLE001 - 读取失败统一提示
             logger.warning("导出会话失败（%s）：%s", session_id, redact_paths(exc))
             raise _storage_failure("读取会话失败", exc) from exc
@@ -9345,11 +9343,10 @@ def create_app(model: Any = None) -> FastAPI:
         from utils.json_safe import sanitize_json
 
         messages = sanitize_json(messages)
-        titles = sanitize_json(titles)
         if not messages:
             raise HTTPException(status_code=404, detail="会话不存在或没有消息")
 
-        raw_title = str(titles.get(session_id) or "")
+        raw_title = str(raw_title or "")
         if not raw_title:
             # 与列表 / 合集导出同口径：首条用户消息为空白时继续找后续提问
             raw_title = auto_title_from_messages(messages) or DEFAULT_SESSION_TITLE
