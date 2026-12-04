@@ -509,6 +509,67 @@ def test_export_files_cleans_orphan_crash_temp(tmp_path):
     assert any(path.suffix == ".json" for path in tmp_path.iterdir())
 
 
+def test_export_files_cleans_stale_zero_byte_placeholders(tmp_path):
+    """硬崩溃在正式备份名上留下的 0 字节占位会被清理。
+
+    占名（O_CREAT|O_EXCL）后、原子写覆盖前被 SIGKILL / 断电：except
+    清理不会执行，备份脚本会把 0 字节 .json 当成一次成功备份。
+    """
+    stale_json = tmp_path / "u1_20260101T100000.json"
+    stale_md = tmp_path / "u1_20260101T100000.md"
+    stale_json.write_bytes(b"")
+    stale_md.write_bytes(b"")
+    os.utime(stale_json, (1_000_000.0, 1_000_000.0))
+    os.utime(stale_md, (1_000_000.0, 1_000_000.0))
+
+    paths = export_files(_base_data(), tmp_path)
+
+    assert not stale_json.exists() and not stale_md.exists(), (
+        "过期的 0 字节正式名占位必须被清理"
+    )
+    assert all(path.stat().st_size > 0 for path in paths)
+    print("✓ 导出清理过期 0 字节正式名占位")
+
+
+def test_export_files_keeps_fresh_and_nonempty_placeholders(tmp_path):
+    """并发导出刚占名的新鲜占位、非空文件、其它用户前缀都不能误删。"""
+    fresh = tmp_path / "u1_20260101T100000.json"
+    fresh.write_bytes(b"")
+    nonempty = tmp_path / "u1_20260101T100001.json"
+    nonempty.write_text("{}", encoding="utf-8")
+    other_user = tmp_path / "alice_20260101T100000.json"
+    other_user.write_bytes(b"")
+    unrelated = tmp_path / "notes.json"
+    unrelated.write_bytes(b"")
+    for path in (other_user, unrelated):
+        os.utime(path, (1_000_000.0, 1_000_000.0))
+
+    export_files(_base_data(), tmp_path)
+
+    assert fresh.exists(), "年龄阈值内（可能正在写入）的新鲜占位不能删"
+    assert nonempty.exists(), "非空文件（含完整备份）不能删"
+    assert other_user.exists(), "其它用户前缀的残留不能删"
+    assert unrelated.exists(), "不匹配命名形状的 0 字节文件不能删"
+    print("✓ 导出只清理本用户过期 0 字节占位")
+
+
+def test_write_export_files_explicit_stem_skips_placeholder_cleanup(tmp_path):
+    """显式 stem 的调用方语义不代清理（自定义名不是导出占位）。"""
+    stale = tmp_path / "u1_20260101T100000.json"
+    stale.write_bytes(b"")
+    os.utime(stale, (1_000_000.0, 1_000_000.0))
+
+    data = _base_data()
+    write_export_files(
+        data,
+        json.dumps(data, ensure_ascii=False).encode("utf-8"),
+        tmp_path,
+        "fixed",
+    )
+    assert stale.exists()
+    print("✓ 显式 stem 不触发占位清理")
+
+
 def test_claim_failure_leaves_no_placeholder(monkeypatch, tmp_path):
     """md 占名失败（ENOSPC 等）不能在正式备份名下留 0 字节 json 占位。"""
     import utils.exporter as exporter
@@ -642,4 +703,14 @@ if __name__ == "__main__":
         test_claim_export_path_is_exclusive(_tmp2)
     finally:
         shutil.rmtree(_tmp2, ignore_errors=True)
+    for _case in (
+        test_export_files_cleans_stale_zero_byte_placeholders,
+        test_export_files_keeps_fresh_and_nonempty_placeholders,
+        test_write_export_files_explicit_stem_skips_placeholder_cleanup,
+    ):
+        _case_dir = Path(tempfile.mkdtemp())
+        try:
+            _case(_case_dir)
+        finally:
+            shutil.rmtree(_case_dir, ignore_errors=True)
     print("\n全部通过")

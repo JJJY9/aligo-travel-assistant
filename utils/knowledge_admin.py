@@ -1406,22 +1406,32 @@ def update_document(
                         break
             return removed, failed
         # 先写其余新分片：失败时目标分片与旧分片原样保留，可直接重试
+        new_group = str((documents[0].get("metadata") or {}).get("group") or "")
         extra_ids: list[int] = []
-        if len(documents) > 1:
-            added = agent.add_documents(documents[1:])
-            if added.get("status") != "success":
-                raise RuntimeError(
-                    "新增分片失败，原内容未修改："
-                    + str(added.get("message") or "未知错误")
-                )
-            extra_ids = [int(item) for item in (added.get("ids") or [])]
-        first = documents[0]
+        removed_ids: list[int] = []
+        leftover_ids: list[int] = []
+        upserted = False
         try:
+            if len(documents) > 1:
+                added = agent.add_documents(documents[1:])
+                if added.get("status") != "success":
+                    raise RuntimeError(
+                        "新增分片失败，原内容未修改："
+                        + str(added.get("message") or "未知错误")
+                    )
+                extra_ids = [int(item) for item in (added.get("ids") or [])]
+            first = documents[0]
             result = agent.update_document(
                 int(doc_id), first["content"], first["metadata"]
             )
             if result.get("status") != "success":
                 raise RuntimeError(str(result.get("message") or "更新知识片段失败"))
+            upserted = True
+            # 目标已换成新内容后再删旧分片（旧组仅此时失去定位目标）。
+            # 逐条删除：某一片失败不应连累其余旧分片，失败项在响应里报告，
+            # 调用方可按 leftover_ids 重试清理
+            if group:
+                removed_ids, leftover_ids = _delete_ids(old_ids, "删除旧分片")
         except Exception as original:
             # 补偿：删除本次已插入的其余分片，保持原记录可重试。逐条删除，
             # 失败项随异常一起报出（只写日志会让孤儿分片参与检索且无主可查）
@@ -1443,13 +1453,33 @@ def update_document(
                     "（kb-dedupe 不处理组内分片）"
                 ) from original
             raise
-        # 目标已换成新内容后再删旧分片（旧组仅此时失去定位目标）。
-        # 逐条删除：某一片失败不应连累其余旧分片，失败项在响应里报告，
-        # 调用方可按 leftover_ids 重试清理
-        removed_ids: list[int] = []
-        leftover_ids: list[int] = []
-        if group:
-            removed_ids, leftover_ids = _delete_ids(old_ids, "删除旧分片")
+        except BaseException:
+            # Ctrl-C / SystemExit 不会命中上面的 Exception 分支：整组替换是
+            # 「先插新片 → upsert 首片 → 删旧片」，中断可能留下新旧两版同时
+            # 可检索的中间态，且缺片的孤儿组不会被再次 kb-update 认领，只能
+            # 手动 kb-delete。尽力收敛到「旧版完整」（首片未换）或「新版完整」
+            # （首片已换即清旧片）；补偿失败只记日志，绝不掩盖原始中断
+            try:
+                if upserted:
+                    # 新组已完整：清掉旧分片（已删 id 再删无害）
+                    _delete_ids(old_ids, "中断后清理旧分片")
+                else:
+                    cleanup_ids = list(extra_ids)
+                    if new_group:
+                        cleanup_ids.extend(_group_member_ids(client, new_group))
+                    unique_ids: list[int] = []
+                    seen_ids: set[int] = set()
+                    for item_id in cleanup_ids:
+                        # extra_ids 之外的孤儿片（中断在 add_documents 内部、
+                        # 返回值尚未拿到）也要按组清掉
+                        if item_id not in seen_ids:
+                            seen_ids.add(item_id)
+                            unique_ids.append(item_id)
+                    _delete_ids(unique_ids, "中断后补偿删除分片")
+                _invalidate_hybrid_cache()
+            except Exception as exc:  # noqa: BLE001 - 不掩盖原始中断
+                logger.warning("更新中断后补偿失败：%s", exc)
+            raise
     payload: dict[str, Any] = {"status": "success", "id": int(doc_id)}
     if len(documents) > 1:
         payload["parts"] = len(documents)

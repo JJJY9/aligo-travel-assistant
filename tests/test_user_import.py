@@ -1115,6 +1115,72 @@ def test_import_discards_tombstones_for_restored_messages(monkeypatch):
     print("✓ 备份恢复解除已恢复消息的删除墓碑（幂等重导重试解禁）")
 
 
+def test_import_tombstone_discard_skips_deduped_answers(monkeypatch):
+    """被去重跳过的回答并未落库，其墓碑不能被解禁。
+
+    恢复备份时旧提问命中去重、随后的旧回答被连带跳过：若按备份全量
+    解禁，迟到的跨进程重放会把用户已删除的回答写回短期上下文。
+    """
+    from config import STORAGE_CONFIG
+
+    from context import storage as storage_module
+    from context.short_term_memory import _canonical_timestamp, message_content_id
+    from utils.user_import import import_user_data
+
+    calls: list[set[str]] = []
+    monkeypatch.setitem(
+        STORAGE_CONFIG, "redis_url", "redis://example.invalid:6379/0"
+    )
+    monkeypatch.setattr(
+        storage_module,
+        "discard_short_term_tombstones",
+        lambda session_id, user_id, content_ids: calls.append(
+            set(content_ids)
+        ),
+    )
+    store = _real_store("u-tomb-skip")
+    # 库中已有同内容提问（时间戳不同，内容级去重命中）：备份里的旧回答
+    # 会被 filter_import_messages 连带跳过，不会落库
+    store.add_chat_message(
+        "user", "重复问题", "s-skip", timestamp="2026-12-01T10:00:00"
+    )
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "重复问题",
+                "session_id": "s-skip",
+                "timestamp": "2026-11-01T09:00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "旧回答",
+                "session_id": "s-skip",
+                "timestamp": "2026-11-01T09:00:05",
+            },
+        ]
+    }
+    sections, errors = parse_user_export(
+        json.dumps(payload, ensure_ascii=False)
+    )
+    assert errors == []
+    counts = import_user_data(store, sections)
+    assert counts["messages_added"] == 0
+    assert counts["messages_skipped"] == 2
+    discarded = set().union(*calls) if calls else set()
+    skipped_answer = message_content_id(
+        {
+            "role": "assistant",
+            "content": "旧回答",
+            "timestamp": _canonical_timestamp("2026-11-01T09:00:05") or "",
+        }
+    )
+    assert skipped_answer not in discarded, (
+        "去重跳过、未落库的回答墓碑必须保留"
+    )
+    print("✓ 未恢复（去重跳过）的消息不解禁墓碑")
+
+
 def test_import_tombstone_fingerprint_matches_prepared_timestamp(monkeypatch):
     """缺时间戳恢复消息的墓碑指纹必须按落库补齐后的时间戳计算。
 
@@ -2889,6 +2955,97 @@ def test_cli_import_partial_failure_still_rolls_back_late_deleted(monkeypatch):
         "部分成功路径同样要回滚写入期间被删除的会话"
     )
     print("✓ CLI 导入部分失败时仍回滚迟到删除的会话")
+
+
+def test_import_partial_failure_backfills_applied_messages():
+    """消息段提交后失败：applied_out 必须已回填，供异常路径精确回滚。
+
+    等函数末尾一次性回填时，元数据段失败抛出的异常路径 applied 恒为空，
+    迟到删除回滚退化为 no-op，本次写入的消息永远留在库中。
+    """
+    from utils.errors import MemoryPersistenceError
+    from utils.user_import import import_user_data
+
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "已提交消息",
+                "session_id": "s-applied",
+                "timestamp": "2026-11-01T09:00:00",
+            }
+        ],
+        "session_titles": {"s-applied": "标题"},
+    }
+    sections, errors = parse_user_export(json.dumps(payload, ensure_ascii=False))
+    assert errors == []
+    store = _real_store("u-applied")
+
+    def boom(*args, **kwargs):
+        raise MemoryPersistenceError("模拟元数据段落盘失败")
+
+    store.set_session_titles = boom
+    applied: dict = {}
+    with pytest.raises(MemoryPersistenceError):
+        import_user_data(store, sections, applied_out=applied)
+    assert applied.get("added_messages"), (
+        "消息段已原子提交后失败，applied 必须已回填供回滚"
+    )
+    assert applied["added_messages"][0]["content"] == "已提交消息"
+    assert applied.get("messages_by_session") == {"s-applied": 1}
+    assert not applied.get("titles"), "回滚掉（batch 失败）的元数据不能报为已生效"
+    print("✓ 导入中途失败时 applied 已增量回填（消息段）")
+
+
+def test_cli_import_internal_failure_still_rolls_back_late_deleted(monkeypatch):
+    """导入内部中途失败（非 import_user_data 外层抛出）也要回滚迟到删除。"""
+    from utils import tombstones
+
+    payload = {
+        "chat_history": [
+            {
+                "role": "user",
+                "content": "恢复期间被删",
+                "session_id": "s-int-late",
+                "timestamp": "2026-11-01T09:00:00",
+            }
+        ],
+        "session_titles": {"s-int-late": "标题"},
+    }
+    path = _write_json(payload)
+    store = _real_store("u-cli-int-late")
+    flags = {"late": False}
+    original_add = store.add_chat_messages
+
+    def add_then_mark(*args, **kwargs):
+        written = original_add(*args, **kwargs)
+        flags["late"] = True
+        return written
+
+    from utils.errors import MemoryPersistenceError
+
+    def fail_metadata(*args, **kwargs):
+        raise MemoryPersistenceError("模拟元数据段落盘失败")
+
+    monkeypatch.setattr(store, "add_chat_messages", add_then_mark)
+    monkeypatch.setattr(
+        store, "set_session_titles", fail_metadata, raising=False
+    )
+    monkeypatch.setattr(
+        tombstones,
+        "is_sessions_deleted",
+        lambda user_id, session_ids: (
+            {"s-int-late"} if flags["late"] else set()
+        ),
+    )
+    code, out = _run_import(
+        monkeypatch, "u-cli-int-late", path, store, as_json=True
+    )
+    assert code == 1, out
+    assert store.get_chat_history(session_id="s-int-late") == [], (
+        "导入中途失败也要按已回填的 applied 精确删除本次写入的消息"
+    )
+    print("✓ 导入内部中途失败时仍回滚迟到删除的会话")
 
 
 def test_cli_import_keyboard_interrupt_still_rolls_back_late_deleted(monkeypatch):

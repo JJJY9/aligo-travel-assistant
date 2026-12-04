@@ -169,6 +169,65 @@ def cleanup_legacy_export_temp_files(
     return removed
 
 
+# 时钟命名的导出正式名形状：``<user>_<YYYYMMDD>T<时间>``，占名撞名时
+# 追加 ``-N``。只用于清扫 0 字节占位，非空文件一律不删
+_EXPORT_STEM_TIME_RE = re.compile(
+    r"(?:[0-9]{8}T[0-9A-Za-z.+]+|export)(?:-[0-9]+)?\Z"
+)
+
+
+def cleanup_incomplete_export_placeholders(
+    directory: str | os.PathLike[str],
+    stem_prefix: str,
+    older_than_sec: float = _STALE_TEMP_AGE_SEC,
+) -> int:
+    """清扫硬崩溃在正式备份名上留下的 0 字节占位，返回删除条数。
+
+    ``O_CREAT|O_EXCL`` 占名先在最终文件名上建 0 字节占位、随后才原子写
+    覆盖；SIGKILL / 断电 / 强关窗口时 except 清理不会执行，正式名上留下
+    0 字节 ``.json`` / ``.md``——备份脚本会把它当成一次成功备份，真正
+    恢复时解析失败。正常导出（临时文件 + os.replace）不会产出 0 字节
+    目标，因此只删「前缀匹配 + 时间戳形状匹配 + 大小为 0 + 超过年龄
+    阈值」的条目；年龄阈值同时保护并发导出刚建立的新鲜占位。失败静默。
+    """
+    now = time.time()
+    cutoff = now - max(0.0, older_than_sec)
+    prefix = f"{stem_prefix}_"
+    removed = 0
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return 0
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix):
+            continue
+        rest = name[len(prefix):]
+        if rest.endswith(".json"):
+            rest = rest[: -len(".json")]
+        elif rest.endswith(".md"):
+            rest = rest[: -len(".md")]
+        else:
+            continue
+        if not _EXPORT_STEM_TIME_RE.fullmatch(rest):
+            continue
+        try:
+            stat = entry.stat()
+            if stat.st_size != 0:
+                continue
+            mtime = stat.st_mtime
+            if (
+                mtime >= cutoff
+                and mtime - now <= FUTURE_MTIME_TOLERANCE_SEC
+            ):
+                continue
+            os.remove(entry.path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def cleanup_orphan_temp_files(
     directory: str | os.PathLike[str],
     older_than_sec: float = _STALE_TEMP_AGE_SEC,

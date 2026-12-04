@@ -2594,6 +2594,111 @@ def test_checkpoint_clear_runs_off_event_loop():
     print("✓ 检查点清理离开事件循环线程")
 
 
+def test_orchestrator_receives_explicit_user_query():
+    """本轮原话显式交给编排器，不依赖共享短期窗口末条。
+
+    多实例并发 / 短期写失败回退影子时，窗口末条可能是别的回合提问；
+    编排若据此推导 user_query，会出现「按他人问题作答、按本轮落库」。
+    """
+
+    class _RecordingOrchestrator(_FakeOrchestrator):
+        def __init__(self):
+            super().__init__()
+            self.user_query = "__unset__"
+
+        async def reply(self, intention, on_event=None, user_query=None):
+            self.user_query = user_query
+            return await super().reply(intention, on_event=on_event)
+
+    runtime, memory = _make_runtime()
+    runtime.orchestrator = _RecordingOrchestrator()
+    memory.get_recent_context = lambda n_turns=5: [
+        {"role": "user", "content": "别的实例暂存的提问"}
+    ]
+    asyncio.run(runtime.ask("本轮原话"))
+    assert runtime.orchestrator.user_query == "本轮原话", (
+        "编排器必须收到本请求已知的用户原话"
+    )
+    print("✓ 编排器收到显式 user_query（不取共享窗口末条）")
+
+
+def test_reconcile_crashed_turn_removes_orphan_question():
+    """硬崩溃遗留的无回答提问在读取时被清理（长期也没有该回合）。"""
+    runtime, memory = _make_runtime()
+    removed = []
+    memory.remove_turn = lambda content, turn_id: (
+        removed.append((content, turn_id)),
+        1,
+    )[1]
+    memory.get_chat_history = lambda limit=None, session_id=None: []
+    recent = [
+        {
+            "role": "user",
+            "content": "孤儿问题",
+            "timestamp": "2020-01-01T00:00:00",
+            "metadata": {"client_turn_id": "t-old"},
+        }
+    ]
+    out = runtime._reconcile_crashed_turn(recent)
+    assert out == [], "孤儿提问不能进入本轮上下文"
+    assert removed == [("孤儿问题", "t-old")], removed
+    print("✓ 崩溃遗留孤儿提问按回合 id 清理")
+
+
+def test_reconcile_crashed_turn_backfills_missing_assistant():
+    """反向崩溃（长期已提交、助手副本未装回）：补进短期窗口与上下文。"""
+    runtime, memory = _make_runtime()
+    seeded = []
+    memory.seed_fallback_context = lambda messages: seeded.extend(messages)
+    assistant_content = json.dumps(
+        {"results": [], "_meta": {"client_turn_id": "t-old"}},
+        ensure_ascii=False,
+    )
+    memory.get_chat_history = lambda limit=None, session_id=None: [
+        {
+            "role": "user",
+            "content": "被中断的回答",
+            "timestamp": "2020-01-01T00:00:00",
+        },
+        {
+            "role": "assistant",
+            "content": assistant_content,
+            "timestamp": "2020-01-01T00:00:05",
+        },
+    ]
+    recent = [
+        {
+            "role": "user",
+            "content": "被中断的回答",
+            "timestamp": "2020-01-01T00:00:00",
+            "metadata": {"client_turn_id": "t-old"},
+        }
+    ]
+    out = runtime._reconcile_crashed_turn(recent)
+    assert out[-1]["role"] == "assistant", out
+    assert out[-1]["content"] == assistant_content
+    assert seeded and seeded[0]["role"] == "assistant", seeded
+    print("✓ 崩溃丢失的助手副本由长期记忆补回")
+
+
+def test_reconcile_crashed_turn_keeps_fresh_staged_question():
+    """年龄门槛内的暂存提问（另一实例在途回合）不能被当作孤儿删除。"""
+    from datetime import datetime
+
+    runtime, memory = _make_runtime()
+    memory.remove_turn = lambda *args: pytest.fail("在途回合不能清理")
+    recent = [
+        {
+            "role": "user",
+            "content": "在途问题",
+            "timestamp": datetime.now().isoformat(),
+            "metadata": {"client_turn_id": "t-new"},
+        }
+    ]
+    assert runtime._reconcile_crashed_turn(recent) == recent
+    print("✓ 年轻暂存提问受年龄门槛保护")
+
+
 if __name__ == "__main__":
     import _stdio
     import _tmp_registry
@@ -2705,6 +2810,10 @@ if __name__ == "__main__":
     test_zero_usage_delta_is_not_settled()
     test_legacy_zero_pending_usage_discarded()
     test_unsettled_usage_mutations_are_locked()
+    test_orchestrator_receives_explicit_user_query()
+    test_reconcile_crashed_turn_removes_orphan_question()
+    test_reconcile_crashed_turn_backfills_missing_assistant()
+    test_reconcile_crashed_turn_keeps_fresh_staged_question()
     if _DIRECT_RUN_SKIP:
         print(f"直跑未纳入 {len(_DIRECT_RUN_SKIP)} 个用例（需 pytest 专用夹具或真实服务）")
     print("\n全部通过")

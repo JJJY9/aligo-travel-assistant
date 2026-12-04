@@ -2349,6 +2349,50 @@ def test_update_group_leftover_reported_when_delete_fails(monkeypatch):
     print("✓ 整组替换删除失败的旧分片单独报告")
 
 
+def test_update_document_interrupt_compensates_inserted_parts(monkeypatch):
+    """Ctrl-C 落在整组替换中途：已插入的新分片尽最大努力删除。
+
+    KeyboardInterrupt / SystemExit 不是 Exception：旧实现的补偿只捕获
+    Exception，中断后新分片留在库里与旧组同时可检索，孤儿组也不会再被
+    kb-update 认领。
+    """
+    from pathlib import Path
+
+    def _meta(part):
+        return json.dumps({"part": str(part), "parts": "3", "group": "g-old"})
+
+    rows = [
+        {"id": 1, "content": "第一段", "metadata": _meta(1)},
+        {"id": 2, "content": "第二段", "metadata": _meta(2)},
+        {"id": 3, "content": "第三段", "metadata": _meta(3)},
+    ]
+    fake_client = _FakeMilvusClient(rows)
+    monkeypatch.setattr(knowledge_admin, "_client", lambda: fake_client)
+    monkeypatch.setattr(
+        knowledge_admin, "knowledge_db_path", lambda: Path(__file__)
+    )
+
+    class _InterruptAgent:
+        def add_documents(self, documents):
+            return {"status": "success", "ids": [10, 11], "total_count": 2}
+
+        def update_document(self, doc_id, content, metadata):
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(
+        knowledge_admin, "_get_agent", lambda: _InterruptAgent()
+    )
+    with pytest.raises(KeyboardInterrupt):
+        knowledge_admin.update_document(2, "长" * 1000)
+    assert set(fake_client.deleted) == {10, 11}, (
+        f"中断后已插入的新分片必须尽力删除（实际 {fake_client.deleted}）"
+    )
+    assert 1 not in fake_client.deleted and 3 not in fake_client.deleted, (
+        "首片尚未替换成功时旧分片不能删"
+    )
+    print("✓ 整组替换被 Ctrl-C 中断时补偿删除新分片")
+
+
 def test_import_partial_group_repairs_missing_parts(monkeypatch):
     """部分分片已存在时只补缺失分片：残缺组被补齐而不是永久残留。"""
     from pathlib import Path
@@ -4863,6 +4907,7 @@ if __name__ == "__main__":
     test_bounded_metadata_keeps_internal_keys()
     for case in (
         test_list_documents_parses_sorts_and_filters,
+        test_update_document_interrupt_compensates_inserted_parts,
         test_list_documents_search_ignores_metadata_keys,
         test_search_hit_covers_compat_invisible_and_nfd,
         test_cleanup_loads_collection_outside_write_lock,

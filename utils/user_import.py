@@ -3055,12 +3055,17 @@ def import_user_data(
 
 
 def _discard_restored_message_tombstones(
-    store: Any, sections: dict[str, Any]
+    store: Any,
+    messages: list[dict[str, Any]],
+    *,
+    added_messages: list[dict[str, Any]] | None = None,
 ) -> None:
-    """解除本次恢复消息的删除墓碑（尽力而为，失败不影响已完成的导入）。
+    """解除本次确实恢复的消息的删除墓碑（尽力而为，失败不影响导入）。
 
-    只解除备份里确实恢复的消息指纹；其它被删除轮次的墓碑保持原样，
-    故障重放 / 回填不会复活用户真正删掉的内容。
+    只解除「本次真正落库（新增）」或「已按完全一致身份存在于库中」
+    的消息指纹；被去重跳过的提问 / 连带回答并未写入库，它们（以及其它
+    被删除轮次）的墓碑保持原样，故障重放 / 回填不会复活用户真正删掉
+    的内容。
     """
     try:
         from config import STORAGE_CONFIG
@@ -3070,7 +3075,6 @@ def _discard_restored_message_tombstones(
             return
     except Exception:  # noqa: BLE001 - 配置不可读时跳过解禁
         return
-    messages = sections.get("messages") or []
     if not messages:
         return
     try:
@@ -3091,15 +3095,60 @@ def _discard_restored_message_tombstones(
     if not dict_rows:
         return
     prepared = prepare_import_messages(dict_rows)
+    # 本次真正写入的消息身份（会话 / 角色 / 内容）：add_chat_messages 的
+    # 去重会跳过「提问已存在时该轮随后的回答」与跨轮同文回答，这些消息
+    # 并未落库，不能按备份全量解禁
+    added_keys = {
+        (
+            str(item.get("session_id")),
+            str(item.get("role")),
+            str(item.get("content") or ""),
+        )
+        for item in (added_messages or [])
+        if item.get("session_id") is not None
+    }
+    # 幂等重跑（新增为 0）时按「完全一致身份已在库中」识别真正恢复的
+    # 消息：读取失败只信新增列表（少解禁不误放，重跑可再补）
+    sessions = {
+        str(message.get("session_id"))
+        for message in prepared
+        if message.get("session_id") is not None
+    }
+    existing_by_session: dict[str, set[tuple[str, str, str]]] = {}
+    for session_id in sessions:
+        try:
+            history = store.get_chat_history(session_id=session_id)
+        except Exception:  # noqa: BLE001 - 读取失败按「不在库中」保守处理
+            continue
+        existing_by_session[session_id] = {
+            (
+                str(row.get("role") or ""),
+                str(row.get("content") or ""),
+                _canonical_timestamp(row.get("timestamp")) or "",
+            )
+            for row in history
+            if isinstance(row, dict)
+        }
     by_session: dict[str, list[str]] = {}
     for message in prepared:
-        session_id = message.get("session_id")
+        row_session = message.get("session_id")
         role = message.get("role")
         content = message.get("content")
-        if session_id is None or role not in ("user", "assistant"):
+        if row_session is None or role not in ("user", "assistant"):
             continue
         if not isinstance(content, str):
             continue
+        session_key = str(row_session)
+        if (session_key, str(role), content) not in added_keys:
+            timestamp_key = _canonical_timestamp(message.get("timestamp")) or ""
+            if (
+                str(role),
+                content,
+                timestamp_key,
+            ) not in existing_by_session.get(session_key, set()):
+                # 本条备份消息未落库也不是库内既有行（去重跳过的回答）：
+                # 其墓碑必须保留，迟到重放仍要被拦住
+                continue
         fingerprint = message_content_id(
             {
                 "role": role,
@@ -3108,7 +3157,7 @@ def _discard_restored_message_tombstones(
                 or "",
             }
         )
-        by_session.setdefault(str(session_id), []).append(fingerprint)
+        by_session.setdefault(session_key, []).append(fingerprint)
     for session_id, fingerprints in by_session.items():
         try:
             discard_short_term_tombstones(session_id, user_id, fingerprints)
@@ -3305,6 +3354,14 @@ def _import_user_data_locked(
             added = int(added if added is not None else len(messages))
             result["messages_added"] = added
             result["messages_skipped"] = len(messages) - added
+            if applied_out is not None:
+                # 消息段返回即已原子提交（JSON 一次落盘 / PG 单事务），
+                # 立即回填：后续元数据段 / ensure_persisted 失败时，
+                # 异常路径的迟到删除回滚仍能按 applied 精确删除本次
+                # 写入的消息（等函数末尾一次性回填时异常路径 applied
+                # 恒为空，回滚退化为 no-op）
+                applied_out["added_messages"] = list(msg_added)
+                applied_out["messages_by_session"] = dict(msg_by_session)
             matched = int(matched_out[0]) if matched_out else 0
             if added > 0 or matched > 0:
                 # 墓碑解禁紧跟消息段真正落库之后：后续元数据段失败会抛
@@ -3318,7 +3375,9 @@ def _import_user_data_locked(
                 # 为 0 也必须重试解禁，否则墓碑要等 TTL 才失效。matched=0
                 # 且 added=0 说明一条合法消息都没进库，不能按全量 sections
                 # 清墓碑
-                _discard_restored_message_tombstones(store, sections)
+                _discard_restored_message_tombstones(
+                    store, messages, added_messages=msg_added
+                )
 
         titles = sections.get("titles", {})
         pinned = sections.get("pinned", [])
@@ -3377,6 +3436,12 @@ def _import_user_data_locked(
                     result["pinned"] = 0
                     result["archived"] = 0
                 raise
+            if applied_out is not None:
+                # 元数据批正常退出才回填：批内异常时 write_batch 已整体
+                # 回滚，applied 集合里的条目不成立（异常路径不做计数扣减）
+                applied_out["titles"] = set(applied_titles)
+                applied_out["pinned"] = set(applied_pinned)
+                applied_out["archived"] = set(applied_archived)
     except PartialImportError as exc:
         # 行程批本来就是逐行提交：它抛出的条数只含本批。偏好段（以及
         # 先于行程写入的其它段）此前已提交，必须合并进 created/updated，
