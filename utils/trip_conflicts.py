@@ -10,6 +10,7 @@ from datetime import date, datetime
 from itertools import islice
 from typing import Any
 
+from utils.clock import today as clock_today
 from utils.trip_export import normalize_identity_date
 
 logger = logging.getLogger(__name__)
@@ -386,7 +387,10 @@ def trip_state_label(trip: dict[str, Any], today: date | None = None) -> str:
     if interval is None:
         return ""
     start, end = interval
-    current = today if today is not None else datetime.now().date()
+    # 未显式传 today 时用请求级时钟（未绑定则与 datetime.now().date() 相同）：
+    # /api/chat 回合内调用方若省略 today，应与提示词、相对日期解析共用同一个
+    # 冻结的「现在」，不能各自读系统时钟
+    current = today if today is not None else clock_today()
     if start.date() <= current <= end.date():
         return "进行中"
     if start.date() > current:

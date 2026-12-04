@@ -622,6 +622,27 @@ function scenarioRender(source) {
     date_chinese: invoke("normalizeISODate", "2026年12月10日"),
     date_day_suffix: invoke("normalizeISODate", "2026年12月10号"),
     date_time_suffix: invoke("normalizeISODate", "2026-03-12T10:00:00"),
+    date_arabic_indic: invoke("normalizeISODate", "٢٠٢٦-١٢-٠٤"),
+    // 补充平面数字（双代理对）也要按 Nd 区块折算，不能按 UTF-16 码元错位
+    date_math_digits: invoke(
+      "normalizeISODate",
+      `${[2, 0, 2, 6].map((d) => String.fromCodePoint(0x1d7d8 + d)).join("")}-` +
+        `${[1, 2].map((d) => String.fromCodePoint(0x1d7d8 + d)).join("")}-` +
+        `${[0, 4].map((d) => String.fromCodePoint(0x1d7d8 + d)).join("")}`,
+    ),
+    date_bom: invoke("normalizeISODate", "﻿2026-12-04"),
+    dates_placeholder: invoke("tripDatesText", {
+      start_date: "2026-12-01",
+      end_date: "9999-12-31",
+    }),
+    dates_inverted: invoke("tripDatesText", {
+      start_date: "2026-12-05",
+      end_date: "2026-12-01",
+    }),
+    dates_plain: invoke("tripDatesText", {
+      start_date: "2026-12-01",
+      end_date: "2026-12-03",
+    }),
     status_placeholder_end: invoke("tripStatus", {
       start_date: "2020-01-01",
       end_date: "9999-12-31",
@@ -9527,6 +9548,93 @@ function scenarioTimeConsistency(source) {
   })()`);
 }
 
+function scenarioTripStateR128(source) {
+  // 侧栏「下一行程」：陈旧快照按当前 today 复核；本地删除命中时清空、
+  // 更新命中时合并。刷新静默失败后不能继续显示已结束 / 已删除的行程。
+  const env = buildEnv(source);
+  const run = (code) => runIn(env, code);
+  return run(`(() => {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const day = (offset) => {
+      const d = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + offset,
+      );
+      return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+    };
+    const past = {
+      trip_id: "trip_past",
+      origin: "北京",
+      destination: "上海",
+      start_date: day(-3),
+      end_date: day(-2),
+      purpose: "出差",
+    };
+    const future = {
+      trip_id: "trip_future",
+      origin: "北京",
+      destination: "杭州",
+      start_date: day(2),
+      end_date: day(3),
+      purpose: "会议",
+    };
+    loadUpcomingWeather = () => {};
+    state.tripsFilter = "";
+    state.tripsStatusFilter = "";
+
+    // (a) next_trip 已结束且手上没有完整列表：隐藏卡片（不能回落成
+    // 「即将出行」文案继续展示一条已结束行程）
+    state.tripsExpanded = false;
+    state.tripsAll = [];
+    state.tripsAllTotal = 0;
+    state.status = { trips: [past], next_trip: past, trip_count: 2 };
+    renderUpcoming(state.status.next_trip);
+    const staleHidden = els.upcoming.hidden;
+
+    // (b) 已加载完整、未筛选列表：按当前 today 重新选择
+    state.tripsExpanded = true;
+    state.tripsAll = [future, past];
+    state.tripsAllTotal = 2;
+    renderUpcoming(state.status.next_trip);
+    const reselected = {
+      hidden: els.upcoming.hidden,
+      route: els.upcomingRoute.textContent,
+      label: els.upcomingLabel.textContent,
+    };
+
+    // (c) 删除命中 next_trip：本地清空后再重绘 → 隐藏
+    state.tripsExpanded = false;
+    state.tripsAll = [];
+    state.tripsAllTotal = 0;
+    state.status = { trips: [future], next_trip: future, trip_count: 1 };
+    forgetTripInLocalState("trip_future");
+    const afterForget = {
+      nextTrip: state.status.next_trip,
+      count: state.status.trip_count,
+    };
+    renderUpcoming(afterForget.nextTrip);
+    const forgetHidden = els.upcoming.hidden;
+
+    // (d) 更新命中 next_trip：卡片日期与列表行一致
+    const changed = { ...future, end_date: day(4) };
+    state.status = { trips: [future], next_trip: future, trip_count: 1 };
+    rememberTripInLocalState(changed, false);
+    const afterRemember = state.status.next_trip;
+    renderUpcoming(afterRemember);
+    return {
+      staleHidden,
+      reselected,
+      afterForget,
+      forgetHidden,
+      rememberedEnd: afterRemember && afterRemember.end_date,
+      expectedEnd: changed.end_date,
+      cardText: els.upcomingDate.textContent,
+    };
+  })()`);
+}
+
 function scenarioUserFieldErrorReset(source) {
   // 重新打开记忆面板：程序化回填合法 ID 时清掉上一次校验失败的错误标记
   const env = buildEnv(source);
@@ -10320,6 +10428,8 @@ async function main() {
     payload = scenarioRenderedStartReset(source);
   } else if (scenario === "timeConsistency") {
     payload = scenarioTimeConsistency(source);
+  } else if (scenario === "tripStateR128") {
+    payload = scenarioTripStateR128(source);
   } else if (scenario === "userFieldErrorReset") {
     payload = scenarioUserFieldErrorReset(source);
   } else if (scenario === "archiveRefreshWindow") {

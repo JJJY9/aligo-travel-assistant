@@ -1565,6 +1565,60 @@ def test_trip_add_updates_same_identity_at_limit(monkeypatch):
     shutil.rmtree(storage_dir, ignore_errors=True)
     print("✓ trip-add 恰好在上限时同身份更新放行")
 
+
+def test_trips_status_and_state_share_frozen_today(monkeypatch):
+    """同一命令的 --status 过滤与 --json state 共用一个「今天」。
+
+    缺省 --today 时在入口冻结一次：过滤循环与输出循环之间即使跨过午夜，
+    也不会出现「筛成即将出行、行内 state 却是进行中」的自相矛盾。
+    """
+    import utils.clock as clock
+
+    store = _FakeStore([_trip("上海", "2026-06-02", "2026-06-02", trip_id="t1")])
+    monkeypatch.setattr(
+        storage, "create_long_term_memory", lambda *args, **kwargs: store
+    )
+    calls = {"count": 0}
+
+    def _crossing_now():
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return datetime(2026, 6, 1, 23, 59, 59)
+        return datetime(2026, 6, 2, 0, 0, 1)
+
+    monkeypatch.setattr(clock, "now", _crossing_now)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.run_trips_list_standalone(
+            "u-freeze", as_json=True, status_filter="upcoming"
+        )
+    payload = json.loads(out.getvalue())
+    assert code == 0
+    assert payload["status"] == "即将出行"
+    assert [trip["destination"] for trip in payload["trips"]] == ["上海"]
+    assert payload["trips"][0]["state"] == "即将出行", (
+        "count/status 过滤与行内 state 必须使用同一个冻结的今天"
+    )
+    assert calls["count"] == 1, "缺省 today 只允许在命令入口取一次时钟"
+    print("✓ trips 缺省 today 在入口冻结一次（跨午夜不矛盾）")
+
+
+def test_json_trip_view_computed_state_wins_over_stored(monkeypatch):
+    """存储行自带 state 键时，--json 仍输出按 --today 计算的状态。"""
+
+    view = cli._json_trip_view(
+        {
+            "trip_id": "trip_state",
+            "start_date": "2026-12-10",
+            "end_date": "2026-12-12",
+            "state": "已结束",
+        },
+        date(2026, 12, 1),
+    )
+    assert view["state"] == "即将出行", view
+    print("✓ trips --json 计算状态覆盖存储行同名字段")
+
+
 if __name__ == "__main__":
     # 用例常用 tempfile.mkdtemp() 自建记忆目录：直跑没有 pytest 的
     # conftest 回收，登记后在进程退出时统一清理
@@ -1590,6 +1644,8 @@ if __name__ == "__main__":
         test_filter_trips_by_query_helper,
         test_trips_status_filter_text_and_json,
         test_trips_json_state_honors_today,
+        test_trips_status_and_state_share_frozen_today,
+        test_json_trip_view_computed_state_wins_over_stored,
         test_trips_with_conflicts_uses_pool_without_mutation,
         test_trips_list_json,
         test_trips_list_output,

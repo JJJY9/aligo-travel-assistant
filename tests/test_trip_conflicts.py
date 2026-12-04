@@ -366,6 +366,28 @@ def test_placeholder_end_counts_as_single_day():
     print("✓ 9999-12-31 占位返程按单日参与状态 / 冲突")
 
 
+def test_state_and_stats_default_today_follow_request_clock(monkeypatch):
+    """省略 today 时状态与统计使用请求级冻结时钟，不再各读系统日期。"""
+    import utils.clock as clock
+    from utils.trip_conflicts import trip_state_label
+    from utils.travel_stats import summarize_travel
+
+    monkeypatch.setattr(clock, "now", lambda: datetime(2026, 6, 2, 0, 30, 0))
+    trip = {
+        "trip_id": "t-clock",
+        "destination": "杭州",
+        "start_date": "2026-06-02",
+        "end_date": "2026-06-02",
+    }
+    # 系统真实日期（2026-12-04）会判「已结束」；请求时钟冻结在 06-02
+    assert trip_state_label(trip) == "进行中"
+    summary = summarize_travel([trip])
+    assert summary["active"] == 1, summary
+    # 显式 today 仍优先于请求时钟
+    assert trip_state_label(trip, today=date(2026, 6, 1)) == "即将出行"
+    print("✓ 缺省 today 跟随请求级时钟（状态 / 统计同口径）")
+
+
 def test_slash_dates_overlap_detected():
     """斜杠日期的行程与 ISO 行程的真实重叠不能被漏报。"""
     slash_trip = {
@@ -658,4 +680,12 @@ if __name__ == "__main__":
             _mp_thread.undo()
     finally:
         _shim.close()
+    # 时钟用例需要 monkeypatch fixture：直跑时用独立实例并在结束时还原
+    import pytest as _pytest_clock
+
+    _mp_clock = _pytest_clock.MonkeyPatch()
+    try:
+        test_state_and_stats_default_today_follow_request_clock(_mp_clock)
+    finally:
+        _mp_clock.undo()
     print("\n全部通过")

@@ -9,9 +9,9 @@ trip_interval 的身份口径（斜杠 / 未补零 / 全角数字可识别），
 严格 ISO 日期的行程（见 _trip_date_is_valid），同一份历史可能前者多、
 后者少。
 """
-from datetime import datetime
 from typing import Any
 
+from utils.clock import today as clock_today
 from utils.entity_normalize import normalize_city_display
 
 
@@ -29,7 +29,9 @@ def summarize_travel(
     """
     from utils.trip_conflicts import trip_interval
 
-    current = today or datetime.now().date()
+    # 与 trip_state_label 同口径：未显式传 today 时用请求级时钟（未绑定时
+    # 与 datetime.now().date() 逐值相同），回合内所有环节共用冻结的「现在」
+    current = today or clock_today()
     cities: set[str] = set()
     active = 0
     upcoming = 0
