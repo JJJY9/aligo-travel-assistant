@@ -184,6 +184,7 @@ from utils.session_markdown import (
     render_all_sessions_markdown,
     sanitize_body,
     sanitize_title,
+    trim_chronological_memo,
 )
 from utils.skill_paths import knowledge_init_command, resolve_skills_root, skill_scripts
 from utils.trip_conflicts import filter_trips_by_query as _filter_trips_by_query
@@ -8976,6 +8977,9 @@ def create_app(model: Any = None) -> FastAPI:
         """
         rate_headers = _enforce_read_rate_limit(state, request)
         entry_epoch = _export_start_epoch(request, user_id)
+        # 上轮导出（尤其超大账号）可能留下大量时间戳记忆化条目：本轮
+        # 开始前按阈值回收，避免 Web worker 长期持有数十 MB
+        trim_chronological_memo()
         # 存储文件本身已超导入上限（JSON 后端）：整份读取 + 渲染只会放大
         # 内存，与 /api/export 的读取前 413 同口径（PG 后端返回 None）。
         oversized = _oversized_storage_size(user_id)
@@ -9053,6 +9057,7 @@ def create_app(model: Any = None) -> FastAPI:
             _reject_oversized_rendered_export(html)
             filename = f"aligo_sessions_{safe_user}.html"
             logger.info("Exported %s sessions (html) for %s", count, user_id)
+            trim_chronological_memo()
             return Response(
                 content=html,
                 media_type="text/html; charset=utf-8",
@@ -9074,6 +9079,7 @@ def create_app(model: Any = None) -> FastAPI:
         _reject_oversized_rendered_export(markdown)
         filename = f"aligo_sessions_{safe_user}.md"
         logger.info("Exported %s sessions for %s", count, user_id)
+        trim_chronological_memo()
         return Response(
             content=markdown,
             media_type="text/markdown; charset=utf-8",

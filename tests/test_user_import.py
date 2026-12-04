@@ -1181,6 +1181,180 @@ def test_import_tombstone_discard_skips_deduped_answers(monkeypatch):
     print("✓ 未恢复（去重跳过）的消息不解禁墓碑")
 
 
+def test_tombstone_discard_skips_history_reads_when_all_messages_added(monkeypatch):
+    """首次导入（全部消息新增）不应按会话重读既有历史。
+
+    大账号（2000 会话 / 12 万条）逐会话读取在 JSON 后端要全表过滤
+    2000 次、PG 后端 2000 次往返，而 added_keys 已覆盖全部恢复消息时
+    这份 existing_by_session 一次都不会被使用。
+    """
+    from config import STORAGE_CONFIG
+
+    from context import storage as storage_module
+    from utils.user_import import _discard_restored_message_tombstones
+
+    monkeypatch.setitem(
+        STORAGE_CONFIG, "redis_url", "redis://example.invalid:6379/0"
+    )
+    discarded: list[str] = []
+    monkeypatch.setattr(
+        storage_module,
+        "discard_short_term_tombstones",
+        lambda session_id, user_id, content_ids: discarded.append(
+            str(session_id)
+        ),
+    )
+    calls: list[dict] = []
+
+    class _Store:
+        user_id = "u-perf"
+
+        def get_chat_history(self, **kwargs):
+            calls.append(kwargs)
+            return []
+
+    messages = [
+        {
+            "role": "user",
+            "content": f"问题 {index}",
+            "session_id": f"s{index}",
+            "timestamp": f"2026-11-0{index + 1}T09:00:00",
+        }
+        for index in range(3)
+    ]
+    added = [
+        {
+            "session_id": message["session_id"],
+            "role": message["role"],
+            "content": message["content"],
+        }
+        for message in messages
+    ]
+    _discard_restored_message_tombstones(
+        _Store(), messages, added_messages=added
+    )
+    assert calls == [], "全部消息已新增时不应读取既有历史"
+    assert discarded == []
+    print("✓ 首次导入的墓碑解禁不读取既有历史")
+
+
+def test_tombstone_discard_reads_history_once_for_pending_sessions(monkeypatch):
+    """幂等重导只为「本次未新增」的会话判定库内身份，且只整表读取一次。"""
+    from config import STORAGE_CONFIG
+
+    from context import storage as storage_module
+    from utils.user_import import _discard_restored_message_tombstones
+
+    monkeypatch.setitem(
+        STORAGE_CONFIG, "redis_url", "redis://example.invalid:6379/0"
+    )
+    discarded: list[tuple[str, set[str]]] = []
+    monkeypatch.setattr(
+        storage_module,
+        "discard_short_term_tombstones",
+        lambda session_id, user_id, content_ids: discarded.append(
+            (str(session_id), set(content_ids))
+        ),
+    )
+    calls: list[dict] = []
+
+    class _Store:
+        user_id = "u-perf"
+
+        def get_chat_history(self, **kwargs):
+            calls.append(kwargs)
+            return [
+                {
+                    "role": "user",
+                    "content": "问题 0",
+                    "session_id": "s0",
+                    "timestamp": "2026-11-01T09:00:00",
+                },
+                {
+                    "role": "user",
+                    "content": "问题 1",
+                    "session_id": "s1",
+                    "timestamp": "2026-11-02T09:00:00",
+                },
+                # 不在待解禁集合里的会话：不参与判定
+                {
+                    "role": "user",
+                    "content": "别的",
+                    "session_id": "s9",
+                    "timestamp": "2026-11-03T09:00:00",
+                },
+            ]
+
+    messages = [
+        {
+            "role": "user",
+            "content": f"问题 {index}",
+            "session_id": f"s{index}",
+            "timestamp": f"2026-11-0{index + 1}T09:00:00",
+        }
+        for index in range(2)
+    ]
+    _discard_restored_message_tombstones(_Store(), messages, added_messages=[])
+    assert calls == [{}], "多个会话只需一次整表读取"
+    assert {session_id for session_id, _ in discarded} == {"s0", "s1"}
+    assert all(fingerprints for _, fingerprints in discarded)
+    print("✓ 幂等重导的墓碑解禁只整表读取一次")
+
+
+def test_import_clears_timestamp_memo_after_finish():
+    """导入结束释放导入链路的排序键缓存（大备份最多 20 万条时间戳）。"""
+    from utils.timestamps import (
+        _cached_import_chronological_key,
+        clear_import_chronological_cache,
+    )
+
+    clear_import_chronological_cache()
+    sections, errors = parse_user_export(
+        json.dumps(_export_payload(), ensure_ascii=False)
+    )
+    assert errors == []
+    store = _real_store("u-perf-cache")
+    import_user_data(store, sections)
+    assert _cached_import_chronological_key.cache_info().currsize == 0, (
+        "导入结束后排序键缓存必须清空，避免 Web 进程长期持有"
+    )
+    print("✓ 导入结束后清空排序键缓存")
+
+
+def test_import_prepare_and_merge_reuse_cached_sort_keys():
+    """导入的预检 / 写入 prepare 与合并排序共用一次时间戳解析。"""
+    from context.long_term_memory import _merge_messages_chronologically
+    from utils.timestamps import chronological_key, import_chronological_key
+
+    for value in (
+        "2026-11-01T09:00:00",
+        "2026-11-01T10:00:00+08:00",
+        "",
+        None,
+        "not-a-date",
+    ):
+        assert import_chronological_key(value) == chronological_key(value)
+    history = [
+        {"role": "user", "content": "Q1", "timestamp": "2026-11-01T09:00:00"},
+        {"role": "assistant", "content": "A1", "timestamp": "2026-11-01T09:00:05"},
+    ]
+    incoming = [
+        {"role": "user", "content": "Q2", "timestamp": "2026-11-02T09:00:00"}
+    ]
+    assert _merge_messages_chronologically(history, incoming) is True
+    assert [row["content"] for row in history] == ["Q1", "A1", "Q2"]
+    # 入站为空且历史已有序：不重排、不报告变化
+    assert _merge_messages_chronologically(history, []) is False
+    # 乱序历史（旧版本追加在末尾）：仍要归位并报告变化
+    unsorted = [
+        {"role": "user", "content": "新", "timestamp": "2026-11-03T09:00:00"},
+        {"role": "user", "content": "旧", "timestamp": "2026-11-01T09:00:00"},
+    ]
+    assert _merge_messages_chronologically(unsorted, []) is True
+    assert [row["content"] for row in unsorted] == ["旧", "新"]
+    print("✓ 导入排序键记忆化且合并快路径与稳定排序等价")
+
+
 def test_import_tombstone_fingerprint_matches_prepared_timestamp(monkeypatch):
     """缺时间戳恢复消息的墓碑指纹必须按落库补齐后的时间戳计算。
 

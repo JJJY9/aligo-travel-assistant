@@ -789,6 +789,28 @@ def test_collection_export_parses_each_timestamp_once():
     print("✓ 合集导出每条时间戳只解析一次")
 
 
+def test_trim_chronological_memo_keeps_small_caches():
+    """合集导出的时间戳缓存按条目阈值回收：小账号保留、大账号导出后释放。"""
+    import utils.session_markdown as module
+
+    module._cached_chronological_key.cache_clear()
+    try:
+        tz_epoch = module._tz_epoch()
+        for index in range(3):
+            module._cached_chronological_key(
+                tz_epoch, f"2026-11-0{index + 1}T10:00:00"
+            )
+        module.trim_chronological_memo()
+        assert module._cached_chronological_key.cache_info().currsize == 3, (
+            "小于阈值的热缓存应保留，加速重复导出"
+        )
+        module.trim_chronological_memo(min_entries=2)
+        assert module._cached_chronological_key.cache_info().currsize == 0
+    finally:
+        module._cached_chronological_key.cache_clear()
+    print("✓ 合集导出后按阈值回收时间戳缓存")
+
+
 def test_title_and_preview_truncation_respects_grapheme_clusters():
     """按码点硬切会切开 ZWJ emoji / 组合附加符，标题与预览按字素簇截断。"""
     from utils.session_title import (
@@ -906,6 +928,7 @@ if __name__ == "__main__":
     test_tab_indented_tilde_fence_cannot_open_fence()
     test_latest_timestamp_keeps_first_on_ties_and_invalid()
     test_collection_export_parses_each_timestamp_once()
+    test_trim_chronological_memo_keeps_small_caches()
     test_render_all_sessions_matches_with_precomputed_grouping()
     test_title_strips_terminal_controls()
     test_message_body_escaped_in_export()

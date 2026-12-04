@@ -3040,18 +3040,25 @@ def import_user_data(
     # 存量 + 本备份不能越过导出上限：否则恢复后 /api/export 与 CLI
     # user-export 永久 413 / 中止，该账号再也导不出备份（上限要避免的正是
     # 这种不可恢复状态）。重复行按去重语义不计入新增，见 _enforce_import_limits
-    _enforce_import_limits(store, sections)
-    with _import_exclusion(store):
-        result = _import_user_data_locked(
-            store,
-            sections,
-            knowledge_unverified,
-            applied_out=applied_out,
-            hint_channel=hint_channel,
-        )
-    # 消息墓碑的解禁已在 _import_user_data_locked 的消息段落库后立即执行
-    # （部分成功 / 后续段失败时也要解禁），这里不再重复
-    return result
+    try:
+        _enforce_import_limits(store, sections)
+        with _import_exclusion(store):
+            result = _import_user_data_locked(
+                store,
+                sections,
+                knowledge_unverified,
+                applied_out=applied_out,
+                hint_channel=hint_channel,
+            )
+        # 消息墓碑的解禁已在 _import_user_data_locked 的消息段落库后立即执行
+        # （部分成功 / 后续段失败时也要解禁），这里不再重复
+        return result
+    finally:
+        # 导入链路的排序键缓存只为本次导入服务：结束后释放，避免大备份
+        # （最多 20 万条时间戳）在 Web 进程里长期占用数十 MB
+        from utils.timestamps import clear_import_chronological_cache
+
+        clear_import_chronological_cache()
 
 
 def _discard_restored_message_tombstones(
@@ -3107,28 +3114,66 @@ def _discard_restored_message_tombstones(
         for item in (added_messages or [])
         if item.get("session_id") is not None
     }
-    # 幂等重跑（新增为 0）时按「完全一致身份已在库中」识别真正恢复的
-    # 消息：读取失败只信新增列表（少解禁不误放，重跑可再补）
-    sessions = {
+    # 只对「本次未新增」的消息查库：首次导入时 added_keys 覆盖全部恢复
+    # 消息，逐会话重读历史（JSON 后端全表过滤、PG 后端逐会话往返）纯属
+    # 浪费——大账号（2000 会话 / 12 万条）实测可占导入近 20 秒。
+    pending_sessions = {
         str(message.get("session_id"))
         for message in prepared
         if message.get("session_id") is not None
+        and str(message.get("role") or "") in ("user", "assistant")
+        and isinstance(message.get("content"), str)
+        and (
+            str(message.get("session_id")),
+            str(message.get("role") or ""),
+            message.get("content"),
+        )
+        not in added_keys
     }
+    if not pending_sessions:
+        # 全部恢复消息都已在本次新增：无需读取既有历史
+        return
+    # 幂等重跑（新增为 0）时按「完全一致身份已在库中」识别真正恢复的
+    # 消息：读取失败只信新增列表（少解禁不误放，重跑可再补）。
+    # 一次整表读取后按会话分组（两后端的无参路径返回同一批行，只是排列
+    # 不同），把「会话数 × 全量」降为「全量」。
     existing_by_session: dict[str, set[tuple[str, str, str]]] = {}
-    for session_id in sessions:
-        try:
-            history = store.get_chat_history(session_id=session_id)
-        except Exception:  # noqa: BLE001 - 读取失败按「不在库中」保守处理
-            continue
-        existing_by_session[session_id] = {
-            (
-                str(row.get("role") or ""),
-                str(row.get("content") or ""),
-                _canonical_timestamp(row.get("timestamp")) or "",
+    try:
+        history_rows = store.get_chat_history()
+    except TypeError:
+        # 测试替身 / 旧实现只支持按会话读取：回退逐会话路径
+        history_rows = None
+    except Exception:  # noqa: BLE001 - 读取失败按「不在库中」保守处理
+        history_rows = None
+    if history_rows is None:
+        for session_id in pending_sessions:
+            try:
+                history = store.get_chat_history(session_id=session_id)
+            except Exception:  # noqa: BLE001 - 读取失败按「不在库中」保守处理
+                continue
+            existing_by_session[session_id] = {
+                (
+                    str(row.get("role") or ""),
+                    str(row.get("content") or ""),
+                    _canonical_timestamp(row.get("timestamp")) or "",
+                )
+                for row in history
+                if isinstance(row, dict)
+            }
+    else:
+        for row in history_rows:
+            if not isinstance(row, dict):
+                continue
+            session_key = str(row.get("session_id"))
+            if session_key not in pending_sessions:
+                continue
+            existing_by_session.setdefault(session_key, set()).add(
+                (
+                    str(row.get("role") or ""),
+                    str(row.get("content") or ""),
+                    _canonical_timestamp(row.get("timestamp")) or "",
+                )
             )
-            for row in history
-            if isinstance(row, dict)
-        }
     by_session: dict[str, list[str]] = {}
     for message in prepared:
         row_session = message.get("session_id")

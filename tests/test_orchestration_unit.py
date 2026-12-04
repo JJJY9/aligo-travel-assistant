@@ -1597,7 +1597,108 @@ def test_memory_update_preference_and_trip():
     print("✓ 偏好覆盖/追加与行程写入正常")
 
 
-def test_memory_update_strips_legacy_keys_and_cleans_shadows():
+def test_update_memory_reports_whether_trips_were_written():
+    """提交后的墓碑复查只在本轮真正写过行程时执行。
+
+    纯偏好 / 闲聊回合没有可被重新指回已删除会话的行程链接；每轮无条件
+    强制读共享墓碑在 Redis 黑洞时会白等一个 socket 超时。
+    """
+    memory = _StubMemory()
+    orchestrator = OrchestrationAgent(agent_registry={}, memory_manager=memory)
+    wrote = orchestrator._update_memory(
+        {},
+        [
+            {
+                "agent_name": "preference",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "preferences": [
+                            {"type": "hotel_brands", "value": "汉庭", "action": "replace"}
+                        ]
+                    },
+                },
+            }
+        ],
+    )
+    assert wrote is False, "只写偏好时不应要求提交后复查行程链接"
+    assert memory.long_term.get_trip_history(limit=1) == []
+    wrote = orchestrator._update_memory(
+        {},
+        [
+            {
+                "agent_name": "event_collection",
+                "priority": 1,
+                "result": {
+                    "status": "success",
+                    "data": {
+                        "origin": "北京",
+                        "destination": "上海",
+                        "start_date": "2026-11-09",
+                        "end_date": "2026-11-11",
+                    },
+                },
+            },
+            {
+                "agent_name": "itinerary_planning",
+                "priority": 2,
+                "result": {
+                    "status": "success",
+                    "data": {"itinerary": {"title": "测试行程"}},
+                },
+            },
+        ],
+    )
+    assert wrote is True, "写入行程后必须要求提交后复查墓碑"
+    print("✓ _update_memory 返回是否写过行程")
+
+
+def test_deferred_commit_skips_tombstone_check_without_trip_writes():
+    """纯偏好回合的延迟提交不再额外强制读共享墓碑。"""
+    memory = _StubMemory()
+    forces: list[bool] = []
+
+    def _session_deleted(force: bool = False) -> bool:
+        forces.append(bool(force))
+        return False
+
+    memory.session_deleted = _session_deleted  # type: ignore[attr-defined]
+
+    class _PrefAgent(_StubAgent):
+        async def reply(self, x):
+            return Msg(
+                name=self.name,
+                content=json.dumps(
+                    {
+                        "status": "success",
+                        "preferences": [
+                            {
+                                "type": "hotel_brands",
+                                "value": "汉庭",
+                                "action": "replace",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                role="assistant",
+            )
+
+    orchestrator = OrchestrationAgent(
+        agent_registry={"preference": _PrefAgent("preference")},
+        memory_manager=memory,
+    )
+    asyncio.run(
+        orchestrator.reply(_intent([{"agent_name": "preference", "priority": 1}]), defer_memory=True)
+    )
+    assert asyncio.run(orchestrator.commit_deferred_memory()) is True
+    assert forces == [], "没有写行程时不应执行强制墓碑复查"
+    assert memory.long_term.get_preference("hotel_brands") == "汉庭"
+    print("✓ 纯偏好回合跳过提交后的墓碑复查")
+
+
+
     """旧字典格式的键先 strip 再落库，写规范键后清理首尾空白影子行。"""
 
     class _LongTerm:

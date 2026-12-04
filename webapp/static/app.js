@@ -1232,7 +1232,43 @@ function splitTableRow(line) {
 
 const MAX_MARKDOWN_CHARS = 200000;
 
+// 打开会话 / 停止对账的静默重载会对同一批消息重复渲染 Markdown（长回答
+// 时单窗口可达数十毫秒）：缓存完全相同的 HTML，键为源文本，按「条目数 +
+// 字符总量」双重上限做 LRU。超长单条（>256k 字符）不缓存，避免把 20 万
+// 条上限的大消息整体留在内存里。
+const MARKDOWN_CACHE_MAX_ENTRIES = 240;
+const MARKDOWN_CACHE_MAX_CHARS = 8000000;
+const MARKDOWN_CACHE_MAX_ENTRY_CHARS = 262144;
+const markdownCache = new Map();
+let markdownCacheChars = 0;
+
 function renderMarkdown(text) {
+  const source = String(text ?? "");
+  const cached = markdownCache.get(source);
+  if (cached !== undefined) {
+    // 命中即移到队尾（Map 迭代顺序 = 插入顺序）
+    markdownCache.delete(source);
+    markdownCache.set(source, cached);
+    return cached;
+  }
+  const html = renderMarkdownUncached(source);
+  if (source.length <= MARKDOWN_CACHE_MAX_ENTRY_CHARS) {
+    markdownCache.set(source, html);
+    markdownCacheChars += source.length + html.length;
+    while (
+      markdownCache.size > 0 &&
+      (markdownCache.size > MARKDOWN_CACHE_MAX_ENTRIES ||
+        markdownCacheChars > MARKDOWN_CACHE_MAX_CHARS)
+    ) {
+      const oldest = markdownCache.entries().next().value;
+      markdownCache.delete(oldest[0]);
+      markdownCacheChars -= oldest[0].length + oldest[1].length;
+    }
+  }
+  return html;
+}
+
+function renderMarkdownUncached(text) {
   let source = String(text ?? "");
   // 先归一化行尾：块级正则的 . / $ 不匹配 \r，CRLF 的标题与代码围栏
   // 会渲染成字面量（模型答案与恢复的历史消息都可能带 CRLF）
