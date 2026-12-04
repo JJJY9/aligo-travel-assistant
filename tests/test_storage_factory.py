@@ -3200,8 +3200,10 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     assert "translate(destination, " in sql
     assert "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(translate(destination" in sql
     assert "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(translate(COALESCE(origin" in sql
-    # 候选键与 SQL 投影完全同口径：5 个占位符传同一身份键即可
+    # 候选键与 SQL 投影完全同口径：5 个占位符传同一身份键即可；
+    # 哈希谓词用定长 md5（完整投影直接建表达式索引超过 8160 字节行上限）
     assert "IN (%s, %s, %s, %s, %s)" in sql
+    assert sql.count("md5(%s)") == 2, sql
     # 控制字符集写成常量 chr 链（不再占绑定参数）：表达式索引要求
     # 投影不带参数才能被规划器匹配常量
     assert _TRIP_ROUTE_CONTROL_CHARS_SQL in sql
@@ -3217,13 +3219,15 @@ def test_pg_trip_lookup_normalizes_identity_fields():
         "a\nb\nc",
         "a\nb\nc",
         "a\nb\nc",
+        "a\nb\nc",
+        "北京\n西城",
         "北京\n西城",
         "北京\n西城",
         "北京\n西城",
         "北京\n西城",
         "北京\n西城",
     )
-    assert sql.count("%s") == len(params) == 11
+    assert sql.count("%s") == len(params) == 13
     # 未提供出发地（空键）时 IN 仍须凑满 5 个参数，否则 PG 报参数个数不符
     calls.clear()
     store._save_trip_history_locked(
@@ -3232,7 +3236,7 @@ def test_pg_trip_lookup_normalizes_identity_fields():
         "杭州",
     )
     sql, params = calls[0]
-    assert sql.count("%s") == len(params) == 11
+    assert sql.count("%s") == len(params) == 13
     # 控制符字符集必须与 strip_terminal_controls 严格一致（双后端不分叉）
     from utils.console import _TERMINAL_CONTROLS
 
@@ -11220,8 +11224,8 @@ def test_pg_create_indexes_covers_session_meta_and_rollback_paths():
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_aligo_trips_user_route "
         "ON aligo_trips (user_id, "
     ) in joined, statements
-    assert "translate(" in joined and "chr(1)" in joined, (
-        "路线表达式索引必须使用常量 chr 链（带参数无法匹配索引）"
+    assert "md5(" in joined, (
+        "路线索引必须使用定长 md5 哈希（完整投影超过 8160 字节索引行上限）"
     )
     print("✓ 索引批次覆盖会话元数据与导入回滚，重复 trip_id 走非唯一索引")
 

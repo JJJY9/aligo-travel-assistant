@@ -242,6 +242,18 @@ def _trip_route_key_sql(column: str) -> str:
     return _TRIP_ROUTE_KEY_SQL_TEMPLATE.replace("__COLUMN__", column)
 
 
+def _trip_route_hash_sql(column: str) -> str:
+    """路线投影的定长 md5 哈希（表达式索引键）。
+
+    表达式索引的单行有 8160 字节上限：直接索引两份完整投影时，实测索引
+    行约 14760 字节，PostgreSQL 报 ``row is too big``、索引建不起来。
+    md5 固定 32 字符，索引可稳定创建；查询同时保留原 ``IN`` 谓词做精确
+    比对，哈希只负责把候选行缩小到同哈希桶，语义不变（哈希碰撞由原
+    谓词兜底）。
+    """
+    return "md5(" + _trip_route_key_sql(column) + ")"
+
+
 # SQL 投影与 Python 身份层（normalize_identity_text）完全同口径：控制符 /
 # BOM 剥离、繁简折叠、CJK 内部空白、首尾空白、行政后缀与省级前缀折叠、
 # 自治区别名。两边不一致会让「浙江省杭州市」「杭州 市」这类存量行在候选
@@ -899,9 +911,9 @@ class PostgresLongTermMemory:
         create(
             "idx_aligo_trips_user_route",
             "ON aligo_trips (user_id, "
-            + _trip_route_key_sql(_TRIP_DESTINATION_KEY)
+            + _trip_route_hash_sql(_TRIP_DESTINATION_KEY)
             + ", "
-            + _trip_route_key_sql(_TRIP_ORIGIN_KEY)
+            + _trip_route_hash_sql(_TRIP_ORIGIN_KEY)
             + ")",
         )
 
@@ -3344,18 +3356,21 @@ class PostgresLongTermMemory:
             origin = normalize_identity_text(
                 str(trip_info.get("origin") or "")
             )
+            dest_key = normalize_identity_text(destination)
             candidates = self._fetchall(
                 "SELECT start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
+                f"AND {_trip_route_hash_sql(_TRIP_DESTINATION_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
                 "IN (%s, %s, %s, %s, %s) "
+                f"AND {_trip_route_hash_sql(_TRIP_ORIGIN_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
                 "IN (%s, %s, %s, %s, %s)",
                 (
                     self.user_id,
-                    *_trip_route_key_candidates(
-                        normalize_identity_text(destination)
-                    ),
+                    dest_key,
+                    *_trip_route_key_candidates(dest_key),
+                    origin,
                     *_trip_route_key_candidates(origin),
                 ),
             )
@@ -3404,21 +3419,23 @@ class PostgresLongTermMemory:
             # 路线字段同样按存储身份口径（CRLF / CR → LF）归一后比较，否则
             # 换行写法不同的同一趟行程会被重复插入；城市行政后缀由
             # _trip_route_key_candidates 以 IN 变体覆盖存量行
+            dest_key = normalize_identity_text(destination)
+            origin_key = normalize_identity_text(origin)
             candidates = self._fetchall(
                 "SELECT id, trip_id, start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
+                f"AND {_trip_route_hash_sql(_TRIP_DESTINATION_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
                 "IN (%s, %s, %s, %s, %s) "
+                f"AND {_trip_route_hash_sql(_TRIP_ORIGIN_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
                 "IN (%s, %s, %s, %s, %s)",
                 (
                     self.user_id,
-                    *_trip_route_key_candidates(
-                        normalize_identity_text(destination)
-                    ),
-                    *_trip_route_key_candidates(
-                        normalize_identity_text(origin)
-                    ),
+                    dest_key,
+                    *_trip_route_key_candidates(dest_key),
+                    origin_key,
+                    *_trip_route_key_candidates(origin_key),
                 ),
             )
             # 候选快照跨连接重建即失效：空档里其它实例可能已插入同行程 /
@@ -3735,23 +3752,25 @@ class PostgresLongTermMemory:
                 # 与 save_trip_history / JSON 后端 _find_same_trip 的去重口径
                 # 一致：历史行可能是未补零日期（2026-1-5），SQL 等值比较会把
                 # 补零后的更新当成不重复；按路线取候选行后在 Python 侧归一比对
+                origin_key = normalize_identity_text(
+                    str(merged.get("origin") or "")
+                )
+                dest_key = normalize_identity_text(destination)
                 candidates = self._fetchall(
                     "SELECT id, start_date, end_date FROM aligo_trips "
                     "WHERE user_id = %s "
+                    f"AND {_trip_route_hash_sql(_TRIP_DESTINATION_KEY)} = md5(%s) "
                     f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
                     "IN (%s, %s, %s, %s, %s) "
+                    f"AND {_trip_route_hash_sql(_TRIP_ORIGIN_KEY)} = md5(%s) "
                     f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
                     "IN (%s, %s, %s, %s, %s)",
                     (
                         self.user_id,
-                        *_trip_route_key_candidates(
-                            normalize_identity_text(destination)
-                        ),
-                        *_trip_route_key_candidates(
-                            normalize_identity_text(
-                                str(merged.get("origin") or "")
-                            )
-                        ),
+                        dest_key,
+                        *_trip_route_key_candidates(dest_key),
+                        origin_key,
+                        *_trip_route_key_candidates(origin_key),
                     ),
                 )
                 want_start = normalize_identity_date(start_date)
