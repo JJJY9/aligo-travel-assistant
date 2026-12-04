@@ -47,7 +47,7 @@ from config_agentscope import create_chat_model
 from utils.atomic_write import write_text_atomic
 from utils.console import configure_stdio
 from utils.knowledge_paths import knowledge_path_encoding_hint
-from utils.paths import clean_env_path
+from utils.paths import clean_env_path, ensure_private_dir
 from utils.text_chunker import split_text
 
 
@@ -625,7 +625,7 @@ def _discard_created_library(knowledge_base_path: Path) -> None:
     # 写「待清理」标记，让 default_knowledge_dir 不再把这个空库当作已
     # 初始化的来源——否则下次初始化会把旧部署的知识库当成已被迁移而跳过
     try:
-        knowledge_base_path.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(knowledge_base_path, tighten_existing=True)
         (knowledge_base_path / ".discard-pending").write_text(
             "discard-pending", encoding="utf-8"
         )
@@ -819,7 +819,10 @@ def main(documents_dir: str | None = None) -> int:
         # 本次运行是否新建了库目录：在导出旧库失败等中止路径上要把它删掉，
         # 否则空 skill 库会在下一次运行抢在旧部署来源之前（见 discard 注释）
         created_knowledge_dir = not knowledge_base_path.exists()
-        knowledge_base_path.mkdir(parents=True, exist_ok=True)
+        # 知识库内含导入的组织内部文档与问答依据：应用自有目录，新建时
+        # POSIX 0700；存量部署同样 best-effort 收紧，避免同机其他用户经
+        # milvus-lite 生成的 0644 parquet / wal 直接读取
+        ensure_private_dir(knowledge_base_path, tighten_existing=True)
         # 上一次清理失败留下的「待清理」标记：本次重新使用该目录建库，
         # 清掉标记（本 run 若中止，discard 会重新写入）。标记存在说明该
         # 目录是上次中止后未清理干净的空库，本 run 中止时同样要清理，

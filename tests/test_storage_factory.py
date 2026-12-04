@@ -4443,6 +4443,9 @@ def test_migrate_backup_file_is_owner_only():
     """迁移备份含完整用户数据：创建后必须收紧为 0600（不随 umask 共享）。"""
     import context.long_term_memory as ltm
 
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+
     storage_dir = tempfile.mkdtemp()
     path = Path(storage_dir) / "u-perm.json"
     path.write_text(
@@ -4466,6 +4469,95 @@ def test_migrate_backup_file_is_owner_only():
     assert Path(backup).exists(), "破坏性迁移必须留备份"
     assert (backup, 0o600) in calls, calls
     print("✓ 迁移备份按 0600 创建")
+
+
+def test_migrate_backup_early_return_tightens_permissions(tmp_path):
+    """已有可解析备份的两个早退分支也要收紧 0600（旧版 / 手工复制为 0644）。"""
+    import stat as stat_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+
+    storage_dir = tmp_path / "memory"
+    storage_dir.mkdir()
+    db_path = storage_dir / "u-keep-perm.json"
+    db_path.write_text(
+        json.dumps({"preferences": [{"type": ["bad"], "value": "x"}]}),
+        encoding="utf-8",
+    )
+    backup = storage_dir / "u-keep-perm.json.migrate-backup"
+    backup.write_text(json.dumps({"sentinel": True}), encoding="utf-8")
+    os.chmod(backup, 0o644)
+
+    memory = LongTermMemory("u-keep-perm", str(storage_dir))
+    memory.get_preference()
+    assert stat_module.S_IMODE(backup.stat().st_mode) == 0o600
+
+    # 补做备份（_retry_pending_migration_backup）的早退分支同口径
+    os.chmod(backup, 0o644)
+    memory._migration_backup_pending = True
+    memory._retry_pending_migration_backup()
+    assert stat_module.S_IMODE(backup.stat().st_mode) == 0o600
+    print("✓ 迁移备份早退分支也收紧为 0600")
+
+
+def test_corrupt_backup_is_tightened_to_owner_only(tmp_path):
+    """损坏隔离备份是完整用户快照：rename 后必须收紧为 0600。"""
+    import stat as stat_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+
+    storage_dir = tmp_path / "memory"
+    storage_dir.mkdir()
+    db_path = storage_dir / "u-corrupt-perm.json"
+    db_path.write_text('{"broken": ', encoding="utf-8")
+    os.chmod(db_path, 0o644)
+
+    LongTermMemory("u-corrupt-perm", str(storage_dir))
+
+    backups = list(storage_dir.glob("u-corrupt-perm.json.corrupt-*"))
+    assert len(backups) == 1, backups
+    assert stat_module.S_IMODE(backups[0].stat().st_mode) == 0o600
+    print("✓ 损坏隔离备份收紧为 0600")
+
+
+def test_load_tightens_legacy_main_file_permissions(tmp_path):
+    """只读加载路径也要收紧存量 0644 主文件（只读账号等不到 _save）。"""
+    import stat as stat_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+
+    storage_dir = tmp_path / "memory"
+    storage_dir.mkdir()
+    db_path = storage_dir / "u-legacy-perm.json"
+    db_path.write_text(json.dumps({}), encoding="utf-8")
+    os.chmod(db_path, 0o644)
+
+    LongTermMemory("u-legacy-perm", str(storage_dir))
+
+    assert stat_module.S_IMODE(db_path.stat().st_mode) == 0o600
+    print("✓ 加载路径收紧存量主文件为 0600")
+
+
+def test_new_memory_dir_is_private_and_existing_dir_untouched(tmp_path):
+    """新建记忆目录 0700；已存在目录保持原状（可能是有意共享的部署）。"""
+    import stat as stat_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+
+    fresh = tmp_path / "new-parent" / "memory"
+    LongTermMemory("u-new-dir", str(fresh))
+    assert stat_module.S_IMODE(fresh.stat().st_mode) == 0o700
+
+    existing = tmp_path / "existing-memory"
+    existing.mkdir()
+    os.chmod(existing, 0o755)
+    LongTermMemory("u-existing-dir", str(existing))
+    assert stat_module.S_IMODE(existing.stat().st_mode) == 0o755
+    print("✓ 新建记忆目录 0700，已存在目录保持原状")
 
 
 def test_pg_data_error_wrapped_as_persistence_failure():

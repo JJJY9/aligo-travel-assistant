@@ -12,6 +12,7 @@ import math
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import unicodedata
@@ -38,6 +39,7 @@ from utils.file_lock import DEFAULT_TIMEOUT_SEC as _FILE_LOCK_TIMEOUT_SEC
 from utils.file_lock import file_lock
 from utils.json_safe import MAX_JSON_DEPTH
 from utils.log_redact import redacted_exc_text
+from utils.paths import ensure_private_dir
 from utils.trip_sort import trip_sort_key
 from utils.preference_values import (
     JSON_SAFE_INT_MAX,
@@ -352,6 +354,36 @@ def _stat_fingerprint(stat_info: os.stat_result) -> tuple[int, int, int] | None:
         return None
 
 
+def _tighten_owner_only(path: str) -> None:
+    """POSIX 上把含完整用户数据的文件收紧到 0600（Windows 只映射只读位，跳过）。"""
+    if os.name != "posix":
+        return
+    try:
+        if not os.path.islink(path):
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _tighten_owner_only_from_stat(path: str, stat_info: os.stat_result) -> None:
+    """读路径上的同类收紧：仅当权限对其他用户开放时才 chmod。
+
+    只读账号（面板 / 导出 / CLI 只读命令）永远走不到 ``_save``，存量
+    0644 主文件不会自行变成 0600；加载成功时顺带修正。chmod 只改
+    ctime，不影响 :func:`_stat_fingerprint`，不会造成额外重载。
+    """
+    if os.name != "posix":
+        return
+    try:
+        if stat.S_IMODE(stat_info.st_mode) & 0o077 == 0:
+            return
+        if os.path.islink(path):
+            return
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 # 「迁移备份已确认可解析」的进程级正面缓存：迁移结果未落盘期间（脏文件 +
 # 只读访问），每次新建实例都会重新校验整份备份。备份是整份账号数据的
 # 副本（可达数十 MB），按 (路径, stat 指纹) 缓存解析结果后，读接口不再
@@ -610,8 +642,9 @@ class LongTermMemory:
         self._allow_quarantined = allow_quarantined
         self._pg_fallback = pg_fallback
 
-        # 确保存储目录存在
-        Path(self.storage_path).mkdir(parents=True, exist_ok=True)
+        # 确保存储目录存在（新建时 POSIX 下叶子目录 0700，避免其他本地
+        # 用户枚举账号文件；已存在目录保持原状，不破坏有意共享的部署）
+        ensure_private_dir(self.storage_path)
 
         # 加载或初始化数据
         # 「加载时没能确认损坏文件已备份」的标记：等锁超时 / 备份失败时置位，
@@ -809,6 +842,9 @@ class LongTermMemory:
                     # 指纹在 read 之前 fstat：若存在原地写者，得到的是不晚于
                     # 所读字节的指纹，只会多一次重载、不会假命中
                     stat_info, raw = _read_text_with_retry(self.db_path)
+                    # 旧版本以 open(..., 'w') 落盘的主文件是 0644；只读账号
+                    # 不会触发 _save 的 mkstemp 自愈，加载成功时顺带收紧
+                    _tighten_owner_only_from_stat(self.db_path, stat_info)
                     data = self._migrate_data(json.loads(raw), raw)
                     # 大小写不敏感文件系统上另一账号可能映射到同一文件：
                     # 这是身份冲突而不是文件损坏，不能走隔离分支
@@ -831,6 +867,9 @@ class LongTermMemory:
                             try:
                                 recheck_stat, latest_raw = _read_text_with_retry(
                                     self.db_path
+                                )
+                                _tighten_owner_only_from_stat(
+                                    self.db_path, recheck_stat
                                 )
                                 latest = json.loads(latest_raw)
                                 # 与首次读取一致：合法 JSON 但不是对象 /
@@ -873,6 +912,9 @@ class LongTermMemory:
                                         "备份损坏的记忆文件失败: %s", backup_error
                                     )
                                     return self._init_data()
+                                # rename 继承 inode 权限：旧版 0644 主文件隔离后
+                                # 仍是完整用户数据快照，必须收紧到 0600
+                                _tighten_owner_only(backup)
                                 if not self._record_quarantine_marker(backup):
                                     # 标记是跨实例唯一的隔离证据：写不进去就
                                     # 把损坏文件放回原位，让每个实例继续走
@@ -1302,6 +1344,9 @@ class LongTermMemory:
                     "记忆文件损坏且无法备份，已拒绝覆盖写入"
                     f"（可手动处理 {self.db_path}）"
                 ) from exc
+            # rename 保留源 inode 权限：存量 0644 损坏文件的隔离快照同样
+            # 是完整用户数据，写入前补收紧（Windows 上空操作）
+            _tighten_owner_only(backup)
             if not self._record_quarantine_marker(backup):
                 # 与 _load 同一取舍：无标记的孤儿备份会被 DSN 回退实例
                 # 当成「用户没有数据」——把损坏文件放回原位继续按损坏
@@ -1559,6 +1604,10 @@ class LongTermMemory:
             with self._cross_process_lock():
                 if os.path.exists(backup):
                     if _backup_parsed_valid(backup):
+                        # 升级自旧版本 / 手工复制的备份可能是 0644：
+                        # 「已有备份即跳过」分支也必须收紧，否则唯一的
+                        # 全量快照永久对同组 / 其他用户可读
+                        _tighten_owner_only(backup)
                         self._migration_backup_pending = False
                         return True
                     logger.warning("迁移备份不完整，重新生成：%s", backup)
@@ -1584,6 +1633,7 @@ class LongTermMemory:
             return
         backup = f"{self.db_path}.migrate-backup"
         if os.path.exists(backup) and _backup_parsed_valid(backup):
+            _tighten_owner_only(backup)
             self._migration_backup_pending = False
             return
         if self._loaded_stat is None or not self._disk_unchanged():
@@ -1636,10 +1686,7 @@ class LongTermMemory:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     os.remove(tmp_path)
-        try:
-            os.chmod(backup, 0o600)
-        except OSError:  # Windows 只映射只读位；权限本就不按 POSIX 位控制
-            pass
+        _tighten_owner_only(backup)
         # 刚生成的备份是当前合法文件的完整副本：登记正面缓存，下一次加载
         # 不必再整份解析一次（键随指纹变化自动失效）
         try:

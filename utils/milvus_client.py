@@ -37,7 +37,9 @@ def _lock_held_by_other_process(db_path: str) -> bool:
     if not os.path.isfile(lock_path):
         return False
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+        # 锁文件不承载数据，但 0644 会让其他本地用户可直接打开探测；
+        # 与 utils/file_lock 同口径按 0600 创建（Windows 忽略 mode）
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
         return False
     try:

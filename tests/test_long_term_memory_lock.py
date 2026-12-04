@@ -285,22 +285,37 @@ def test_default_lock_timeout_covers_network_guard(tmp_path):
 
 def test_file_lock_normalizes_oserror(monkeypatch, tmp_path):
     """权限 / 路径类 OSError 也按契约转成 TimeoutError（调用方只捕获它）。"""
-    import builtins
-
     from utils import file_lock as lock_module
 
-    real_open = builtins.open
+    def denied(path):
+        raise PermissionError("denied")
 
-    def denied(path, *args, **kwargs):
-        if str(path).endswith(".lock"):
-            raise PermissionError("denied")
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", denied)
+    monkeypatch.setattr(lock_module, "_open_lock", denied)
     with pytest.raises(TimeoutError):
         with lock_module.file_lock(str(tmp_path / "demo.json")):
             pass
     print("✓ 文件锁把 OSError 归一为 TimeoutError")
+
+
+def test_file_lock_creates_owner_only_lock_file(tmp_path):
+    """锁文件收紧为 0600：其他本地用户不能只读持 flock 阻塞该账号写入。"""
+    import stat as stat_module
+
+    from utils import file_lock as lock_module
+
+    if os.name != "posix":
+        pytest.skip("POSIX 权限位断言仅 POSIX 有意义")
+    target = tmp_path / "demo.json"
+    legacy = Path(f"{target}.lock")
+    legacy.write_bytes(b"\0")
+    os.chmod(legacy, 0o644)
+
+    with lock_module.file_lock(str(target)):
+        pass
+
+    mode = stat_module.S_IMODE(legacy.stat().st_mode)
+    assert mode == 0o600, oct(mode)
+    print("✓ 锁文件收紧为 0600")
 
 
 def test_file_lock_close_error_does_not_mask_timeout(monkeypatch, tmp_path):

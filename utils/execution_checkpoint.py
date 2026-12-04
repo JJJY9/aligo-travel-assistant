@@ -37,7 +37,7 @@ from typing import Any, Iterator
 
 from utils.atomic_write import fsync_parent_dir, replace_with_retry
 from utils.file_lock import file_lock
-from utils.paths import default_data_root, package_root
+from utils.paths import default_data_root, ensure_private_dir, package_root
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +135,14 @@ class CheckpointStore:
         # 瞬时读失败只记一次 INFO：prune / clear_scope 会反复读同一文件，
         # 不记则每次重试刷屏
         self._read_fail_logged: set[str] = set()
-        self.root.mkdir(parents=True, exist_ok=True)
+        if explicit_root:
+            # 调用方显式指定的目录可能是共享位置：保持原有 mkdir 语义，
+            # 不擅自收紧权限
+            self.root.mkdir(parents=True, exist_ok=True)
+        else:
+            # 默认检查点根是应用自有的用户数据目录：新建时 POSIX 下
+            # 0700，避免其他本地用户枚举会话键（内容本身由 mkstemp 0600）
+            ensure_private_dir(self.root)
         with self._locked():
             self._clean_temp_files()
             self._prune()

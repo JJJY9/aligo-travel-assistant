@@ -257,7 +257,9 @@ def claim_export_path(path: str | Path) -> bool:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        # 占位是正式备份名上的空文件：显式 0600，崩溃残留也不会比其他
+        # 本地用户可写（Windows 忽略 mode，按父目录 ACL 继承）
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return False
     try:
@@ -284,7 +286,9 @@ def _claim_export_paths(out: Path, stem: str) -> tuple[Path, Path]:
         json_path = out / f"{name}.json"
         md_path = out / f"{name}.md"
         try:
-            fd = os.open(json_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(
+                json_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+            )
         except FileExistsError:
             index += 1
             continue
@@ -294,7 +298,7 @@ def _claim_export_paths(out: Path, stem: str) -> tuple[Path, Path]:
             _unlink_quiet(json_path)
             raise
         try:
-            fd = os.open(md_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(md_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             _unlink_quiet(json_path)
             index += 1
