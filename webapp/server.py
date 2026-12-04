@@ -7077,6 +7077,12 @@ def create_app(model: Any = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # 同进程重建应用（测试 / 嵌入）时清除上次停机留下的标志：停机短路
+        # 是进程级的一次性状态，若不复位，第二次进入 lifespan 的落库会全量
+        # 拒绝导入锁重试并 503
+        from context.postgres_long_term_memory import reset_shutdown
+
+        reset_shutdown()
         # 启动期数据目录探测：ALIGO_DATA_DIR 不可用时 Web 仍能启动，但
         # 所有读写长期记忆的接口会 503——启动日志给出一条可排查的告警
         # （不阻断启动，避免把「降级可服务」变成「起不来」）

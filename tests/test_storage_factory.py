@@ -11082,6 +11082,11 @@ def test_import_wait_retry_stops_after_shutdown_signal(monkeypatch):
         pg._SHUTDOWN.clear()
     assert "停机" in str(excinfo.value)
     assert calls["n"] == 0 and not sleeps, (calls, sleeps)
+
+    # 同进程重启（lifespan 再次进入）必须复位标志，否则后续落库全量 503
+    pg.reset_shutdown()
+    monkeypatch.setattr(store, "_run_with_retry", lambda operation, replay_safe=True: True)
+    assert store._run_with_import_wait_retry(lambda: None) is True
     print("✓ 停机后停止等待导入锁")
 
 

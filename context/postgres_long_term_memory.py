@@ -114,6 +114,11 @@ def begin_shutdown() -> None:
     _SHUTDOWN.set()
 
 
+def reset_shutdown() -> None:
+    """清除停机标志：同一进程重建应用（测试 / 嵌入）时恢复重试语义。"""
+    _SHUTDOWN.clear()
+
+
 def _is_lock_timeout_error(exc: BaseException) -> bool:
     """是否为事务内 lock_timeout 触发的 55P03 LockNotAvailable。"""
     cause = exc.__cause__
