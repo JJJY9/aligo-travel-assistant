@@ -3160,7 +3160,6 @@ def test_pg_trip_lookup_normalizes_identity_fields():
 
     from context.postgres_long_term_memory import (
         _TRIP_ROUTE_CONTROL_CHARS,
-        _TRIP_ROUTE_CONTROL_CHARS_SQL,
         PostgresLongTermMemory,
     )
 
@@ -3200,13 +3199,8 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     assert "translate(destination, " in sql
     assert "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(translate(destination" in sql
     assert "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(translate(COALESCE(origin" in sql
-    # 候选键与 SQL 投影完全同口径：5 个占位符传同一身份键即可；
-    # 哈希谓词用定长 md5（完整投影直接建表达式索引超过 8160 字节行上限）
+    # 候选键与 SQL 投影完全同口径：5 个占位符传同一身份键即可
     assert "IN (%s, %s, %s, %s, %s)" in sql
-    assert sql.count("md5(%s)") == 2, sql
-    # 控制字符集写成常量 chr 链（不再占绑定参数）：表达式索引要求
-    # 投影不带参数才能被规划器匹配常量
-    assert _TRIP_ROUTE_CONTROL_CHARS_SQL in sql
     # 空键（未提供出发地）也必须凑满 5 个参数，与 SQL 占位符个数一致
     from context.postgres_long_term_memory import _trip_route_key_candidates
 
@@ -3214,20 +3208,20 @@ def test_pg_trip_lookup_normalizes_identity_fields():
     assert _trip_route_key_candidates("杭州") == ("杭州",) * 5
     assert params == (
         "u1",
+        _TRIP_ROUTE_CONTROL_CHARS,
         "a\nb\nc",
         "a\nb\nc",
         "a\nb\nc",
         "a\nb\nc",
         "a\nb\nc",
-        "a\nb\nc",
-        "北京\n西城",
+        _TRIP_ROUTE_CONTROL_CHARS,
         "北京\n西城",
         "北京\n西城",
         "北京\n西城",
         "北京\n西城",
         "北京\n西城",
     )
-    assert sql.count("%s") == len(params) == 13
+    assert sql.count("%s") == len(params)
     # 未提供出发地（空键）时 IN 仍须凑满 5 个参数，否则 PG 报参数个数不符
     calls.clear()
     store._save_trip_history_locked(
@@ -11220,12 +11214,8 @@ def test_pg_create_indexes_covers_session_meta_and_rollback_paths():
     ) in joined, statements
     assert "idx_aligo_pinned_user_time" in joined
     assert "idx_aligo_archived_user_time" in joined
-    assert (
-        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_aligo_trips_user_route "
-        "ON aligo_trips (user_id, "
-    ) in joined, statements
-    assert "md5(" in joined, (
-        "路线索引必须使用定长 md5 哈希（完整投影超过 8160 字节索引行上限）"
+    assert "idx_aligo_trips_user_route" not in joined, (
+        "路线表达式索引因 PostgreSQL 目录行 8160 字节上限无法创建，不得再下发"
     )
     print("✓ 索引批次覆盖会话元数据与导入回滚，重复 trip_id 走非唯一索引")
 
@@ -11356,6 +11346,30 @@ def test_pg_index_failure_retries_without_table_ddl():
         pg._INDEXES_READY.discard(dsn)
         pg._INDEX_RETRY_AFTER.pop(dsn, None)
     print("✓ 索引失败按退避重试且不重跑表 DDL")
+
+
+def test_pg_next_trip_number_prefers_counter_without_trip_scan():
+    """取号优先用持久化计数器（两条写入路径都维护它）：命中时不读取
+    用户全部 trip_id，计数器缺失才回退扫描。"""
+    from context.postgres_long_term_memory import PostgresLongTermMemory
+
+    store = object.__new__(PostgresLongTermMemory)
+    store.user_id = "u-counter-trip"
+    store._fetchone = lambda sql, params=None: (40,)
+    store._fetchall = lambda sql, params=None: (_ for _ in ()).throw(
+        AssertionError("计数器存在时不得全量读取 trip_id")
+    )
+    executed: list[tuple] = []
+    store._execute = lambda sql, params=None, **kwargs: executed.append((sql, params))
+    assert store._next_trip_number() == 41
+    assert executed and executed[-1][1] == ("u-counter-trip", 41)
+
+    # 计数器缺失：回退扫描现有编号
+    store._fetchone = lambda sql, params=None: None
+    store._fetchall = lambda sql, params=None: [("trip_7",), ("bad",)]
+    executed.clear()
+    assert store._next_trip_number() == 8
+    print("✓ 行程取号计数器优先，缺失时回退编号扫描")
 
 
 def test_pg_message_counter_keeps_hot_path_count_free():

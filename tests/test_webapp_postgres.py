@@ -902,16 +902,6 @@ def test_pg_indexes_point_lookups_and_rollback_predicate():
             "idx_aligo_archived_user_time",
         ):
             assert valid.get(name) is True, rows
-        route_rows = store._fetchall(
-            "SELECT i.indisvalid FROM pg_index i "
-            "JOIN pg_class c ON c.oid = i.indexrelid "
-            "WHERE c.relname = %s",
-            ("idx_aligo_trips_user_route",),
-        )
-        assert route_rows and route_rows[0][0] is True, (
-            "路线表达式索引必须创建成功且有效（去重候选查询依赖它）",
-            route_rows,
-        )
         # 无重复 trip_id 的正常库：唯一索引存在（有重复时退化为 lookup 索引）
         trip_rows = store._fetchall(
             "SELECT c.relname FROM pg_index i "

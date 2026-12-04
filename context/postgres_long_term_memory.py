@@ -168,12 +168,6 @@ _TRIP_ROUTE_EDGE_SPACES_SQL = "||".join(
         0x3000,
     )
 )
-# 控制字符集同样写成常量表达式（chr 链）：路线投影要用于表达式索引，
-# 绑定参数（%s）参与的子表达式无法被规划器当作索引键匹配常量折叠
-_TRIP_ROUTE_CONTROL_CHARS_SQL = "||".join(
-    f"chr({code})"
-    for code in (*range(0x01, 0x09), *range(0x0B, 0x20), *range(0x7F, 0xA0))
-)
 # 后缀与省级前缀的折叠顺序必须与 utils.entity_normalize.normalize_city 一致
 _TRIP_CITY_SUFFIXES = ("特别行政区", "自治区", "省", "市")
 _TRIP_CITY_SUFFIX_SQL_ALTERNATION = "|".join(_TRIP_CITY_SUFFIXES)
@@ -190,7 +184,7 @@ def _build_trip_route_key_sql_template() -> str:
         + ", E'\\r\\n', E'\\n'), E'\\r', E'\\n'), chr(8232), ' '), chr(8233), "
         "' '), chr(65279), '')"
     )
-    expr = "translate(" + expr + ", " + _TRIP_ROUTE_CONTROL_CHARS_SQL + ", '')"
+    expr = "translate(" + expr + ", %s, '')"
     expr = "btrim(" + expr + ", " + edge + ")"
     gap = (
         "'(["
@@ -240,18 +234,6 @@ _TRIP_ROUTE_KEY_SQL_TEMPLATE = _build_trip_route_key_sql_template()
 
 def _trip_route_key_sql(column: str) -> str:
     return _TRIP_ROUTE_KEY_SQL_TEMPLATE.replace("__COLUMN__", column)
-
-
-def _trip_route_hash_sql(column: str) -> str:
-    """路线投影的定长 md5 哈希（表达式索引键）。
-
-    表达式索引的单行有 8160 字节上限：直接索引两份完整投影时，实测索引
-    行约 14760 字节，PostgreSQL 报 ``row is too big``、索引建不起来。
-    md5 固定 32 字符，索引可稳定创建；查询同时保留原 ``IN`` 谓词做精确
-    比对，哈希只负责把候选行缩小到同哈希桶，语义不变（哈希碰撞由原
-    谓词兜底）。
-    """
-    return "md5(" + _trip_route_key_sql(column) + ")"
 
 
 # SQL 投影与 Python 身份层（normalize_identity_text）完全同口径：控制符 /
@@ -903,19 +885,6 @@ class PostgresLongTermMemory:
                         _safe_log_text(redact_secret(exc))
                     )
                     ok = False
-
-        # 行程去重候选查询按路线投影过滤：投影里的控制字符集改为常量后
-        # 表达式可作为索引键——保存 / 更新的候选查询不再对该用户全部
-        # 行程逐行重算十余个函数与正则（每用户 5000 条时每次保存省约
-        # 48 万次函数调用），仅未建索引时退化为原全量投影
-        create(
-            "idx_aligo_trips_user_route",
-            "ON aligo_trips (user_id, "
-            + _trip_route_hash_sql(_TRIP_DESTINATION_KEY)
-            + ", "
-            + _trip_route_hash_sql(_TRIP_ORIGIN_KEY)
-            + ")",
-        )
 
         # 读取按 created_at 排序（恢复的旧消息 created_at 很旧、id 最大）
         create(
@@ -3356,21 +3325,20 @@ class PostgresLongTermMemory:
             origin = normalize_identity_text(
                 str(trip_info.get("origin") or "")
             )
-            dest_key = normalize_identity_text(destination)
             candidates = self._fetchall(
                 "SELECT start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
-                f"AND {_trip_route_hash_sql(_TRIP_DESTINATION_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
                 "IN (%s, %s, %s, %s, %s) "
-                f"AND {_trip_route_hash_sql(_TRIP_ORIGIN_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
                 "IN (%s, %s, %s, %s, %s)",
                 (
                     self.user_id,
-                    dest_key,
-                    *_trip_route_key_candidates(dest_key),
-                    origin,
+                    _TRIP_ROUTE_CONTROL_CHARS,
+                    *_trip_route_key_candidates(
+                        normalize_identity_text(destination)
+                    ),
+                    _TRIP_ROUTE_CONTROL_CHARS,
                     *_trip_route_key_candidates(origin),
                 ),
             )
@@ -3424,17 +3392,15 @@ class PostgresLongTermMemory:
             candidates = self._fetchall(
                 "SELECT id, trip_id, start_date, end_date FROM aligo_trips "
                 "WHERE user_id = %s "
-                f"AND {_trip_route_hash_sql(_TRIP_DESTINATION_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
                 "IN (%s, %s, %s, %s, %s) "
-                f"AND {_trip_route_hash_sql(_TRIP_ORIGIN_KEY)} = md5(%s) "
                 f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
                 "IN (%s, %s, %s, %s, %s)",
                 (
                     self.user_id,
-                    dest_key,
+                    _TRIP_ROUTE_CONTROL_CHARS,
                     *_trip_route_key_candidates(dest_key),
-                    origin_key,
+                    _TRIP_ROUTE_CONTROL_CHARS,
                     *_trip_route_key_candidates(origin_key),
                 ),
             )
@@ -3535,22 +3501,31 @@ class PostgresLongTermMemory:
         return trip_id
 
     def _next_trip_number(self) -> int:
-        """下一个行程序号：持久化计数与现有最大值取大后 +1（删除后不复用）。"""
-        rows = self._fetchall(
-            "SELECT trip_id FROM aligo_trips WHERE user_id = %s", (self.user_id,)
-        )
-        max_number = 0
-        for (trip_id,) in rows:
-            number = trip_id_number(trip_id)
-            if number is not None:
-                max_number = max(max_number, number)
+        """下一个行程序号：持久化计数与现有最大值取大后 +1（删除后不复用）。
+
+        计数器存在且为合法水位时直接使用（两条 INSERT 路径都在写入时
+        维护 last_number，计数器 >= 任何已生成编号），省掉每次新增行程
+        对用户全部 trip_id 的一次全量读取；计数器缺失 / 非法（旧库首次
+        升级、手工改库）才回退扫描现有编号。
+        """
         row = self._fetchone(
             "SELECT last_number FROM aligo_trip_counters WHERE user_id = %s",
             (self.user_id,),
         )
-        if row is not None:
-            max_number = max(max_number, _trip_counter_number(row[0]))
-        number = max_number + 1
+        counter = _trip_counter_number(row[0]) if row is not None else 0
+        if counter > 0:
+            number = counter + 1
+        else:
+            rows = self._fetchall(
+                "SELECT trip_id FROM aligo_trips WHERE user_id = %s",
+                (self.user_id,),
+            )
+            max_number = 0
+            for (trip_id,) in rows:
+                number_value = trip_id_number(trip_id)
+                if number_value is not None:
+                    max_number = max(max_number, number_value)
+            number = max_number + 1
         self._execute(
             """
             INSERT INTO aligo_trip_counters (user_id, last_number)
@@ -3759,17 +3734,15 @@ class PostgresLongTermMemory:
                 candidates = self._fetchall(
                     "SELECT id, start_date, end_date FROM aligo_trips "
                     "WHERE user_id = %s "
-                    f"AND {_trip_route_hash_sql(_TRIP_DESTINATION_KEY)} = md5(%s) "
                     f"AND {_trip_route_key_sql(_TRIP_DESTINATION_KEY)} "
                     "IN (%s, %s, %s, %s, %s) "
-                    f"AND {_trip_route_hash_sql(_TRIP_ORIGIN_KEY)} = md5(%s) "
                     f"AND {_trip_route_key_sql(_TRIP_ORIGIN_KEY)} "
                     "IN (%s, %s, %s, %s, %s)",
                     (
                         self.user_id,
-                        dest_key,
+                        _TRIP_ROUTE_CONTROL_CHARS,
                         *_trip_route_key_candidates(dest_key),
-                        origin_key,
+                        _TRIP_ROUTE_CONTROL_CHARS,
                         *_trip_route_key_candidates(origin_key),
                     ),
                 )
