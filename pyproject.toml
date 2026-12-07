@@ -42,7 +42,7 @@ dependencies = [
     "PyYAML==6.0.4",
     "redis==8.1.0",
     "psycopg[binary]==3.3.9",
-    "fastapi==0.162.0",
+    "fastapi==0.162.5",
     "uvicorn==0.54.0",
     # Windows / 无系统时区库的容器（python:slim 等）都需要：ZoneInfo 缺少
     # 系统 tzdata 时 ICS 的 TZID 会被静默当作浮动时间（跨时区日期可能差
