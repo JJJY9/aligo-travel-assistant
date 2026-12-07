@@ -155,7 +155,7 @@ pip install "pymilvus[milvus_lite]==2.6.9"
 pip install "pymilvus==3.0.3" "milvus-lite==3.2.2"
 pip install sentence-transformers==6.3.0    # Embedding模型
 pip install rich==15.0.0                    # CLI界面
-pip install fastapi==0.162.0 uvicorn==0.54.0  # Web 界面
+pip install fastapi==0.162.5 uvicorn==0.54.0  # Web 界面
 pip install tzdata==2026.6                  # Windows / 无系统时区库的容器：ICS 的 TZID 需要
 pip install ddgs==9.16.1                    # 网络搜索
 pip install redis==8.1.0 "psycopg[binary]==3.3.9"  # 生产存储后端（启用 REDIS_URL / DATABASE_URL 前安装）
