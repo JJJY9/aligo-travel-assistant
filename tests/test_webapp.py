@@ -1079,6 +1079,21 @@ def test_lifespan_warns_when_data_dir_unwritable(monkeypatch, caplog):
     print("✓ 数据目录不可写时启动日志告警（不阻断）")
 
 
+def test_create_app_clears_process_shutdown_flag():
+    """同进程重建应用必须复位停机标志：裸 TestClient 不进入 lifespan，
+    上一次停机（带 with TestClient 的测试 / 嵌入调用退出 lifespan 时置位）
+    残留会让后续 Postgres 落库全按「停机」拒绝导入锁重试而 503。"""
+    from context import postgres_long_term_memory as pg
+
+    pg.begin_shutdown()
+    try:
+        create_app(model=UsageTrackingModel(_FakeModel()))
+        assert not pg._SHUTDOWN.is_set(), "create_app 应清除进程级停机标志"
+    finally:
+        pg.reset_shutdown()
+    print("✓ 重建应用复位停机标志")
+
+
 def test_health_degraded_when_all_skills_broken(monkeypatch, tmp_path):
     """技能脚本全部损坏（doctor 判 FAIL）时 health / metrics 不能报绿。"""
     from webapp import server as server_module

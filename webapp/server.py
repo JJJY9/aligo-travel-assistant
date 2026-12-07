@@ -7073,13 +7073,18 @@ async def _bounded_user_lock(
 
 def create_app(model: Any = None) -> FastAPI:
     """创建 FastAPI 应用（测试时可注入自定义模型）。"""
+    # 同进程重建应用（测试 / 嵌入）时清除上次停机留下的进程级标志：应用
+    # 构造即重新开始服务。裸 TestClient 不进入 lifespan，只在 lifespan
+    # 启动时复位不够——上次停机（带 with 的测试、嵌入调用）残留会让落库
+    # 全部按「停机」拒绝导入锁重试而 503
+    from context.postgres_long_term_memory import reset_shutdown
+
+    reset_shutdown()
     state = AligoWebApp(model=model)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        # 同进程重建应用（测试 / 嵌入）时清除上次停机留下的标志：停机短路
-        # 是进程级的一次性状态，若不复位，第二次进入 lifespan 的落库会全量
-        # 拒绝导入锁重试并 503
+        # 同一应用重复进入 lifespan（多次 with TestClient）时同样需要复位
         from context.postgres_long_term_memory import reset_shutdown
 
         reset_shutdown()
