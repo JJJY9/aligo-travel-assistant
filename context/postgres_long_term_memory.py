@@ -102,6 +102,22 @@ logger = logging.getLogger(__name__)
 # 请求体上限同量级；lock_timeout 触发时事务已回滚，重跑不会半写。
 _IMPORT_LOCK_RETRY_BUDGET_SEC = 300.0
 
+# 停机标志：进程退出时继续按 300s 预算等导入锁会把退出拖到分钟级
+# （落库线程跑在事件循环默认执行器，优雅停机窗口只取消 asyncio 任务，
+# 默认池线程随后被 Runner.close/atexit join）。置位后重试循环只允许
+# 当前在途的一次尝试收尾，不再叠加新的 30s 等锁预算。
+_SHUTDOWN = threading.Event()
+
+
+def begin_shutdown() -> None:
+    """标记进程进入停机：落库不再为导入锁重试（幂等）。"""
+    _SHUTDOWN.set()
+
+
+def reset_shutdown() -> None:
+    """清除停机标志：同一进程重建应用（测试 / 嵌入）时恢复重试语义。"""
+    _SHUTDOWN.clear()
+
 
 def _is_lock_timeout_error(exc: BaseException) -> bool:
     """是否为事务内 lock_timeout 触发的 55P03 LockNotAvailable。"""
@@ -2051,6 +2067,10 @@ class PostgresLongTermMemory:
         """
         deadline = time.monotonic() + _IMPORT_LOCK_RETRY_BUDGET_SEC
         while True:
+            if _SHUTDOWN.is_set():
+                raise MemoryPersistenceError(
+                    "服务正在停机，停止等待导入锁"
+                )
             try:
                 return self._run_with_retry(operation, replay_safe=False)
             except MemoryPersistenceError as exc:

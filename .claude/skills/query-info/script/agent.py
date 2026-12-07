@@ -73,6 +73,10 @@ _SEARCH_BACKEND_TIMEOUT_SEC = 20.0
 # 第 5 个会话排队耗尽预算会被误报成「后端超时」，还会把 auto 再排进
 # 同一个饱和队列
 _SEARCH_QUEUE_TIMEOUT_SEC = 5.0
+# ddgs 引擎级单轮超时（秒）：本函数预算超时后线程不可取消，被放弃的
+# 线程在 ddgs 内部还会续跑约 16×timeout；显式收紧（默认 5s）把超时
+# 尾巴压到与 20s 预算同量级，同时保留慢速上游的基本等待
+_DDGS_ENGINE_TIMEOUT_SEC = 4
 # 技能天气的排队上限：与 /api/weather 的 20s 排队预算同口径。4 个 worker
 # 都被慢上游占用时，新请求在无界队列里等到编排层 300s 超时；超时未开始
 # 即取消并返回可重试的「繁忙」，回退网搜（与端点 #1054 的处理一致）
@@ -137,26 +141,35 @@ def _ddgs_proxy_for_backend(backend: str) -> str | None:
 
 def _record_ddgs_http_statuses(
     dg: Any, backend: str, statuses: list[int]
-) -> None:
-    """尽力记录 ddgs 引擎的 HTTP 响应状态码。
+) -> list[tuple[Any, Any, bool]]:
+    """尽力记录 ddgs 引擎的 HTTP 响应状态码，返回待恢复的补丁列表。
 
     ddgs 把非 200 响应（429/403/202/验证码页）统一折叠成
     ``DDGSException("No results found.")``，调用方无法区分「真的没有结果」
     与「服务被限流 / 拦截」。这里在引擎的 http 客户端上包一层只读记录；
     ddgs 内部结构变化时静默放弃（保持原有行为）。
+
+    返回 ``[(client, original, had_own), ...]``，调用方必须在使用完实例后
+    逐个恢复：``_record`` 经默认参数持有原绑定方法，若不恢复会形成
+    client→闭包→绑定方法的引用环，primp 连接池只能等循环 GC 才释放。
+    ``had_own`` 表示 ``request`` 原本就在实例字典里（否则恢复时删除实例
+    属性，不能把绑定方法写回实例字典——那本身又是一个自引用环）。
     """
+    patched: list[tuple[Any, Any, bool]] = []
     try:
         engines = dg._get_engines("text", backend)  # noqa: SLF001
     except Exception:  # noqa: BLE001 - 版本不支持 / 后端名无效
-        return
+        return patched
     for engine in engines or ():
         try:
             client = engine.http_client
-            original = client.request
+            had_own = "request" in getattr(client, "__dict__", {})
+            original = client.__dict__["request"] if had_own else None
+            bound_request = client.request
         except Exception:  # noqa: BLE001
             continue
 
-        def _record(*args, _original=original, **kwargs):
+        def _record(*args, _original=bound_request, **kwargs):
             response = _original(*args, **kwargs)
             try:
                 code = int(getattr(response, "status_code", 0) or 0)
@@ -170,6 +183,8 @@ def _record_ddgs_http_statuses(
             client.request = _record
         except Exception:  # noqa: BLE001 - 只读属性 / 实例不可改写
             continue
+        patched.append((client, original, had_own))
+    return patched
 
 # 疑似垃圾/低质域名：多为 SEO 或不良站，不展示给用户
 _SUSPICIOUS_DOMAIN_PATTERN = re.compile(
@@ -908,17 +923,38 @@ class InformationQueryAgent(AgentBase):
                         # 每个后端用全新 DDGS 实例：共享实例在前两个后端失败后
                         # 会让 auto 兜底直接报网络错误（实测），逐一新建可恢复
                         started.set()
-                        dg = DDGS(proxy=_ddgs_proxy_for_backend(backend_name))
-                        _record_ddgs_http_statuses(dg, backend_name, statuses)
-                        return list(
-                            dg.text(
-                                query,
-                                max_results=10,
-                                safesearch="on",
-                                region="cn-zh",
-                                backend=backend_name,
-                            )
+                        dg = DDGS(
+                            proxy=_ddgs_proxy_for_backend(backend_name),
+                            # 引擎级超时：本函数预算超时后线程无法取消
+                            # （concurrent.futures 语义），被放弃的 auto
+                            # 线程还会在 ddgs 内部续跑约 16×timeout；显式
+                            # 收紧（默认 5s）把尾巴压到与 20s 预算同量级
+                            timeout=_DDGS_ENGINE_TIMEOUT_SEC,
                         )
+                        patched = _record_ddgs_http_statuses(
+                            dg, backend_name, statuses
+                        )
+                        try:
+                            return list(
+                                dg.text(
+                                    query,
+                                    max_results=10,
+                                    safesearch="on",
+                                    region="cn-zh",
+                                    backend=backend_name,
+                                )
+                            )
+                        finally:
+                            # 恢复被包装的 request：否则 client→闭包→绑定
+                            # 方法的引用环让 primp 连接池拖到循环 GC 才释放
+                            for client, original, had_own in patched:
+                                try:
+                                    if had_own:
+                                        client.request = original
+                                    else:
+                                        del client.request
+                                except Exception:  # noqa: BLE001
+                                    pass
 
                     # ddgs.text 是同步网络调用，必须放到专用线程池，
                     # 否则会卡住事件循环（SSE 心跳与其它会话全部停顿）；

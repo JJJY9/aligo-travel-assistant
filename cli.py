@@ -7527,7 +7527,12 @@ def run_trips_export_standalone(
                         raise
                     try:
                         devnull = os.open(os.devnull, os.O_WRONLY)
-                        os.dup2(devnull, sys.stdout.fileno())
+                        try:
+                            os.dup2(devnull, sys.stdout.fileno())
+                        finally:
+                            # dup2 只复制描述符，源 fd 不关闭会一直留在
+                            # fd 表里（同进程多次触发时逐次泄漏）
+                            os.close(devnull)
                     except Exception:
                         pass
             else:
@@ -7748,7 +7753,11 @@ def run_trip_calendar_standalone(
                     raise
                 try:
                     devnull = os.open(os.devnull, os.O_WRONLY)
-                    os.dup2(devnull, sys.stdout.fileno())
+                    try:
+                        os.dup2(devnull, sys.stdout.fileno())
+                    finally:
+                        # dup2 只复制描述符：源 fd 不关闭会逐次泄漏
+                        os.close(devnull)
                 except Exception:
                     pass
         else:
@@ -9528,7 +9537,11 @@ def _print_stdout(text: str, end: str = "\n") -> None:
             raise
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                # dup2 只复制描述符：源 fd 不关闭会逐次泄漏
+                os.close(devnull)
         except Exception:
             pass
 

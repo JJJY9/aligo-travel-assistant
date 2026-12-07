@@ -1079,6 +1079,21 @@ def test_lifespan_warns_when_data_dir_unwritable(monkeypatch, caplog):
     print("✓ 数据目录不可写时启动日志告警（不阻断）")
 
 
+def test_create_app_clears_process_shutdown_flag():
+    """同进程重建应用必须复位停机标志：裸 TestClient 不进入 lifespan，
+    上一次停机（带 with TestClient 的测试 / 嵌入调用退出 lifespan 时置位）
+    残留会让后续 Postgres 落库全按「停机」拒绝导入锁重试而 503。"""
+    from context import postgres_long_term_memory as pg
+
+    pg.begin_shutdown()
+    try:
+        create_app(model=UsageTrackingModel(_FakeModel()))
+        assert not pg._SHUTDOWN.is_set(), "create_app 应清除进程级停机标志"
+    finally:
+        pg.reset_shutdown()
+    print("✓ 重建应用复位停机标志")
+
+
 def test_health_degraded_when_all_skills_broken(monkeypatch, tmp_path):
     """技能脚本全部损坏（doctor 判 FAIL）时 health / metrics 不能报绿。"""
     from webapp import server as server_module
@@ -15888,6 +15903,120 @@ def test_cancelled_session_open_releases_late_turn():
     print("✓ 取消会话构造后迟到占用被释放")
 
 
+def test_cancelled_late_session_closed_after_shutdown():
+    """停机清扫后迟到的会话除 end_turn 外还要关闭（无人再回收其连接）。"""
+    import asyncio
+    import threading
+
+    from webapp.server import _get_session_marked
+
+    class _Session:
+        def __init__(self):
+            self.ended = 0
+
+        def end_turn(self):
+            self.ended += 1
+
+    class _State:
+        def __init__(self):
+            self.gate = threading.Event()
+            self.session = _Session()
+            self.calls = 0
+            self.dropped = []
+            self.closing = False
+
+        def get_session(self, user_id, session_id, mark_in_use=False):
+            self.calls += 1
+            self.gate.wait(5)
+            return self.session
+
+        def drop_session_if_closing(self, session):
+            self.dropped.append(session)
+
+    async def scenario():
+        state = _State()
+        task = asyncio.create_task(_get_session_marked(state, "u1", "s1"))
+        while state.calls == 0:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        state.gate.set()
+        for _ in range(200):
+            if state.dropped:
+                return state
+            await asyncio.sleep(0.01)
+        raise AssertionError("停机后迟到的会话没有被关闭")
+
+    state = asyncio.run(scenario())
+    assert state.dropped == [state.session]
+    assert state.session.ended == 1
+    print("✓ 停机后迟到的会话被关闭")
+
+
+def test_session_build_spanning_close_all_is_not_inserted():
+    """构造跨越停机清扫：不得把新会话插回已清空的缓存，必须关闭并拒绝。"""
+    import threading
+
+    from webapp import server as server_module
+    from webapp.server import SessionCapacityError
+
+    state = create_app(model=UsageTrackingModel(_FakeModel())).state.aligo
+    state.max_sessions = 4
+    started = threading.Event()
+    gate = threading.Event()
+    created = []
+
+    class _FakeSession:
+        def __init__(self, *args, **kwargs):
+            started.set()
+            gate.wait(5)
+            self.turns = 0
+            self.closed = 0
+            created.append(self)
+
+        def begin_turn(self):
+            self.turns += 1
+
+        def end_turn(self):
+            self.turns = max(0, self.turns - 1)
+
+        def in_use(self):
+            return self.turns > 0
+
+        def long_in_use(self, limit):
+            return False
+
+        def close(self):
+            self.closed += 1
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(server_module, "_WebSession", _FakeSession)
+    errors = []
+
+    def run():
+        try:
+            state.get_session("u-gen", "s1", True)
+        except Exception as exc:  # noqa: BLE001 - 断言统一收集
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert started.wait(5)
+        state.close_all()
+        gate.set()
+        thread.join(10)
+    finally:
+        monkeypatch.undo()
+    assert not thread.is_alive()
+    assert errors and isinstance(errors[0], SessionCapacityError), errors
+    assert created and created[0].closed >= 1, "迟到构造的会话必须被关闭"
+    assert created[0] not in state.sessions.values()
+    assert created[0].turns == 0
+    print("✓ 构造跨越停机清扫的会话被关闭且不插入缓存")
+
+
 def test_session_open_prefers_dedicated_build_executor():
     """会话构造走独立有界线程池：构造会整份解析快照 / 建 PG-Redis 连接，
     突发新会话不能占满 asyncio 默认池、把在途回合的记忆 to_thread 拖成排队。"""
@@ -21028,6 +21157,8 @@ def test_cached_session_quarantined_is_evicted_and_closed(monkeypatch, tmp_path)
             self.max_sessions = 1
             self.session_turn_leak_sec = 60.0
             self._session_build_slots = threading.Semaphore(1)
+            self._sessions_generation = 0
+            self._closing = False
             self.model = None
             self.breaker = None
             self.is_recently_deleted = lambda user, session: False
@@ -21093,6 +21224,8 @@ def test_quarantine_probe_runs_outside_sessions_lock(monkeypatch):
             self.max_sessions = 4
             self.session_turn_leak_sec = 60.0
             self._session_build_slots = threading.Semaphore(1)
+            self._sessions_generation = 0
+            self._closing = False
             self.model = None
             self.breaker = None
             self.is_recently_deleted = lambda user, session: False
