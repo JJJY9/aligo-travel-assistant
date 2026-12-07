@@ -149,10 +149,10 @@ pip install agentscope==1.0.16        # 多智能体框架
 # mcp 必须保持 <2（2.x 移除了 streamablehttp_client），greenlet 供 SQLAlchemy asyncio 使用
 pip install mcp==1.30.0 tqdm==4.70.1 greenlet==3.5.6
 pip install PyYAML==6.0.4             # 技能 frontmatter 解析（utils/skill_loader.py 顶层 import）
-# 向量数据库（macOS / Linux）：milvus-lite 2.x 没有 Windows wheel
-pip install "pymilvus[milvus_lite]==2.6.9"
-# 向量数据库（Windows）：改用 pymilvus 3.x + milvus-lite 3.x（与 requirements.txt 一致）
-pip install "pymilvus==3.0.3" "milvus-lite==3.2.2"
+# 向量数据库（macOS / Linux）：pymilvus 的 milvus_lite extra 自动安装 milvus-lite
+pip install "pymilvus[milvus_lite]==3.0.4"
+# 向量数据库（Windows）：milvus-lite 无 Windows wheel，单独锁定 3.x（与 requirements.txt 一致）
+pip install "pymilvus==3.0.4" "milvus-lite==3.2.2"
 pip install sentence-transformers==6.3.0    # Embedding模型
 pip install rich==15.0.0                    # CLI界面
 pip install fastapi==0.162.0 uvicorn==0.54.0  # Web 界面
@@ -531,7 +531,7 @@ aligo-travel-assistant/
 - 首次运行前必须初始化 RAG 知识库；文档位于 `.claude/skills/ask-question/data/documents/`
 - 源码运行：`python .claude/skills/ask-question/script/init_knowledge_base.py`；wheel 安装：`aligo kb-init --documents <文档目录>`（或设 `ALIGO_KB_DOCS_DIR`）
 - Milvus 数据库文件在 `.claude/skills/ask-question/data/rag_knowledge/milvus_lite.db`（wheel 安装为用户数据目录下）
-- **Windows**：`requirements.txt` 按平台自动选择依赖（非 Windows 用 `pymilvus 2.6.9 + milvus-lite 2.x`，Windows 用 `pymilvus 3.x + milvus-lite 3.x`）；旧版 2.x 生成的 `milvus_lite.db` 需先删除再初始化（文件互不兼容，且可再生）
+- **Windows**：`requirements.txt` 按平台自动选择依赖（非 Windows 用 `pymilvus 3.0.4 + milvus-lite（extra 自动安装）`，Windows 用 `pymilvus 3.0.4 + milvus-lite 3.x`）；旧版 2.x 生成的 `milvus_lite.db` 需先删除再初始化（文件互不兼容，且可再生）
 
 ### 性能优化（已内置）
 - 懒加载 + 并行调度 + 长期记忆总结缓存；存储连接复用、Web 会话缓存 LRU（上限 50，空闲 30 分钟回收）
